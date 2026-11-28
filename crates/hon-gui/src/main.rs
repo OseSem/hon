@@ -3,6 +3,7 @@
 //! as the terminal app, so either one picks up where the other left off.
 
 mod covers;
+mod local;
 mod look;
 mod reader;
 mod settings;
@@ -12,6 +13,7 @@ mod views;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -19,9 +21,11 @@ use hon::commands::track::Tracking;
 use hon::commands::{Ctx, NO_SOURCES};
 use hon::config::{Config, Paths};
 use hon_core::db::{Db, LibraryEntry, Progress, Series, resume_chapter, resume_page};
-use hon_core::model::{ChapterNo, ChapterRef, SourceId, normalize_title};
+use hon_core::download::downloaded;
+use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
 use hon_core::plugins::store::Store;
-use hon_core::search::{SearchOutcome, TitleGroup, search_all};
+use hon_core::search::{SearchOutcome, TitleGroup, known, search_all};
+use hon_core::sources::Source;
 use iced::keyboard::{self, Key, key::Named};
 use iced::{Element, Size, Subscription, Task, Theme, window};
 use tokio::runtime::Handle;
@@ -204,6 +208,9 @@ pub enum Message {
     },
     /// The search for a library series: its id, whether to read, and the outcome.
     Found(i64, bool, Result<Arc<SearchOutcome>, String>),
+    /// The series' chapters from the sources it was found on before; `None` when none
+    /// answered, so it's searched for instead.
+    Known(i64, bool, Option<Box<TitleGroup>>),
     CoverLoaded(String, Box<Cover>),
     BannerLoaded(String, Option<iced::widget::image::Handle>),
     Trending(Vec<Trend>),
@@ -265,31 +272,104 @@ pub struct SeriesView {
     pub failed: Option<String>,
     pub source: Option<SourceId>,
     pub progress: HashMap<ChapterNo, Progress>,
+    /// Downloaded chapters and their files.
+    pub downloads: Vec<(ChapterNo, PathBuf)>,
+    /// The chosen source's chapters and the downloaded ones, ascending.
+    chapters: Vec<ChapterRef>,
 }
 
 impl SeriesView {
-    /// The chosen source's chapters, ascending.
-    pub fn chapters(&self) -> &[ChapterRef] {
-        match (&self.group, &self.source) {
-            (Some(group), Some(source)) => {
-                group.source(source).map(|s| &s.chapters[..]).unwrap_or(&[])
-            }
-            _ => &[],
-        }
+    fn new(
+        series: Series,
+        progress: HashMap<ChapterNo, Progress>,
+        downloads: Vec<(ChapterNo, PathBuf)>,
+    ) -> SeriesView {
+        let mut view = SeriesView {
+            series,
+            group: None,
+            failed: None,
+            source: None,
+            progress,
+            downloads,
+            chapters: Vec::new(),
+        };
+        view.rebuild();
+        view
     }
 
-    /// The chapter and page reading picks up at on the chosen source.
+    /// The chosen source's chapters and the downloaded ones, ascending.
+    pub fn chapters(&self) -> &[ChapterRef] {
+        &self.chapters
+    }
+
+    fn set_group(&mut self, group: TitleGroup) {
+        self.source = Some(starting_source(&group, &self.progress));
+        self.group = Some(group);
+        self.failed = None;
+        self.rebuild();
+    }
+
+    fn set_source(&mut self, source: SourceId) {
+        self.source = Some(source);
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
+        let mut chapters = match (&self.group, &self.source) {
+            (Some(group), Some(source)) => group
+                .source(source)
+                .map(|s| s.chapters.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for (number, path) in &self.downloads {
+            if !chapters.iter().any(|c| c.number == *number) {
+                chapters.push(local::chapter(*number, path));
+            }
+        }
+        chapters.sort_by_key(|c| c.number);
+        self.chapters = chapters;
+    }
+
+    pub fn downloaded(&self, number: ChapterNo) -> bool {
+        self.downloads.iter().any(|(n, _)| *n == number)
+    }
+
+    /// The source progress is saved on: the chosen one, else the downloads.
+    pub fn progress_source(&self) -> SourceId {
+        self.source.clone().unwrap_or_else(local::id)
+    }
+
+    /// The chapter and page reading picks up at.
     pub fn resume(&self) -> Option<(usize, u32)> {
-        let source = self.source.as_ref()?;
-        let chapters = self.chapters();
-        let numbers: Vec<ChapterNo> = chapters.iter().map(|c| c.number).collect();
+        let numbers: Vec<ChapterNo> = self.chapters.iter().map(|c| c.number).collect();
         let n = resume_chapter(&numbers, &self.progress)?;
-        let index = chapters.iter().position(|c| c.number == n)?;
-        Some((index, resume_page(self.progress.get(&n), source)))
+        let index = self.chapters.iter().position(|c| c.number == n)?;
+        let progress = self.progress.get(&n);
+        let page = match progress {
+            // A downloaded chapter is the same file whichever source saved the page.
+            Some(p) if !p.read && self.downloaded(n) => p.last_page.unwrap_or(0),
+            _ => resume_page(progress, &self.progress_source()),
+        };
+        Some((index, page))
+    }
+
+    /// Where reading picks up when that's a downloaded chapter left partway: readable
+    /// before any source answers.
+    pub fn resume_downloaded(&self) -> Option<(usize, u32)> {
+        let (&n, p) = self
+            .progress
+            .iter()
+            .max_by_key(|(n, p)| (p.updated_at, **n))?;
+        if p.read || !self.downloaded(n) {
+            return None;
+        }
+        let index = self.chapters.iter().position(|c| c.number == n)?;
+        Some((index, p.last_page.unwrap_or(0)))
     }
 
     pub fn read_count(&self) -> usize {
-        self.chapters()
+        self.chapters
             .iter()
             .filter(|c| self.progress.get(&c.number).is_some_and(|p| p.read))
             .count()
@@ -313,17 +393,39 @@ fn starting_source(group: &TitleGroup, progress: &HashMap<ChapterNo, Progress>) 
         .unwrap_or_else(|| group.best_source())
 }
 
-fn open_series(db: &Db, group: TitleGroup) -> anyhow::Result<SeriesView> {
+fn open_series(db: &Db, group: TitleGroup, download_dir: &Path) -> anyhow::Result<SeriesView> {
     let series = db.series(&group.keys, &group.title)?;
     let progress = db.progress(series.id)?;
-    let source = starting_source(&group, &progress);
-    Ok(SeriesView {
-        series,
-        group: Some(group),
-        failed: None,
-        source: Some(source),
-        progress,
-    })
+    remember_sources(db, series.id, &group)?;
+    let downloads = downloaded(download_dir, &series.title);
+    let mut view = SeriesView::new(series, progress, downloads);
+    view.set_group(group);
+    Ok(view)
+}
+
+/// Keeps where a series was found, so opening it again needn't search.
+fn remember_sources(db: &Db, series: i64, group: &TitleGroup) -> anyhow::Result<()> {
+    let found: Vec<MangaRef> = group.sources.iter().map(|s| s.manga.clone()).collect();
+    db.set_series_sources(series, &found)
+}
+
+/// The installed sources a series was found on before, with its entry on each.
+fn known_entries(ctx: &Ctx, series: i64) -> Vec<(Arc<dyn Source>, MangaRef)> {
+    let entries = ctx.db.series_sources(series).unwrap_or_default();
+    entries
+        .into_iter()
+        .filter_map(|e| {
+            let source = ctx.sources.iter().find(|s| s.id().slug() == e.source)?;
+            let manga = MangaRef {
+                source: source.id(),
+                id: e.id,
+                title: e.title,
+                alt_titles: Vec::new(),
+                url: e.url,
+            };
+            Some((source.clone(), manga))
+        })
+        .collect()
 }
 
 /// The search result that is the library series `id`.
@@ -669,7 +771,7 @@ impl App {
                 else {
                     return Task::none();
                 };
-                match open_series(&ctx.db, group) {
+                match open_series(&ctx.db, group, &ctx.config.download_dir) {
                     Ok(view) => {
                         let title = view.series.title.clone();
                         let id = view.series.id;
@@ -688,23 +790,39 @@ impl App {
                 };
                 let series = entry.series.clone();
                 let title = series.title.clone();
-                self.series = Some(SeriesView {
-                    series,
-                    group: None,
-                    failed: None,
-                    source: None,
-                    progress: ctx.db.progress(id).unwrap_or_default(),
-                });
+                let downloads = downloaded(&ctx.config.download_dir, &title);
+                let progress = ctx.db.progress(id).unwrap_or_default();
+                let view = SeriesView::new(series, progress, downloads);
+                // A downloaded chapter left partway opens now; the sources can follow.
+                let at = view.resume_downloaded().filter(|_| read);
+                self.series = Some(view);
                 self.more = false;
-                let banner = self.want_banner(&title);
-                let sources = ctx.sources.clone();
-                let job = self
-                    .rt
-                    .spawn(async move { search_all(&sources, &title).await });
-                let found = Task::perform(job, move |outcome| {
-                    Message::Found(id, read, outcome.map(Arc::new).map_err(|e| e.to_string()))
-                });
-                Task::batch([banner, found])
+                let mut tasks = vec![
+                    self.want_banner(&title),
+                    self.look_up(&ctx, id, read && at.is_none(), title),
+                ];
+                if let Some((index, page)) = at {
+                    tasks.push(self.open_reader(&ctx, index, page));
+                }
+                Task::batch(tasks)
+            }
+            Message::Known(id, read, group) => {
+                let Some(view) = self.series.as_mut().filter(|v| v.series.id == id) else {
+                    return Task::none();
+                };
+                match group {
+                    Some(group) => {
+                        view.set_group(*group);
+                        if read {
+                            return self.update(Message::Continue);
+                        }
+                        Task::none()
+                    }
+                    None => {
+                        let title = view.series.title.clone();
+                        self.search_series(&ctx, id, read, title)
+                    }
+                }
             }
             Message::Found(id, read, outcome) => {
                 let Some(view) = self.series.as_mut().filter(|v| v.series.id == id) else {
@@ -717,8 +835,13 @@ impl App {
                 });
                 match found {
                     Ok(group) => {
-                        view.source = Some(starting_source(&group, &view.progress));
-                        view.group = Some(group);
+                        if let Err(e) = remember_sources(&ctx.db, id, &group) {
+                            self.notes.push(format!("{e:#}"));
+                        }
+                        let Some(view) = self.series.as_mut() else {
+                            return Task::none();
+                        };
+                        view.set_group(group);
                         if read {
                             return self.update(Message::Continue);
                         }
@@ -756,7 +879,7 @@ impl App {
             Message::Drag => window::latest().and_then(window::drag),
             Message::PickSource(views::SourceChoice(id)) => {
                 if let Some(view) = &mut self.series {
-                    view.source = Some(id);
+                    view.set_source(id);
                 }
                 Task::none()
             }
@@ -814,18 +937,43 @@ impl App {
         }
     }
 
+    /// Finds a library series' chapters: from the sources it was found on before when
+    /// there are any, else by searching every source.
+    fn look_up(&self, ctx: &Ctx, id: i64, read: bool, title: String) -> Task<Message> {
+        let entries = known_entries(ctx, id);
+        if entries.is_empty() {
+            return self.search_series(ctx, id, read, title);
+        }
+        let job = self.rt.spawn(async move { known(&entries, &title).await });
+        Task::perform(job, move |group| {
+            Message::Known(id, read, group.ok().flatten().map(Box::new))
+        })
+    }
+
+    fn search_series(&self, ctx: &Ctx, id: i64, read: bool, title: String) -> Task<Message> {
+        let sources = ctx.sources.clone();
+        let job = self
+            .rt
+            .spawn(async move { search_all(&sources, &title).await });
+        Task::perform(job, move |outcome| {
+            Message::Found(id, read, outcome.map(Arc::new).map_err(|e| e.to_string()))
+        })
+    }
+
     fn open_reader(&mut self, ctx: &Ctx, index: usize, page: u32) -> Task<Message> {
         let Some(view) = &self.series else {
             return Task::none();
         };
-        let Some(id) = &view.source else {
-            return Task::none();
+        let online = view
+            .source
+            .as_ref()
+            .and_then(|id| ctx.sources.iter().find(|s| s.id() == *id).cloned());
+        let gone = match (&view.source, &online) {
+            (Some(id), None) => Some(format!("{} isn't installed anymore.", id.name())),
+            _ => None,
         };
-        let Some(source) = ctx.sources.iter().find(|s| s.id() == *id).cloned() else {
-            self.notes
-                .push(format!("{} isn't installed anymore.", id.name()));
-            return Task::none();
-        };
+        // Downloaded chapters read from disk; the rest from the source.
+        let source: Arc<dyn Source> = Arc::new(local::Downloads::new(&view.downloads, online));
         let (reader, task) = Reader::open(
             &self.rt,
             Opening {
@@ -841,6 +989,7 @@ impl App {
             },
         );
         self.reader = Some(reader);
+        self.notes.extend(gone);
         task.map(Message::Reader)
     }
 
@@ -1086,7 +1235,7 @@ mod tests {
     #[test]
     fn a_new_series_opens_on_the_best_source_at_chapter_one() {
         let db = Db::open_in_memory().unwrap();
-        let view = open_series(&db, group(&["title"])).unwrap();
+        let view = open_series(&db, group(&["title"]), Path::new("/nowhere")).unwrap();
         assert_eq!(view.source, Some(alpha()));
         assert_eq!(view.resume(), Some((0, 0)));
         assert_eq!(view.read_count(), 0);
@@ -1100,10 +1249,71 @@ mod tests {
         db.set_read(series.id, ChapterNo::parse("1").unwrap(), true)
             .unwrap();
         db.save_page(series.id, two, &beta(), 7, 20).unwrap();
-        let view = open_series(&db, group(&["title"])).unwrap();
+        let view = open_series(&db, group(&["title"]), Path::new("/nowhere")).unwrap();
         assert_eq!(view.source, Some(beta()));
         assert_eq!(view.resume(), Some((1, 7)));
         assert_eq!(view.read_count(), 1);
+    }
+
+    #[test]
+    fn opening_a_series_remembers_where_it_was_found() {
+        let db = Db::open_in_memory().unwrap();
+        let view = open_series(&db, group(&["title"]), Path::new("/nowhere")).unwrap();
+        let found: Vec<String> = db
+            .series_sources(view.series.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.source)
+            .collect();
+        assert_eq!(found, ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn downloaded_chapters_join_the_list_and_resume_before_the_sources_answer() {
+        use hon_core::download::{Format, chapter_path, test_images, write_chapter};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let series = db.series(&["title".into()], "Title").unwrap();
+        for n in ["2", "7"] {
+            let path = chapter_path(
+                dir.path(),
+                "Title",
+                ChapterNo::parse(n).unwrap(),
+                Format::Cbz,
+            );
+            write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, &path).unwrap();
+        }
+        let seven = ChapterNo::parse("7").unwrap();
+        db.save_page(series.id, seven, &beta(), 4, 20).unwrap();
+        let downloads = downloaded(dir.path(), "Title");
+        let mut view = SeriesView::new(series.clone(), db.progress(series.id).unwrap(), downloads);
+
+        // Before any source answers: only the downloads, and reading picks up in 7.
+        let numbers = |v: &SeriesView| -> Vec<String> {
+            v.chapters().iter().map(|c| c.number.to_string()).collect()
+        };
+        assert_eq!(numbers(&view), ["2", "7"]);
+        assert_eq!(view.resume_downloaded(), Some((1, 4)));
+
+        // With a source: its chapters, plus the downloaded ones it doesn't have.
+        view.set_group(group(&["title"]));
+        assert_eq!(view.source, Some(beta()), "where progress was saved");
+        assert_eq!(numbers(&view), ["1", "2", "7"]);
+        assert_eq!(view.chapters()[2].source, local::id());
+        view.set_source(alpha());
+        assert_eq!(numbers(&view), ["1", "2", "3", "7"]);
+
+        // A page saved while reading the download without a source still resumes.
+        db.save_page(series.id, seven, &local::id(), 6, 9).unwrap();
+        view.progress = db.progress(series.id).unwrap();
+        assert_eq!(view.resume(), Some((3, 6)));
+
+        // A chapter that isn't downloaded waits for the sources.
+        db.save_page(series.id, ChapterNo::parse("3").unwrap(), &alpha(), 1, 9)
+            .unwrap();
+        let progress = db.progress(series.id).unwrap();
+        let later = SeriesView::new(series, progress, Vec::new());
+        assert_eq!(later.resume_downloaded(), None);
     }
 
     #[test]

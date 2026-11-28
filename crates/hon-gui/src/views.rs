@@ -1210,6 +1210,13 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
             facts = facts.push(pill(genre.clone(), TEXT, false));
         }
     }
+    if !view.downloads.is_empty() {
+        let count = match view.downloads.len() {
+            1 => "1 chapter downloaded".to_string(),
+            n => format!("{n} chapters downloaded"),
+        };
+        facts = facts.push(pill(count, TEXT, false));
+    }
     let mut info = column![
         text(title).font(theme::BLACK).size(48).line_height(1.02),
         facts
@@ -1218,30 +1225,30 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
     .max_width(820);
 
     let mut actions = Row::new().spacing(10).align_y(Alignment::Center);
+    if let Some((i, page)) = view.resume() {
+        let ch = &chapters[i];
+        let label = match (page, view.progress.get(&ch.number)) {
+            (0, Some(p)) if p.read => format!("Read chapter {} again", ch.number),
+            (0, _) if i == 0 && view.progress.is_empty() => "Start reading".to_string(),
+            (0, _) => format!("Read chapter {}", ch.number),
+            (p, _) => format!("Continue chapter {}, page {}", ch.number, p + 1),
+        };
+        actions = actions.push(
+            button(
+                row![
+                    icon(icon::PLAY, 15.0),
+                    text(label).font(theme::BOLD).size(15)
+                ]
+                .spacing(9)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::Continue)
+            .padding([12, 26])
+            .style(theme::primary),
+        );
+    }
+    actions = actions.push(favorite_button(app, view.series.id));
     if let (Some(group), Some(source)) = (&view.group, &view.source) {
-        if let Some((i, page)) = view.resume() {
-            let ch = &chapters[i];
-            let label = match (page, view.progress.get(&ch.number)) {
-                (0, Some(p)) if p.read => format!("Read chapter {} again", ch.number),
-                (0, _) if i == 0 && view.progress.is_empty() => "Start reading".to_string(),
-                (0, _) => format!("Read chapter {}", ch.number),
-                (p, _) => format!("Continue chapter {}, page {}", ch.number, p + 1),
-            };
-            actions = actions.push(
-                button(
-                    row![
-                        icon(icon::PLAY, 15.0),
-                        text(label).font(theme::BOLD).size(15)
-                    ]
-                    .spacing(9)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::Continue)
-                .padding([12, 26])
-                .style(theme::primary),
-            );
-        }
-        actions = actions.push(favorite_button(app, view.series.id));
         let choices: Vec<SourceChoice> = group
             .sources
             .iter()
@@ -1262,8 +1269,14 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
             .push(picker);
     } else if let Some(e) = &view.failed {
         info = info.push(text(e).size(14).color(MUTED));
-    } else {
+    } else if view.downloads.is_empty() {
         info = info.push(text("Finding it on your sources").size(14).color(MUTED));
+    } else {
+        info = info.push(
+            text("Your downloaded chapters are ready. Finding the rest on your sources.")
+                .size(14)
+                .color(MUTED),
+        );
     }
     info = info.push(actions);
 
@@ -1364,9 +1377,8 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
 }
 
 fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element<'a, Message> {
-    let Some(source) = &view.source else {
-        return space().into();
-    };
+    let source = view.progress_source();
+    let source = &source;
     let chapters = view.chapters();
     let order: Box<dyn Iterator<Item = usize>> = if app.newest_first {
         Box::new((0..chapters.len()).rev())
@@ -1392,8 +1404,9 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
             list = list.push(hairline());
         }
         shown += 1;
+        let here = view.downloaded(ch.number);
         let in_progress = match progress {
-            Some(p) if !p.read && p.source.as_deref() == Some(source.slug()) => {
+            Some(p) if !p.read && (here || p.source.as_deref() == Some(source.slug())) => {
                 match (p.last_page, p.page_count) {
                     (Some(page), Some(count)) => Some((page + 1, count)),
                     _ => None,
@@ -1425,6 +1438,13 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
         if !read && is_new(ch.published) {
             name = name.push(pill("New".into(), ACCENT, true));
         }
+        if here {
+            name = name.push(tip(
+                icon(icon::DOWNLOADED, 14.0).color(MUTED),
+                "Downloaded",
+                tooltip::Position::Top,
+            ));
+        }
         let mut label = row![container(name).width(Length::Fill)]
             .spacing(16)
             .align_y(Alignment::Center);
@@ -1439,10 +1459,11 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
                 );
         }
         label = label.push(text(date).size(12).color(FAINT).width(96));
-        let page = if read {
-            0
-        } else {
-            resume_page(progress, source)
+        let page = match (read, here) {
+            (true, _) => 0,
+            // A downloaded chapter is the same file whichever source it came from.
+            (false, true) => progress.and_then(|p| p.last_page).unwrap_or(0),
+            (false, false) => resume_page(progress, source),
         };
         let open = button(label)
             .on_press(Message::Read(i, page))

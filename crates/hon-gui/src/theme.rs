@@ -74,6 +74,7 @@ pub mod icon {
     pub const FLAME: char = '\u{e0d7}';
     pub const BOOK: char = '\u{e063}';
     pub const BOOKMARK: char = '\u{e064}';
+    pub const DOWNLOADED: char = '\u{e0b6}';
     pub const BOOKMARKED: char = '\u{e523}';
     pub const ZOOM: char = '\u{e1b5}';
     pub const MAGNIFIER: char = '\u{e53b}';

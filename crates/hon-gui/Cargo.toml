@@ -19,6 +19,7 @@ dist = false
 hon.workspace = true
 hon-core.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 futures.workspace = true
 iced.workspace = true
 image.workspace = true
