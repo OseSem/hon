@@ -522,6 +522,14 @@ impl App {
         }
     }
 
+    /// Drops the search results, and any search still running.
+    fn clear_search(&mut self) {
+        self.outcome = None;
+        self.searching = false;
+        self.read_first = false;
+        self.generation += 1;
+    }
+
     fn load_trending(&self) -> Task<Message> {
         let Some(covers) = self.covers.clone().filter(|_| self.prefs.covers) else {
             return Task::none();
@@ -717,11 +725,19 @@ impl App {
             }
             Message::Query(q) => {
                 self.query = q;
+                // Erasing the search goes back to what Discover shows without one.
+                if self.query.trim().is_empty() {
+                    self.clear_search();
+                }
                 Task::none()
             }
             Message::Search => {
                 let query = self.query.trim().to_string();
                 if query.is_empty() {
+                    self.clear_search();
+                    self.series = None;
+                    self.reader = None;
+                    self.screen = Screen::Discover;
                     return Task::none();
                 }
                 self.generation += 1;
@@ -760,10 +776,8 @@ impl App {
                 Task::batch([covers, self.update(Message::Continue)])
             }
             Message::ClearSearch => {
-                self.outcome = None;
                 self.query.clear();
-                self.generation += 1;
-                self.searching = false;
+                self.clear_search();
                 Task::none()
             }
             Message::OpenResult(i) => {
