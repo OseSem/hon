@@ -67,16 +67,24 @@ pub mod icon {
     pub const SORT: char = '\u{e380}';
     pub const PANEL: char = '\u{e12d}';
     pub const COLUMNS: char = '\u{e09c}';
-    pub const MAXIMIZE: char = '\u{e115}';
     pub const CLOSE: char = '\u{e1b1}';
     pub const KEYBOARD: char = '\u{e283}';
-    pub const PLUS: char = '\u{e140}';
-    pub const MINUS: char = '\u{e11f}';
     pub const SCROLL: char = '\u{e4d5}';
     pub const PAGE: char = '\u{e37a}';
-    pub const WIDTH: char = '\u{e1c5}';
     pub const FLAME: char = '\u{e0d7}';
     pub const BOOK: char = '\u{e063}';
+    pub const BOOKMARK: char = '\u{e064}';
+    pub const BOOKMARKED: char = '\u{e523}';
+    pub const ZOOM: char = '\u{e1b5}';
+    pub const MAGNIFIER: char = '\u{e53b}';
+    pub const ROTATE: char = '\u{e14c}';
+    pub const FULLSCREEN: char = '\u{e115}';
+    pub const WINDOWED: char = '\u{e11d}';
+    pub const SLIDERS: char = '\u{e299}';
+    pub const SAVE: char = '\u{e540}';
+    pub const PAUSE: char = '\u{e131}';
+    pub const SKIP_BACK: char = '\u{e162}';
+    pub const SKIP_FORWARD: char = '\u{e163}';
 }
 
 pub fn icon<'a>(glyph: char, size: f32) -> Text<'a> {
@@ -490,6 +498,20 @@ pub fn shadow(r: f32) -> impl Fn(&Theme) -> container::Style {
             color: alpha(Color::BLACK, 0.6),
             offset: Vector::new(0.0, 12.0),
             blur_radius: 32.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The magnifying glass's rim, in the series' color.
+pub fn lens(accent: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(accent.into()),
+        border: round(200.0),
+        shadow: Shadow {
+            color: alpha(Color::BLACK, 0.6),
+            offset: Vector::new(0.0, 10.0),
+            blur_radius: 28.0,
         },
         ..container::Style::default()
     }

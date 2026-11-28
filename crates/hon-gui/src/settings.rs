@@ -1,10 +1,12 @@
 //! Preferences, kept in `gui.json` next to hon's database: how the reader shows pages, how
-//! the library is sorted and shown, and which series are favorites.
+//! the library is sorted and shown, which series are favorites, and bookmarked pages.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::look::Look;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -23,6 +25,7 @@ pub enum Backdrop {
     #[default]
     Ink,
     Black,
+    Gray,
     Paper,
 }
 
@@ -35,6 +38,25 @@ pub enum Fit {
     Page,
     /// As wide as the window, scrolled when taller.
     Width,
+    /// As tall as the window, scrolled sideways when wider.
+    Height,
+    /// One image pixel to one screen point, scrolled both ways.
+    Original,
+}
+
+/// Where clicks on a page go: back, forward, or to the bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Zones {
+    /// Left and right thirds turn; the middle shows the bars.
+    #[default]
+    Edges,
+    /// Left column and top middle go back; right column and bottom middle go forward.
+    LShape,
+    /// The left third goes back; the rest goes forward, but its top shows the bars.
+    Kindle,
+    /// Clicks only show or hide the bars.
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -51,6 +73,24 @@ pub struct Settings {
     pub thumbnails: bool,
     pub backdrop: Backdrop,
     pub fit: Fit,
+    /// Space between pages in the strip.
+    pub gaps: bool,
+    pub zones: Zones,
+    /// Swap what the left and right zones do.
+    pub invert_zones: bool,
+    /// Show the page number over the page while the bars are hidden.
+    pub page_number: bool,
+    /// 0.3 (dim) to 1 (as is).
+    pub brightness: f32,
+    /// 0 (none) to 1 (strong): a warm tint for reading at night.
+    pub warmth: f32,
+    /// Auto-scroll speed in the strip, in points per second.
+    pub scroll_speed: f32,
+    pub crop: bool,
+    /// -1 to 1.
+    pub contrast: f32,
+    pub greyscale: bool,
+    pub invert: bool,
 }
 
 impl Default for Settings {
@@ -63,8 +103,58 @@ impl Default for Settings {
             thumbnails: false,
             backdrop: Backdrop::Ink,
             fit: Fit::Page,
+            gaps: false,
+            zones: Zones::Edges,
+            invert_zones: false,
+            page_number: true,
+            brightness: 1.0,
+            warmth: 0.0,
+            scroll_speed: 120.0,
+            crop: false,
+            contrast: 0.0,
+            greyscale: false,
+            invert: false,
         }
     }
+}
+
+impl Settings {
+    /// The settings that change a page's pixels.
+    pub fn look(&self) -> Look {
+        Look {
+            crop: self.crop,
+            contrast: self.contrast,
+            greyscale: self.greyscale,
+            invert: self.invert,
+        }
+    }
+}
+
+/// A bookmarked page: the chapter's number as shown, and the 0-based page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub chapter: String,
+    pub page: u32,
+}
+
+impl Bookmark {
+    fn key(&self) -> (f64, u32) {
+        (self.chapter.parse().unwrap_or(f64::MAX), self.page)
+    }
+}
+
+/// Adds the bookmark, or removes it when it's there. Keeps them in reading order.
+pub fn toggle_bookmark(marks: &mut Vec<Bookmark>, mark: Bookmark) {
+    if let Some(i) = marks.iter().position(|m| *m == mark) {
+        marks.remove(i);
+        return;
+    }
+    marks.push(mark);
+    marks.sort_by(|a, b| {
+        a.key()
+            .partial_cmp(&b.key())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -94,6 +184,8 @@ pub struct Prefs {
     pub favorites: BTreeSet<i64>,
     /// Look covers up on AniList.
     pub covers: bool,
+    /// Bookmarked pages by series id.
+    pub bookmarks: BTreeMap<i64, Vec<Bookmark>>,
 }
 
 impl Default for Prefs {
@@ -104,6 +196,7 @@ impl Default for Prefs {
             view: View::Covers,
             favorites: BTreeSet::new(),
             covers: true,
+            bookmarks: BTreeMap::new(),
         }
     }
 }
@@ -151,9 +244,18 @@ mod tests {
         assert_eq!(store.load(), Prefs::default());
         let mut changed = Prefs::default();
         changed.reader.mode = Mode::Pages;
-        changed.reader.backdrop = Backdrop::Paper;
+        changed.reader.backdrop = Backdrop::Gray;
+        changed.reader.zones = Zones::LShape;
+        changed.reader.fit = Fit::Original;
         changed.sort = Sort::Title;
         changed.favorites.insert(7);
+        changed.bookmarks.insert(
+            7,
+            vec![Bookmark {
+                chapter: "12".into(),
+                page: 4,
+            }],
+        );
         store.save(&changed).unwrap();
         assert_eq!(store.load(), changed);
         std::fs::write(
@@ -164,7 +266,28 @@ mod tests {
         let partial = store.load();
         assert_eq!(partial.reader.mode, Mode::Pages);
         assert!(partial.reader.right_to_left);
+        assert!(partial.reader.page_number);
+        assert_eq!(partial.reader.brightness, 1.0);
         assert_eq!(partial.view, View::List);
         assert!(partial.covers);
+    }
+
+    #[test]
+    fn bookmarks_toggle_and_stay_in_reading_order() {
+        let mark = |chapter: &str, page| Bookmark {
+            chapter: chapter.into(),
+            page,
+        };
+        let mut marks = Vec::new();
+        toggle_bookmark(&mut marks, mark("10", 3));
+        toggle_bookmark(&mut marks, mark("2", 7));
+        toggle_bookmark(&mut marks, mark("10.5", 0));
+        toggle_bookmark(&mut marks, mark("10", 1));
+        assert_eq!(
+            marks,
+            [mark("2", 7), mark("10", 1), mark("10", 3), mark("10.5", 0)]
+        );
+        toggle_bookmark(&mut marks, mark("10", 3));
+        assert_eq!(marks, [mark("2", 7), mark("10", 1), mark("10.5", 0)]);
     }
 }

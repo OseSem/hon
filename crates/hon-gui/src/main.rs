@@ -3,6 +3,7 @@
 //! as the terminal app, so either one picks up where the other left off.
 
 mod covers;
+mod look;
 mod reader;
 mod settings;
 mod strip;
@@ -385,17 +386,18 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
+        let mut subs = vec![
             keyboard::listen().map(Message::Key),
             window::resize_events().map(|(_, size)| Message::Resized(size)),
-        ])
+        ];
+        if self.reader.as_ref().is_some_and(Reader::autoscrolling) {
+            subs.push(window::frames().map(|at| Message::Reader(reader::Msg::Frame(at))));
+        }
+        Subscription::batch(subs)
     }
 
-    fn reader_viewport(&self) -> (f32, f32) {
-        (
-            self.window.width,
-            self.window.height - reader::BAR_H - reader::BOTTOM_H,
-        )
+    fn window_size(&self) -> (f32, f32) {
+        (self.window.width, self.window.height)
     }
 
     fn refresh_library(&mut self) -> Task<Message> {
@@ -492,14 +494,36 @@ impl App {
     }
 
     /// Takes in the reader's settings, which change as you read.
+    /// Takes in the reader's settings and bookmarks, which change as you read.
     fn save_settings(&mut self) {
         let Some(reader) = &self.reader else { return };
         let settings = reader.settings();
-        if settings == self.prefs.reader {
+        let id = reader.series.id;
+        let marks = reader.bookmarks();
+        let saved = self
+            .prefs
+            .bookmarks
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if settings == self.prefs.reader && marks == saved {
             return;
         }
         self.prefs.reader = settings;
+        if marks.is_empty() {
+            self.prefs.bookmarks.remove(&id);
+        } else {
+            self.prefs.bookmarks.insert(id, marks.to_vec());
+        }
         self.save_prefs();
+    }
+
+    pub fn bookmarks(&self, series: i64) -> &[settings::Bookmark] {
+        self.prefs
+            .bookmarks
+            .get(&series)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     fn save_prefs(&mut self) {
@@ -777,9 +801,9 @@ impl App {
             Message::Key(event) => self.key(event, &ctx),
             Message::Resized(size) => {
                 self.window = size;
-                let viewport = self.reader_viewport();
+                let viewport = self.window_size();
                 match &mut self.reader {
-                    Some(reader) => reader.resize(viewport).map(Message::Reader),
+                    Some(reader) => reader.set_window(viewport).map(Message::Reader),
                     None => Task::none(),
                 }
             }
@@ -810,9 +834,10 @@ impl App {
                 chapters: view.chapters().to_vec(),
                 index,
                 page,
-                viewport: self.reader_viewport(),
+                window: self.window_size(),
                 settings: self.prefs.reader,
                 cover_color: self.cover(&view.series.title).and_then(|c| c.color),
+                bookmarks: self.bookmarks(view.series.id).to_vec(),
             },
         );
         self.reader = Some(reader);
@@ -822,6 +847,9 @@ impl App {
     fn back(&mut self, ctx: &Ctx) -> Task<Message> {
         if std::mem::take(&mut self.help) {
             return Task::none();
+        }
+        if let Some(task) = self.reader.as_mut().and_then(Reader::escape) {
+            return task.map(Message::Reader);
         }
         if self.reader.take().is_some() {
             if let Some(view) = &mut self.series {
@@ -861,48 +889,55 @@ impl App {
             Scroll(f32),
             Send(reader::Msg),
         }
+        use reader::{Msg as R, Setting};
         let pages = reader.mode() == Mode::Pages;
+        let settings = reader.settings();
         // Turning towards the left goes forward when reading right to left.
         let left = if reader.right_to_left() { 1 } else { -1 };
         let screen = reader.viewport_height() * 0.85;
         let step = |forward: bool, distance: f32| {
             let sign = if forward { 1 } else { -1 };
             if pages {
-                Do::Send(reader::Msg::Turn(sign))
+                Do::Send(R::Turn(sign))
             } else {
                 Do::Scroll(sign as f32 * distance)
             }
         };
+        let set = |setting| Some(Do::Send(R::Set(setting)));
         let action = match key.as_ref() {
             Key::Named(Named::Space) => Some(step(!modifiers.shift(), screen)),
             Key::Named(Named::PageDown) => Some(step(true, screen)),
             Key::Named(Named::PageUp) => Some(step(false, screen)),
             Key::Named(Named::ArrowDown) | Key::Character("j") => Some(step(true, 120.0)),
             Key::Named(Named::ArrowUp) | Key::Character("k") => Some(step(false, 120.0)),
-            Key::Named(Named::ArrowLeft) if pages => Some(Do::Send(reader::Msg::Turn(left))),
-            Key::Named(Named::ArrowRight) if pages => Some(Do::Send(reader::Msg::Turn(-left))),
+            Key::Named(Named::ArrowLeft) if pages => Some(Do::Send(R::Turn(left))),
+            Key::Named(Named::ArrowRight) if pages => Some(Do::Send(R::Turn(-left))),
             Key::Named(Named::ArrowRight) | Key::Character("n" | "l") => {
-                reader.next().map(|i| Do::Send(reader::Msg::Chapter(i)))
+                reader.next().map(|i| Do::Send(R::Chapter(i)))
             }
             Key::Named(Named::ArrowLeft) | Key::Character("p" | "h") => {
-                reader.previous().map(|i| Do::Send(reader::Msg::Chapter(i)))
+                reader.previous().map(|i| Do::Send(R::Chapter(i)))
             }
-            Key::Character("+" | "=") => Some(Do::Send(reader::Msg::Zoom(1.15))),
-            Key::Character("-") => Some(Do::Send(reader::Msg::Zoom(1.0 / 1.15))),
-            Key::Character("f") => Some(Do::Send(reader::Msg::ToggleBars)),
-            Key::Character("t") => Some(Do::Send(reader::Msg::Thumbnails(
-                !reader.settings().thumbnails,
-            ))),
-            Key::Character("d") => Some(Do::Send(reader::Msg::TwoPages(
-                !reader.settings().two_pages,
-            ))),
-            Key::Named(Named::Home) => Some(Do::Send(reader::Msg::Seek(0))),
-            Key::Named(Named::End) => Some(Do::Send(reader::Msg::Seek(u16::MAX))),
-            Key::Character("m") => Some(Do::Send(reader::Msg::SetMode(if pages {
-                Mode::Strip
-            } else {
-                Mode::Pages
-            }))),
+            Key::Named(Named::Home) => Some(Do::Send(R::Seek(0))),
+            Key::Named(Named::End) => Some(Do::Send(R::Seek(u16::MAX))),
+            Key::Named(Named::Tab) => Some(Do::Send(R::ToggleBars)),
+            Key::Named(Named::F11) | Key::Character("f") => Some(Do::Send(R::ToggleFullscreen)),
+            Key::Character("+" | "=") => set(Setting::Zoom(settings.zoom * 1.1)),
+            Key::Character("-") => set(Setting::Zoom(settings.zoom / 1.1)),
+            Key::Character("t") => set(Setting::Thumbnails(!settings.thumbnails)),
+            Key::Character("d") => set(Setting::TwoPages(!settings.two_pages)),
+            Key::Character("m") => {
+                set(Setting::Mode(if pages { Mode::Strip } else { Mode::Pages }))
+            }
+            Key::Character("]") => set(Setting::Speed(settings.scroll_speed * 1.25)),
+            Key::Character("[") => set(Setting::Speed(settings.scroll_speed / 1.25)),
+            Key::Character("b") => Some(Do::Send(R::ToggleBookmark)),
+            Key::Character("g") => Some(Do::Send(R::ToggleMagnifier)),
+            Key::Character("z") => Some(Do::Send(R::ToggleZoom)),
+            Key::Character("r") => Some(Do::Send(R::Rotate)),
+            Key::Character("s") => Some(Do::Send(R::SavePage)),
+            Key::Character("a") => Some(Do::Send(R::ToggleAutoScroll)),
+            Key::Character("o") => Some(Do::Send(R::TogglePanel)),
             _ => None,
         };
         match action {

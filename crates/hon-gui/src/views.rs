@@ -43,13 +43,21 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Space, Page Down", "Next screen or page"),
     ("Shift+Space, Page Up", "Previous screen or page"),
     ("↓ ↑, j k", "Scroll, or turn a page"),
-    ("← →", "Turn a page, or change chapter while scrolling"),
+    ("← →", "Turn a page, or change chapter in the strip"),
     ("n, p", "Next or previous chapter"),
     ("Home, End", "First or last page"),
-    ("m", "Switch between scrolling and pages"),
+    ("m", "Long strip or pages"),
     ("d", "Two pages side by side"),
-    ("t", "Page thumbnails"),
-    ("f", "Hide or show the bars"),
+    ("b", "Bookmark the page"),
+    ("g", "Magnifying glass"),
+    ("z", "Zoom; scroll to zoom, drag to move"),
+    ("r", "Rotate the page"),
+    ("s", "Save the page as an image"),
+    ("a", "Scroll by itself; [ and ] change its speed"),
+    ("t", "Pages and bookmarks"),
+    ("o", "Reading settings"),
+    ("f, F11", "Full screen"),
+    ("Tab", "Hide or show the bars"),
     ("+ −", "Wider or narrower strip"),
     ("/", "Search"),
     ("?", "These shortcuts"),
@@ -163,21 +171,14 @@ fn sidebar<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
         .style(theme::nav(active))
     };
     let brand = mouse_area(
-        row![
-            container(text("本").size(15).color(theme::ON_ACCENT))
-                .center(28)
-                .style(theme::fill(ACCENT, 8.0)),
-            text("hon").font(theme::BLACK).size(24),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .padding(Padding {
-            top: TITLEBAR + 18.0,
-            right: 14.0,
-            bottom: 6.0,
-            left: 14.0,
-        })
-        .width(Length::Fill),
+        container(text("hon").font(theme::BLACK).size(26))
+            .padding(Padding {
+                top: TITLEBAR + 18.0,
+                right: 14.0,
+                bottom: 6.0,
+                left: 14.0,
+            })
+            .width(Length::Fill),
     )
     .on_press(Message::Drag);
     let nav = column![
@@ -1320,6 +1321,35 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
             );
         }
         body = body.push(about);
+    }
+    let marks = app.bookmarks(view.series.id);
+    if !marks.is_empty() && !chapters.is_empty() {
+        let chips = marks.iter().map(|mark| {
+            let index = chapters
+                .iter()
+                .position(|c| c.number.to_string() == mark.chapter);
+            button(
+                row![
+                    icon(icon::BOOKMARKED, 14.0).color(color),
+                    text(format!("Chapter {}, page {}", mark.chapter, mark.page + 1))
+                        .font(theme::SEMI)
+                        .size(13),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .on_press_maybe(index.map(|i| Message::Read(i, mark.page)))
+            .padding([8, 14])
+            .style(theme::tab(false))
+            .into()
+        });
+        body = body.push(
+            column![
+                heading(None, "Bookmarks"),
+                Row::with_children(chips).spacing(8).wrap()
+            ]
+            .spacing(14),
+        );
     }
     if !chapters.is_empty() {
         body = body.push(chapter_list(app, view, color));

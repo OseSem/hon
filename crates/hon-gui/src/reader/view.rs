@@ -1,0 +1,1282 @@
+//! What the reader draws: the bars, the pages (strip, pages, zoomed or between chapters),
+//! the overlays over them, and the side panels.
+
+use std::f32::consts::FRAC_PI_2;
+use std::time::Duration;
+
+use iced::widget::image::{self as picture, FilterMethod};
+use iced::widget::{
+    Column, Row, button, center, column, container, mouse_area, pick_list, row, scrollable, slider,
+    space, stack, text, tooltip,
+};
+use iced::{
+    Alignment, Color, ContentFit, Element, Length, Padding, Point, Radians, Rectangle, Rotation,
+    color,
+};
+
+use super::{
+    BAR_H, BOTTOM_H, ChapterRef, Edge, LENS, LENS_ZOOM, Load, Msg, PAGE_ID, PANEL_W, Reader,
+    STRIP_ID, Setting, Side, THUMB_W, THUMBS_W,
+};
+use crate::settings::{Backdrop, Fit, Mode, Zones};
+use crate::strip::{ASSUMED_RATIO, FOOTER_H};
+use crate::theme::{self, ACCENT, FAINT, MUTED, TEXT, icon};
+
+/// Where the bar's content starts: clear of the window buttons on macOS.
+const LIGHTS: f32 = if cfg!(target_os = "macos") {
+    84.0
+} else {
+    12.0
+};
+/// Space around a page in page mode.
+const MARGIN: f32 = 12.0;
+const GREY: Color = color!(0x3a3a40);
+const WARM: Color = color!(0xff8a2a);
+
+impl Reader {
+    pub fn view(&self) -> Element<'_, Msg> {
+        let mut middle = Row::new().height(Length::Fill);
+        if self.settings.thumbnails && self.ready() {
+            middle = middle.push(self.side_panel());
+        }
+        middle = middle.push(self.stage());
+        if self.panel {
+            middle = middle.push(self.settings_panel());
+        }
+        if !self.bars {
+            return column![self.progress_line(), middle].into();
+        }
+        column![self.bar(), self.progress_line(), middle, self.bottom()].into()
+    }
+
+    /// The pages, what's drawn over them, and the mouse handling for both.
+    fn stage(&self) -> Element<'_, Msg> {
+        let backdrop = match self.settings.backdrop {
+            Backdrop::Ink => theme::BG,
+            Backdrop::Black => Color::BLACK,
+            Backdrop::Gray => GREY,
+            Backdrop::Paper => theme::PAPER,
+        };
+        let content: Element<'_, Msg> = match &self.load {
+            Load::Listing => center(text("Loading pages").size(14).color(MUTED)).into(),
+            Load::Failed(e) => center(
+                column![
+                    text("This chapter's pages didn't load")
+                        .font(theme::HEAVY)
+                        .size(22),
+                    text(e.clone()).size(13).color(MUTED),
+                    button(text("Try again").font(theme::BOLD).size(14))
+                        .on_press(Msg::Retry)
+                        .padding([10, 22])
+                        .style(theme::primary),
+                ]
+                .spacing(12)
+                .max_width(560)
+                .align_x(Alignment::Center),
+            )
+            .into(),
+            Load::Ready => match self.mode() {
+                Mode::Strip => self.strip_view(),
+                Mode::Pages => self.page_view(),
+            },
+        };
+        let pages = mouse_area(
+            container(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::fill(backdrop, 0.0)),
+        )
+        .on_move(Msg::Pointer)
+        .on_press(Msg::Click)
+        .on_double_click(Msg::DoubleClick);
+
+        let mut layers: Vec<Element<'_, Msg>> = vec![pages.into()];
+        let cover = |c: Color| -> Element<'_, Msg> {
+            container(space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::fill(c, 0.0))
+                .into()
+        };
+        if self.settings.brightness < 0.99 {
+            layers.push(cover(theme::alpha(
+                Color::BLACK,
+                1.0 - self.settings.brightness,
+            )));
+        }
+        if self.settings.warmth > 0.01 {
+            layers.push(cover(theme::alpha(WARM, self.settings.warmth * 0.28)));
+        }
+        if let Some(lens) = self.lens() {
+            layers.push(lens);
+        }
+        if let Some(label) = self
+            .counter()
+            .filter(|_| !self.bars && self.settings.page_number)
+        {
+            layers.push(
+                container(
+                    container(text(label).font(theme::SEMI).size(12))
+                        .padding([5, 12])
+                        .style(theme::floating),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::End)
+                .padding(16)
+                .into(),
+            );
+        }
+        if self.zoomed {
+            layers.push(
+                container(
+                    container(
+                        text("Scroll to zoom, drag to move. Z or Esc to leave.")
+                            .font(theme::SEMI)
+                            .size(12),
+                    )
+                    .padding([6, 14])
+                    .style(theme::floating),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding(14)
+                .into(),
+            );
+        }
+        stack(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// "5 of 25", or "4–5 of 25" for two pages; `None` before the pages are listed.
+    fn counter(&self) -> Option<String> {
+        if !self.ready() {
+            return None;
+        }
+        let total = self.slots.len();
+        let current = self.current.unwrap_or(0);
+        if self.mode() == Mode::Pages {
+            let spread = self.spread_of(current);
+            if spread.len() > 1 {
+                return Some(format!("{}–{} of {total}", spread.start + 1, spread.end));
+            }
+        }
+        Some(format!("{} of {total}", current + 1))
+    }
+
+    fn strip_view(&self) -> Element<'_, Msg> {
+        let window = self.strip.window(self.offset, self.body().1);
+        let width = self.strip.width();
+        let gap = self.strip.gap();
+        let mut pages = Column::new()
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .push(space().height(self.strip.top(window.start)));
+        for i in window.clone() {
+            pages = pages.push(self.page_element(
+                i,
+                Length::Fixed(width),
+                Length::Fixed(self.strip.height(i)),
+                false,
+            ));
+            if i + 1 < self.strip.len() && gap > 0.0 {
+                pages = pages.push(space().height(gap));
+            }
+        }
+        let below = self.strip.top(self.strip.len()) - self.strip.top(window.end);
+        pages = pages.push(space().height(below)).push(
+            container(self.transition_card(Edge::End))
+                .center_x(Length::Fill)
+                .height(FOOTER_H)
+                .padding(Padding::default().top(40.0)),
+        );
+        scrollable(pages)
+            .id(STRIP_ID)
+            .on_scroll(Msg::Scrolled)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::scroll)
+            .into()
+    }
+
+    /// The pages on screen in page mode, as (page, left-to-right order).
+    fn shown(&self) -> Vec<usize> {
+        let spread = self.spread_of(self.page);
+        let mut pages: Vec<usize> = spread.collect();
+        // Facing pages meet in the middle; right to left puts the first on the right.
+        if self.right_to_left() {
+            pages.reverse();
+        }
+        pages
+    }
+
+    /// A page's size in pixels: the decoded size once decoded, else the header's, else a
+    /// guess from the usual page shape.
+    fn pixels(&self, i: usize) -> (f32, f32) {
+        match self.strip.size(i) {
+            Some((w, h)) => (w as f32, h as f32),
+            None => (1000.0, 1000.0 * ASSUMED_RATIO),
+        }
+    }
+
+    fn page_view(&self) -> Element<'_, Msg> {
+        if let Some(edge) = self.transition {
+            return center(self.transition_card(edge)).into();
+        }
+        let shown = self.shown();
+        if self.zoomed {
+            let i = self.page_under_pointer().unwrap_or(self.page);
+            if let Some(handle) = self.slots.get(i).and_then(|s| s.image.clone()) {
+                return picture::viewer(handle)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .min_scale(1.0)
+                    .max_scale(8.0)
+                    .scale_step(0.2)
+                    .filter_method(FilterMethod::Linear)
+                    .into();
+            }
+        }
+        let (bw, bh) = self.body();
+        match self.settings.fit {
+            Fit::Page => {
+                let half = shown.len() > 1;
+                let sides = shown.iter().enumerate().map(|(n, &i)| {
+                    let align = match (half, n) {
+                        (false, _) => Alignment::Center,
+                        (true, 0) => Alignment::End,
+                        (true, _) => Alignment::Start,
+                    };
+                    container(self.page_element(i, Length::Fill, Length::Fill, true))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(align)
+                        .into()
+                });
+                container(Row::with_children(sides))
+                    .padding(MARGIN)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
+            Fit::Width => {
+                let sides = shown
+                    .iter()
+                    .map(|&i| self.page_element(i, Length::Fill, Length::Shrink, true));
+                scrollable(
+                    container(Row::with_children(sides).align_y(Alignment::Start))
+                        .padding([0.0, MARGIN])
+                        .width(Length::Fill),
+                )
+                .id(PAGE_ID)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::scroll)
+                .into()
+            }
+            Fit::Height | Fit::Original => {
+                let height = bh - 2.0 * MARGIN;
+                let sizes: Vec<(f32, f32)> = shown
+                    .iter()
+                    .map(|&i| {
+                        let (w, h) = self.pixels(i);
+                        match self.settings.fit {
+                            Fit::Height => (height * w / h, height),
+                            _ => (w, h),
+                        }
+                    })
+                    .collect();
+                let content_w: f32 = sizes.iter().map(|s| s.0).sum();
+                let content_h = sizes.iter().map(|s| s.1).fold(0.0, f32::max);
+                let sides = shown.iter().zip(&sizes).map(|(&i, &(w, h))| {
+                    self.page_element(i, Length::Fixed(w), Length::Fixed(h), true)
+                });
+                // Centered while it fits; scrolled from its corner when it doesn't.
+                let pad = Padding {
+                    top: ((bh - content_h) / 2.0).max(MARGIN),
+                    bottom: MARGIN,
+                    left: ((bw - content_w) / 2.0).max(MARGIN),
+                    right: MARGIN,
+                };
+                scrollable(container(Row::with_children(sides)).padding(pad))
+                    .id(PAGE_ID)
+                    .direction(scrollable::Direction::Both {
+                        vertical: scrollable::Scrollbar::new(),
+                        horizontal: scrollable::Scrollbar::new(),
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(theme::scroll)
+                    .into()
+            }
+        }
+    }
+
+    fn page_element(
+        &self,
+        i: usize,
+        width: Length,
+        height: Length,
+        turnable: bool,
+    ) -> Element<'_, Msg> {
+        let slot = &self.slots[i];
+        // A placeholder has no size of its own to shrink to.
+        let (width, height) = match (slot.image.is_some(), width, height) {
+            (false, Length::Shrink, _) | (false, _, Length::Shrink) => (
+                Length::Fixed(self.body().0 * 0.6),
+                Length::Fixed(self.body().1 - 2.0 * MARGIN),
+            ),
+            _ => (width, height),
+        };
+        let marked = self.bookmarked(i);
+        let page: Element<'_, Msg> = match (&slot.image, &slot.error) {
+            (Some(handle), _) => {
+                let mut image = iced::widget::image(handle.clone())
+                    .width(width)
+                    .height(height)
+                    .content_fit(ContentFit::Contain)
+                    .filter_method(FilterMethod::Linear);
+                if turnable && self.rotation != 0 {
+                    image =
+                        image.rotation(Rotation::Solid(Radians(self.rotation as f32 * FRAC_PI_2)));
+                }
+                image.into()
+            }
+            (None, Some(e)) => {
+                placeholder(format!("Page {} didn't load: {e}", i + 1), width, height)
+            }
+            (None, None) => placeholder(format!("{}", i + 1), width, height),
+        };
+        if !marked || self.mode() == Mode::Pages {
+            return page;
+        }
+        // In the strip, a ribbon on bookmarked pages.
+        stack![
+            page,
+            container(
+                container(icon(icon::BOOKMARKED, 16.0).color(theme::ON_ACCENT))
+                    .padding(7)
+                    .style(theme::fill(ACCENT, 6.0))
+            )
+            .width(Length::Fill)
+            .align_x(Alignment::End)
+            .padding(10)
+        ]
+        .into()
+    }
+
+    /// Where each page shown in page mode fit to the window is drawn, in stage coordinates.
+    fn page_rects(&self) -> Vec<(usize, Rectangle)> {
+        let (bw, bh) = self.body();
+        let (aw, ah) = (bw - 2.0 * MARGIN, bh - 2.0 * MARGIN);
+        let shown = self.shown();
+        let slot_w = aw / shown.len() as f32;
+        shown
+            .iter()
+            .enumerate()
+            .map(|(n, &i)| {
+                let (iw, ih) = self.pixels(i);
+                let scale = (slot_w / iw).min(ah / ih);
+                let (dw, dh) = (iw * scale, ih * scale);
+                let x = match (shown.len(), n) {
+                    (1, _) => MARGIN + (aw - dw) / 2.0,
+                    (_, 0) => MARGIN + slot_w - dw,
+                    _ => MARGIN + slot_w * n as f32,
+                };
+                let y = MARGIN + (ah - dh) / 2.0;
+                (
+                    i,
+                    Rectangle {
+                        x,
+                        y,
+                        width: dw,
+                        height: dh,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn page_under_pointer(&self) -> Option<usize> {
+        let p = self.pointer?;
+        self.page_rects()
+            .into_iter()
+            .find(|(_, r)| r.contains(p))
+            .map(|(i, _)| i)
+    }
+
+    /// The magnifying glass: a circle over the pointer showing the page under it enlarged.
+    fn lens(&self) -> Option<Element<'_, Msg>> {
+        let p = self.pointer?;
+        if !self.magnifier || !self.ready() || self.zoomed || self.transition.is_some() {
+            return None;
+        }
+        let (i, rect) = match self.mode() {
+            Mode::Strip => {
+                let (bw, _) = self.body();
+                let width = self.strip.width();
+                let i = self.strip.page_at(self.offset + p.y);
+                let rect = Rectangle {
+                    x: (bw - width) / 2.0,
+                    y: self.strip.top(i) - self.offset,
+                    width,
+                    height: self.strip.height(i),
+                };
+                (i, rect)
+            }
+            Mode::Pages if self.settings.fit == Fit::Page && self.rotation == 0 => {
+                self.page_rects().into_iter().find(|(_, r)| r.contains(p))?
+            }
+            Mode::Pages => return None,
+        };
+        if !rect.contains(p) {
+            return None;
+        }
+        let handle = self.slots.get(i)?.image.clone()?;
+        let (iw, ih) = self.strip.size(i)?;
+        let crop = lens_region((iw, ih), rect, p);
+        let glass = container(
+            iced::widget::image(handle)
+                .crop(crop)
+                .width(LENS)
+                .height(LENS)
+                .content_fit(ContentFit::Fill)
+                .border_radius(LENS / 2.0)
+                .filter_method(FilterMethod::Linear),
+        )
+        .padding(3)
+        .style(theme::lens(self.accent));
+        Some(
+            container(glass)
+                .padding(Padding {
+                    left: (p.x - LENS / 2.0).max(0.0),
+                    top: (p.y - LENS / 2.0).max(0.0),
+                    ..Padding::ZERO
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        )
+    }
+
+    /// Between chapters: what was just read, what's next (or before), and the way on.
+    fn transition_card(&self, edge: Edge) -> Element<'_, Msg> {
+        let current = self.chapter();
+        let line = |label: &'static str, ch: &ChapterRef| -> Element<'_, Msg> {
+            let mut col = column![
+                text(label).font(theme::SEMI).size(13).color(MUTED),
+                text(format!("Chapter {}", ch.number))
+                    .font(theme::BLACK)
+                    .size(30),
+            ]
+            .spacing(2);
+            if let Some(title) = ch.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                col = col.push(text(title.trim().to_string()).size(14).color(MUTED));
+            }
+            col.into()
+        };
+        let rule = || {
+            container(space())
+                .width(Length::Fill)
+                .height(1)
+                .style(theme::fill(theme::alpha(TEXT, 0.1), 0.0))
+        };
+        let mut col = Column::new().spacing(18).max_width(440);
+        match edge {
+            Edge::End => {
+                col = col.push(line("Finished", current));
+                match self.next() {
+                    Some(i) => {
+                        let next = &self.chapters[i];
+                        col = col.push(rule()).push(line("Next", next));
+                        if let Some(missing) = missing(current, next) {
+                            let words = if missing == 1 {
+                                "1 chapter in between isn't on this source".to_string()
+                            } else {
+                                format!("{missing} chapters in between aren't on this source")
+                            };
+                            col = col.push(
+                                container(text(words).font(theme::SEMI).size(12))
+                                    .padding([5, 10])
+                                    .style(theme::badge(theme::DANGER, false)),
+                            );
+                        }
+                        col = col.push(
+                            button(
+                                row![
+                                    icon(icon::PLAY, 15.0),
+                                    text(format!("Read chapter {}", next.number))
+                                        .font(theme::BOLD)
+                                        .size(15)
+                                ]
+                                .spacing(9)
+                                .align_y(Alignment::Center),
+                            )
+                            .on_press(Msg::Chapter(i))
+                            .padding([12, 24])
+                            .style(theme::primary),
+                        );
+                    }
+                    None => {
+                        col = col.push(
+                            text(format!(
+                                "That's the newest chapter on {} for now.",
+                                self.source_id.name()
+                            ))
+                            .size(14)
+                            .color(MUTED),
+                        );
+                    }
+                }
+            }
+            Edge::Start => {
+                match self.previous() {
+                    Some(i) => {
+                        let previous = &self.chapters[i];
+                        col = col.push(line("Previous", previous)).push(
+                            button(
+                                text(format!("Read chapter {}", previous.number))
+                                    .font(theme::BOLD)
+                                    .size(15),
+                            )
+                            .on_press(Msg::ChapterFromEnd(i))
+                            .padding([12, 24])
+                            .style(theme::secondary),
+                        );
+                    }
+                    None => {
+                        col = col.push(
+                            text(format!(
+                                "This is the first chapter on {}.",
+                                self.source_id.name()
+                            ))
+                            .size(14)
+                            .color(MUTED),
+                        );
+                    }
+                }
+                col = col.push(rule()).push(line("Current", current));
+            }
+        }
+        col.into()
+    }
+
+    fn bar(&self) -> Element<'_, Msg> {
+        let chapter = pick_list(
+            self.choices.as_slice(),
+            self.choices.get(self.index).cloned(),
+            Msg::PickChapter,
+        )
+        .text_size(13)
+        .padding([7, 12])
+        .style(theme::picker)
+        .menu_style(theme::menu);
+        let mode = self.mode();
+        let modes = segments(vec![
+            seg(
+                icon::SCROLL,
+                "Long strip (M)",
+                mode == Mode::Strip,
+                Msg::Set(Setting::Mode(Mode::Strip)),
+            ),
+            seg(
+                icon::PAGE,
+                "Pages (M)",
+                mode == Mode::Pages,
+                Msg::Set(Setting::Mode(Mode::Pages)),
+            ),
+        ]);
+        let marked = self.ready() && self.bookmarked(self.current_page());
+        let mut tools = row![
+            modes,
+            space().width(6),
+            round(
+                if marked {
+                    icon::BOOKMARKED
+                } else {
+                    icon::BOOKMARK
+                },
+                if marked {
+                    "Remove the bookmark (B)"
+                } else {
+                    "Bookmark this page (B)"
+                },
+                marked,
+                Msg::ToggleBookmark,
+            ),
+            round(
+                icon::MAGNIFIER,
+                "Magnifying glass (G)",
+                self.magnifier,
+                Msg::ToggleMagnifier
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        if mode == Mode::Pages {
+            tools = tools
+                .push(round(icon::ZOOM, "Zoom (Z)", self.zoomed, Msg::ToggleZoom))
+                .push(round(
+                    icon::ROTATE,
+                    "Rotate (R)",
+                    self.rotation != 0,
+                    Msg::Rotate,
+                ))
+                .push(round(
+                    icon::COLUMNS,
+                    "Two pages side by side (D)",
+                    self.settings.two_pages,
+                    Msg::Set(Setting::TwoPages(!self.settings.two_pages)),
+                ));
+        }
+        tools = tools
+            .push(round(
+                icon::SAVE,
+                "Save this page (S)",
+                false,
+                Msg::SavePage,
+            ))
+            .push(space().width(6))
+            .push(round(
+                icon::PANEL,
+                "Pages and bookmarks (T)",
+                self.settings.thumbnails,
+                Msg::Set(Setting::Thumbnails(!self.settings.thumbnails)),
+            ))
+            .push(round(
+                icon::SLIDERS,
+                "Reading settings (O)",
+                self.panel,
+                Msg::TogglePanel,
+            ))
+            .push(round(
+                if self.fullscreen {
+                    icon::WINDOWED
+                } else {
+                    icon::FULLSCREEN
+                },
+                "Full screen (F)",
+                self.fullscreen,
+                Msg::ToggleFullscreen,
+            ));
+        let bar = row![
+            tip(
+                button(icon(icon::LEFT, 20.0))
+                    .on_press(Msg::Close)
+                    .padding(8)
+                    .style(theme::round_icon(false)),
+                "Back to chapters (Esc)",
+            ),
+            text(&self.series.title)
+                .font(theme::BOLD)
+                .size(15)
+                .wrapping(text::Wrapping::None),
+            chapter,
+            space().width(Length::Fill),
+            tools,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding(Padding {
+            top: 0.0,
+            right: 12.0,
+            bottom: 0.0,
+            left: LIGHTS,
+        })
+        .height(BAR_H);
+        mouse_area(
+            container(bar)
+                .width(Length::Fill)
+                .clip(true)
+                .style(theme::fill(theme::DEEP, 0.0)),
+        )
+        .on_press(Msg::Drag)
+        .into()
+    }
+
+    fn progress_line(&self) -> Element<'_, Msg> {
+        let total = self.slots.len().max(1) as u16;
+        let done = match self.current {
+            Some(p) if !self.slots.is_empty() => (p + 1) as u16,
+            _ => 0,
+        };
+        row![
+            container(space())
+                .width(Length::FillPortion(done))
+                .height(2)
+                .style(theme::fill(self.accent, 1.0)),
+            container(space())
+                .width(Length::FillPortion(total - done.min(total)))
+                .height(2)
+                .style(theme::fill(theme::alpha(TEXT, 0.08), 1.0)),
+        ]
+        .into()
+    }
+
+    fn bottom(&self) -> Element<'_, Msg> {
+        let total = self.slots.len();
+        let current = self.current.unwrap_or(0);
+        let seek: Element<'_, Msg> = if total > 1 {
+            slider(0..=(total - 1) as u16, current as u16, Msg::Seek)
+                .width(Length::Fill)
+                .style(theme::seek(self.accent))
+                .into()
+        } else {
+            space().width(Length::Fill).into()
+        };
+        let mut bar = row![
+            round_maybe(
+                icon::SKIP_BACK,
+                "Previous chapter (P)",
+                self.previous().map(Msg::Chapter)
+            ),
+            text(self.counter().unwrap_or_default())
+                .font(theme::SEMI)
+                .size(12)
+                .color(MUTED)
+                .width(84)
+                .align_x(Alignment::Center),
+            seek,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        if self.mode() == Mode::Strip {
+            bar = bar.push(round(
+                if self.autoscrolling() {
+                    icon::PAUSE
+                } else {
+                    icon::PLAY
+                },
+                if self.autoscrolling() {
+                    "Stop scrolling (A)"
+                } else {
+                    "Scroll by itself (A)"
+                },
+                self.autoscrolling(),
+                Msg::ToggleAutoScroll,
+            ));
+        }
+        bar = bar.push(round_maybe(
+            icon::SKIP_FORWARD,
+            "Next chapter (N)",
+            self.next().map(Msg::Chapter),
+        ));
+        container(bar.padding([0, 14]).height(BOTTOM_H))
+            .style(theme::fill(theme::DEEP, 0.0))
+            .into()
+    }
+
+    /// The pages as thumbnails, or the series' bookmarks.
+    fn side_panel(&self) -> Element<'_, Msg> {
+        let marks = button(
+            row![
+                icon(icon::BOOKMARK, 13.0),
+                text(self.bookmarks.len().to_string())
+                    .font(theme::SEMI)
+                    .size(12)
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Msg::Side(Side::Bookmarks))
+        .padding([6, 10])
+        .style(theme::segment(self.side == Side::Bookmarks));
+        let tabs = segments(vec![
+            seg_text(
+                "Pages".into(),
+                self.side == Side::Pages,
+                Msg::Side(Side::Pages),
+            ),
+            tip(marks, "Bookmarks"),
+        ]);
+        let list: Element<'_, Msg> = match self.side {
+            Side::Pages => self.thumbnails(),
+            Side::Bookmarks => self.bookmark_list(),
+        };
+        container(column![container(tabs).padding([10, 8]), list].align_x(Alignment::Center))
+            .width(THUMBS_W)
+            .height(Length::Fill)
+            .style(theme::fill(theme::DEEP, 0.0))
+            .into()
+    }
+
+    fn thumbnails(&self) -> Element<'_, Msg> {
+        let shown = match self.mode() {
+            Mode::Pages => self.spread_of(self.page),
+            Mode::Strip => {
+                let p = self.current.unwrap_or(0);
+                p..p + 1
+            }
+        };
+        let mut list = Column::new()
+            .spacing(8)
+            .padding([4, 10])
+            .align_x(Alignment::Center);
+        for (i, slot) in self.slots.iter().enumerate() {
+            let height = THUMB_W * self.strip.height(i) / self.strip.width();
+            let image: Element<'_, Msg> = match &slot.thumb {
+                Some(handle) => iced::widget::image(handle.clone())
+                    .width(THUMB_W)
+                    .height(height)
+                    .content_fit(ContentFit::Contain)
+                    .into(),
+                None => container(space())
+                    .width(THUMB_W)
+                    .height(height)
+                    .style(theme::fill(theme::SURFACE, 2.0))
+                    .into(),
+            };
+            let image: Element<'_, Msg> = if self.bookmarked(i) {
+                stack![
+                    image,
+                    container(icon(icon::BOOKMARKED, 13.0).color(ACCENT))
+                        .width(THUMB_W)
+                        .align_x(Alignment::End)
+                        .padding(4)
+                ]
+                .into()
+            } else {
+                image
+            };
+            list = list.push(
+                button(
+                    column![image, text(format!("{}", i + 1)).size(11)]
+                        .spacing(4)
+                        .align_x(Alignment::Center),
+                )
+                .on_press(Msg::Seek(i as u16))
+                .padding(4)
+                .style(theme::thumb(shown.contains(&i), self.accent)),
+            );
+        }
+        scrollable(list)
+            .style(theme::scroll)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn bookmark_list(&self) -> Element<'_, Msg> {
+        if self.bookmarks.is_empty() {
+            return container(
+                text("Press B or the bookmark button to mark a page.")
+                    .size(12)
+                    .color(FAINT),
+            )
+            .padding(14)
+            .into();
+        }
+        let mut list = Column::new().spacing(4).padding([4, 8]);
+        for mark in &self.bookmarks {
+            let index = self
+                .chapters
+                .iter()
+                .position(|c| c.number.to_string() == mark.chapter);
+            let here = index == Some(self.index) && self.current_page() == mark.page as usize;
+            let mut words = column![
+                text(format!("Chapter {}", mark.chapter))
+                    .font(theme::BOLD)
+                    .size(13),
+                text(format!("Page {}", mark.page + 1))
+                    .size(12)
+                    .color(MUTED),
+            ]
+            .spacing(1);
+            if index.is_none() {
+                words = words.push(text("Not on this source").size(11).color(FAINT));
+            }
+            list = list.push(
+                button(
+                    row![icon(icon::BOOKMARKED, 14.0).color(ACCENT), words]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                )
+                .on_press_maybe(index.map(|i| Msg::Open(i, mark.page)))
+                .width(Length::Fill)
+                .padding([7, 8])
+                .style(theme::nav(here)),
+            );
+        }
+        scrollable(list)
+            .style(theme::scroll)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn settings_panel(&self) -> Element<'_, Msg> {
+        let s = &self.settings;
+        let set = |setting: Setting| Msg::Set(setting);
+        let choice = |label: &'static str, on: bool, setting: Setting| {
+            seg_text(label.to_string(), on, set(setting))
+        };
+        let mut col = column![
+            row![
+                text("Reading settings")
+                    .font(theme::HEAVY)
+                    .size(18)
+                    .width(Length::Fill),
+                tip(
+                    button(icon(icon::CLOSE, 16.0))
+                        .on_press(Msg::TogglePanel)
+                        .padding(7)
+                        .style(theme::round_icon(false)),
+                    "Close (O)",
+                ),
+            ]
+            .align_y(Alignment::Center),
+            labeled(
+                "Read as",
+                segments(vec![
+                    choice(
+                        "Long strip",
+                        s.mode == Mode::Strip,
+                        Setting::Mode(Mode::Strip)
+                    ),
+                    choice("Pages", s.mode == Mode::Pages, Setting::Mode(Mode::Pages)),
+                ])
+            ),
+        ]
+        .spacing(18);
+        match s.mode {
+            Mode::Pages => {
+                col = col
+                    .push(labeled(
+                        "Direction",
+                        segments(vec![
+                            choice("Right to left", s.right_to_left, Setting::RightToLeft(true)),
+                            choice(
+                                "Left to right",
+                                !s.right_to_left,
+                                Setting::RightToLeft(false),
+                            ),
+                        ]),
+                    ))
+                    .push(labeled(
+                        "Two pages side by side",
+                        segments(vec![
+                            choice("Off", !s.two_pages, Setting::TwoPages(false)),
+                            choice("On", s.two_pages, Setting::TwoPages(true)),
+                        ]),
+                    ))
+                    .push(labeled(
+                        "Page size",
+                        segments(vec![
+                            choice("Fit", s.fit == Fit::Page, Setting::Fit(Fit::Page)),
+                            choice("Width", s.fit == Fit::Width, Setting::Fit(Fit::Width)),
+                            choice("Height", s.fit == Fit::Height, Setting::Fit(Fit::Height)),
+                            choice(
+                                "Original",
+                                s.fit == Fit::Original,
+                                Setting::Fit(Fit::Original),
+                            ),
+                        ]),
+                    ));
+            }
+            Mode::Strip => {
+                col = col
+                    .push(labeled(
+                        "Space between pages",
+                        segments(vec![
+                            choice("None", !s.gaps, Setting::Gaps(false)),
+                            choice("Some", s.gaps, Setting::Gaps(true)),
+                        ]),
+                    ))
+                    .push(slider_row(
+                        "Width",
+                        format!("{:.0}%", s.zoom * 100.0),
+                        0.4..=2.0,
+                        s.zoom,
+                        0.05,
+                        |v| Msg::Set(Setting::Zoom(v)),
+                    ))
+                    .push(slider_row(
+                        "Auto-scroll speed",
+                        format!("{:.0}", s.scroll_speed),
+                        20.0..=800.0,
+                        s.scroll_speed,
+                        10.0,
+                        |v| Msg::Set(Setting::Speed(v)),
+                    ));
+            }
+        }
+        col = col
+            .push(heading("Clicking the page"))
+            .push(labeled(
+                "Layout",
+                segments(vec![
+                    choice(
+                        "Sides",
+                        s.zones == Zones::Edges,
+                        Setting::Zones(Zones::Edges),
+                    ),
+                    choice("L", s.zones == Zones::LShape, Setting::Zones(Zones::LShape)),
+                    choice(
+                        "Kindle",
+                        s.zones == Zones::Kindle,
+                        Setting::Zones(Zones::Kindle),
+                    ),
+                    choice("Off", s.zones == Zones::Off, Setting::Zones(Zones::Off)),
+                ]),
+            ))
+            .push(labeled(
+                "Swap sides",
+                segments(vec![
+                    choice("Off", !s.invert_zones, Setting::InvertZones(false)),
+                    choice("On", s.invert_zones, Setting::InvertZones(true)),
+                ]),
+            ))
+            .push(heading("Image"))
+            .push(labeled(
+                "Crop white or black borders",
+                segments(vec![
+                    choice("Off", !s.crop, Setting::Crop(false)),
+                    choice("On", s.crop, Setting::Crop(true)),
+                ]),
+            ))
+            .push(slider_row(
+                "Brightness",
+                format!("{:.0}%", s.brightness * 100.0),
+                0.3..=1.0,
+                s.brightness,
+                0.01,
+                |v| Msg::Set(Setting::Brightness(v)),
+            ))
+            .push(slider_row(
+                "Warmth",
+                format!("{:.0}%", s.warmth * 100.0),
+                0.0..=1.0,
+                s.warmth,
+                0.01,
+                |v| Msg::Set(Setting::Warmth(v)),
+            ))
+            .push(slider_row(
+                "Contrast",
+                format!("{:+.0}", s.contrast * 100.0),
+                -1.0..=1.0,
+                s.contrast,
+                0.05,
+                |v| Msg::Set(Setting::Contrast(v)),
+            ))
+            .push(labeled(
+                "Colour",
+                segments(vec![
+                    choice(
+                        "As is",
+                        !s.greyscale && !s.invert,
+                        Setting::Greyscale(false),
+                    ),
+                    choice("Grey", s.greyscale, Setting::Greyscale(true)),
+                    choice("Inverted", s.invert, Setting::Invert(!s.invert)),
+                ]),
+            ))
+            .push(labeled(
+                "Background",
+                segments(vec![
+                    choice(
+                        "Dark",
+                        s.backdrop == Backdrop::Ink,
+                        Setting::Backdrop(Backdrop::Ink),
+                    ),
+                    choice(
+                        "Black",
+                        s.backdrop == Backdrop::Black,
+                        Setting::Backdrop(Backdrop::Black),
+                    ),
+                    choice(
+                        "Grey",
+                        s.backdrop == Backdrop::Gray,
+                        Setting::Backdrop(Backdrop::Gray),
+                    ),
+                    choice(
+                        "White",
+                        s.backdrop == Backdrop::Paper,
+                        Setting::Backdrop(Backdrop::Paper),
+                    ),
+                ]),
+            ))
+            .push(labeled(
+                "Page number while the bars are hidden",
+                segments(vec![
+                    choice("Off", !s.page_number, Setting::PageNumber(false)),
+                    choice("On", s.page_number, Setting::PageNumber(true)),
+                ]),
+            ));
+        container(
+            scrollable(col.padding([18, 20]))
+                .style(theme::scroll)
+                .height(Length::Fill),
+        )
+        .width(PANEL_W)
+        .height(Length::Fill)
+        .style(theme::fill(theme::DEEP, 0.0))
+        .into()
+    }
+}
+
+/// How many whole chapters lie between `current` and `next`, when any.
+fn missing(current: &ChapterRef, next: &ChapterRef) -> Option<u32> {
+    let gap = next.number.value().floor() - current.number.value().floor() - 1.0;
+    (gap >= 1.0).then_some(gap as u32)
+}
+
+/// The part of a page (`size` in pixels, drawn at `rect`) the magnifier shows around `p`.
+fn lens_region(size: (u32, u32), rect: Rectangle, p: Point) -> Rectangle<u32> {
+    let (iw, ih) = (size.0 as f32, size.1 as f32);
+    let (sx, sy) = (iw / rect.width, ih / rect.height);
+    let (w, h) = (
+        (LENS / LENS_ZOOM * sx).min(iw),
+        (LENS / LENS_ZOOM * sy).min(ih),
+    );
+    let cx = (p.x - rect.x) * sx;
+    let cy = (p.y - rect.y) * sy;
+    Rectangle {
+        x: (cx - w / 2.0).clamp(0.0, iw - w) as u32,
+        y: (cy - h / 2.0).clamp(0.0, ih - h) as u32,
+        width: w as u32,
+        height: h as u32,
+    }
+}
+
+fn heading<'a>(label: &'a str) -> Element<'a, Msg> {
+    text(label).font(theme::HEAVY).size(14).color(MUTED).into()
+}
+
+fn labeled<'a>(label: &'a str, control: Element<'a, Msg>) -> Element<'a, Msg> {
+    column![text(label).font(theme::SEMI).size(13), control]
+        .spacing(8)
+        .into()
+}
+
+fn slider_row<'a>(
+    label: &'a str,
+    value_label: String,
+    range: std::ops::RangeInclusive<f32>,
+    value: f32,
+    step: f32,
+    on_change: impl Fn(f32) -> Msg + 'a,
+) -> Element<'a, Msg> {
+    column![
+        row![
+            text(label).font(theme::SEMI).size(13).width(Length::Fill),
+            text(value_label).size(12).color(MUTED)
+        ],
+        slider(range, value, on_change)
+            .step(step)
+            .style(theme::seek(ACCENT)),
+    ]
+    .spacing(8)
+    .into()
+}
+
+fn segments<'a>(children: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
+    container(Row::with_children(children).spacing(2))
+        .padding(3)
+        .style(theme::segments)
+        .into()
+}
+
+fn seg<'a>(glyph: char, hint: &'a str, on: bool, msg: Msg) -> Element<'a, Msg> {
+    tip(
+        button(icon(glyph, 16.0))
+            .on_press(msg)
+            .padding([7, 11])
+            .style(theme::segment(on)),
+        hint,
+    )
+}
+
+fn seg_text<'a>(label: String, on: bool, msg: Msg) -> Element<'a, Msg> {
+    button(text(label).font(theme::SEMI).size(12))
+        .on_press(msg)
+        .padding([6, 10])
+        .style(theme::segment(on))
+        .into()
+}
+
+fn round<'a>(glyph: char, hint: &'a str, on: bool, msg: Msg) -> Element<'a, Msg> {
+    round_maybe_on(glyph, hint, on, Some(msg))
+}
+
+fn round_maybe<'a>(glyph: char, hint: &'a str, msg: Option<Msg>) -> Element<'a, Msg> {
+    round_maybe_on(glyph, hint, false, msg)
+}
+
+fn round_maybe_on<'a>(glyph: char, hint: &'a str, on: bool, msg: Option<Msg>) -> Element<'a, Msg> {
+    tip(
+        button(icon(glyph, 17.0))
+            .on_press_maybe(msg)
+            .padding(9)
+            .style(theme::round_icon(on)),
+        hint,
+    )
+}
+
+/// A hint under a control.
+fn tip<'a>(content: impl Into<Element<'a, Msg>>, label: &'a str) -> Element<'a, Msg> {
+    tooltip(
+        content,
+        container(text(label).size(12)).padding([5, 9]),
+        tooltip::Position::Bottom,
+    )
+    .gap(6)
+    .delay(Duration::from_millis(350))
+    .style(theme::tooltip)
+    .into()
+}
+
+fn placeholder<'a>(label: String, width: Length, height: Length) -> Element<'a, Msg> {
+    container(text(label).font(theme::BOLD).size(18).color(FAINT))
+        .center(Length::Fill)
+        .width(width)
+        .height(height)
+        .style(theme::fill(theme::alpha(TEXT, 0.05), 4.0))
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hon_core::model::{ChapterNo, SourceId};
+
+    fn chapter(n: &str) -> ChapterRef {
+        ChapterRef {
+            source: SourceId::new("s", "S"),
+            id: n.into(),
+            number: ChapterNo::parse(n).unwrap(),
+            title: None,
+            published: None,
+        }
+    }
+
+    #[test]
+    fn missing_chapters_are_counted_whole() {
+        assert_eq!(missing(&chapter("10"), &chapter("11")), None);
+        assert_eq!(missing(&chapter("10"), &chapter("10.5")), None);
+        assert_eq!(missing(&chapter("10.5"), &chapter("11")), None);
+        assert_eq!(missing(&chapter("10"), &chapter("13")), Some(2));
+    }
+
+    #[test]
+    fn the_lens_shows_the_part_of_the_page_under_the_pointer() {
+        // A 2000×3000 page drawn at 500×750 from (100, 50): 4 pixels per point.
+        let rect = Rectangle {
+            x: 100.0,
+            y: 50.0,
+            width: 500.0,
+            height: 750.0,
+        };
+        let region = lens_region((2000, 3000), rect, Point::new(350.0, 425.0));
+        let side = (LENS / LENS_ZOOM * 4.0) as u32;
+        assert_eq!((region.width, region.height), (side, side));
+        let centre = (region.x + region.width / 2) as i64;
+        assert!(
+            (centre - 1000).abs() <= 1,
+            "centred on the pointer: {centre}"
+        );
+        // At the corner it stays inside the page.
+        let corner = lens_region((2000, 3000), rect, Point::new(101.0, 51.0));
+        assert_eq!((corner.x, corner.y), (0, 0));
+    }
+}

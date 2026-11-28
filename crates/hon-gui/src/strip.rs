@@ -7,13 +7,15 @@ use std::ops::Range;
 /// Height-to-width ratio assumed for a page until its real size is known.
 pub const ASSUMED_RATIO: f32 = 1.42;
 /// Space under the last page for the chapter's end controls.
-pub const FOOTER_H: f32 = 160.0;
+pub const FOOTER_H: f32 = 260.0;
 
 pub struct Strip {
     /// Each page's (width, height) in pixels, once known.
     sizes: Vec<Option<(u32, u32)>>,
     /// Display width of a page in logical pixels.
     width: f32,
+    /// Space under each page but the last.
+    gap: f32,
 }
 
 impl Strip {
@@ -21,6 +23,7 @@ impl Strip {
         Strip {
             sizes: vec![None; pages],
             width,
+            gap: 0.0,
         }
     }
 
@@ -30,6 +33,10 @@ impl Strip {
 
     pub fn width(&self) -> f32 {
         self.width
+    }
+
+    pub fn gap(&self) -> f32 {
+        self.gap
     }
 
     /// A page's size in pixels, once known.
@@ -44,7 +51,7 @@ impl Strip {
 
     /// Pages grouped for showing two at a time: the first page and wide pages alone, the
     /// rest in pairs.
-    pub fn spreads(&self) -> Vec<std::ops::Range<usize>> {
+    pub fn spreads(&self) -> Vec<Range<usize>> {
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.len() {
@@ -65,7 +72,8 @@ impl Strip {
 
     /// Top of `page`, or the end of the pages when `page == len()`.
     pub fn top(&self, page: usize) -> f32 {
-        (0..page).map(|p| self.height(p)).sum()
+        let heights: f32 = (0..page).map(|p| self.height(p)).sum();
+        heights + self.gap * page.min(self.len().saturating_sub(1)) as f32
     }
 
     /// Records a page's real size. Returns how far the content under it moved, which the
@@ -84,25 +92,31 @@ impl Strip {
     /// Changes the page width. Returns the offset that keeps the same spot of the same page
     /// at the top of the viewport.
     pub fn set_width(&mut self, width: f32, offset: f32) -> f32 {
-        let page = self.page_at(offset);
-        let into = if self.len() == 0 {
-            0.0
-        } else {
-            (offset - self.top(page)) / self.height(page)
-        };
-        self.width = width.max(100.0);
+        self.relayout(offset, |s| s.width = width.max(100.0))
+    }
+
+    /// Changes the space between pages, keeping the same spot in view like `set_width`.
+    pub fn set_gap(&mut self, gap: f32, offset: f32) -> f32 {
+        self.relayout(offset, |s| s.gap = gap.max(0.0))
+    }
+
+    fn relayout(&mut self, offset: f32, change: impl FnOnce(&mut Strip)) -> f32 {
         if self.len() == 0 {
+            change(self);
             return 0.0;
         }
+        let page = self.page_at(offset);
+        let into = ((offset - self.top(page)) / self.height(page)).clamp(0.0, 1.0);
+        change(self);
         self.top(page) + into * self.height(page)
     }
 
-    /// The page under `y`, clamped to the last one.
+    /// The page under `y`, clamped to the last one. A gap belongs to the page above it.
     pub fn page_at(&self, y: f32) -> usize {
-        let mut top = 0.0;
+        let mut bottom = 0.0;
         for p in 0..self.len() {
-            top += self.height(p);
-            if y < top {
+            bottom += self.height(p) + self.gap;
+            if y < bottom {
                 return p;
             }
         }
@@ -167,6 +181,25 @@ mod tests {
         assert_eq!(s.page_at(1e9), 3);
         // A third of an 900 px viewport down from 800 lands on page 1.
         assert_eq!(s.current(800.0, 900.0), 1);
+    }
+
+    #[test]
+    fn gaps_sit_between_pages_and_belong_to_the_page_above() {
+        let mut s = strip(&[(800, 1000); 3]);
+        s.set_gap(20.0, 0.0);
+        assert_eq!(s.top(1), 1020.0);
+        assert_eq!(s.top(2), 2040.0);
+        assert_eq!(s.top(3), 3040.0, "no gap after the last page");
+        assert_eq!(s.page_at(1010.0), 0, "in the gap under page 0");
+        assert_eq!(s.page_at(1020.0), 1);
+    }
+
+    #[test]
+    fn changing_the_gap_keeps_the_same_spot_in_view() {
+        let mut s = strip(&[(800, 1000); 3]);
+        let offset = s.set_gap(40.0, 2500.0);
+        assert_eq!(offset, 2080.0 + 500.0);
+        assert_eq!(s.page_at(offset), 2);
     }
 
     #[test]
