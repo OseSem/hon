@@ -138,6 +138,39 @@ pub async fn search_all(sources: &[Arc<dyn Source>], query: &str) -> SearchOutco
     SearchOutcome { groups, failures }
 }
 
+/// The group for a title whose entries on its sources are already known, as remembered
+/// from an earlier search: each entry's chapters fetched again, nothing searched. `None`
+/// when none of the sources answered.
+pub async fn known(entries: &[(Arc<dyn Source>, MangaRef)], title: &str) -> Option<TitleGroup> {
+    let fetches = entries
+        .iter()
+        .map(|(src, m)| async move { (m, timed(src.chapters(m)).await) });
+    let mut sources = Vec::new();
+    let mut unavailable = Vec::new();
+    for (manga, res) in join_all(fetches).await {
+        match res {
+            Ok(chapters) => sources.push(SourceSummary::new(manga.clone(), chapters)),
+            Err(_) => unavailable.push(manga.source.clone()),
+        }
+    }
+    if sources.is_empty() {
+        return None;
+    }
+    sources.sort_by_key(|s| Reverse(s.latest));
+    let mut keys = vec![normalize_title(title)];
+    for key in entries.iter().flat_map(|(_, m)| title_keys(m)) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Some(TitleGroup {
+        keys,
+        title: title.to_string(),
+        sources,
+        unavailable,
+    })
+}
+
 fn title_keys(m: &MangaRef) -> impl Iterator<Item = String> + '_ {
     std::iter::once(&m.title)
         .chain(&m.alt_titles)
@@ -494,6 +527,74 @@ mod tests {
         async fn fetch_page(&self, _page: &PageRef) -> anyhow::Result<Vec<u8>> {
             unimplemented!()
         }
+    }
+
+    /// A source whose chapter list can't be fetched.
+    struct Down(SourceId);
+
+    #[async_trait::async_trait]
+    impl Source for Down {
+        fn id(&self) -> SourceId {
+            self.0.clone()
+        }
+
+        async fn search(&self, _query: &str) -> anyhow::Result<Vec<MangaRef>> {
+            unimplemented!("known sources aren't searched")
+        }
+
+        async fn chapters(&self, _manga: &MangaRef) -> anyhow::Result<Vec<ChapterRef>> {
+            Err(anyhow!("down"))
+        }
+
+        async fn pages(&self, _chapter: &ChapterRef) -> anyhow::Result<Vec<PageRef>> {
+            unimplemented!()
+        }
+
+        async fn fetch_page(&self, _page: &PageRef) -> anyhow::Result<Vec<u8>> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn known_entries_are_fetched_without_searching() {
+        let fake = |id: SourceId, chapters| -> Arc<dyn Source> {
+            Arc::new(Fake {
+                id,
+                search: Err("searched".into()),
+                chapters,
+            })
+        };
+        let entries = vec![
+            (
+                fake(alpha(), vec!["1", "2"]),
+                manga(alpha(), "a", "Solo Leveling", &["Na Honjaman"]),
+            ),
+            (
+                fake(beta(), vec!["1", "2", "3"]),
+                manga(beta(), "b", "Solo Leveling", &[]),
+            ),
+            (
+                Arc::new(Down(gamma())) as Arc<dyn Source>,
+                manga(gamma(), "c", "Solo Leveling", &[]),
+            ),
+        ];
+        let group = known(&entries, "Solo Leveling").await.unwrap();
+        assert_eq!(group.title, "Solo Leveling");
+        assert_eq!(group.keys, ["solo leveling", "na honjaman"]);
+        let order: Vec<SourceId> = group
+            .sources
+            .iter()
+            .map(|s| s.manga.source.clone())
+            .collect();
+        assert_eq!(order, [beta(), alpha()], "most chapters first");
+        assert_eq!(group.unavailable, [gamma()]);
+
+        let all_down = vec![(
+            Arc::new(Down(gamma())) as Arc<dyn Source>,
+            manga(gamma(), "c", "X", &[]),
+        )];
+        assert!(known(&all_down, "X").await.is_none());
+        assert!(known(&[], "X").await.is_none());
     }
 
     #[tokio::test]
