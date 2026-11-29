@@ -497,9 +497,41 @@ pub fn fill(c: Color, r: f32) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Spike: `HON_GLASS` = regular | clear | vibrancy | off (default regular on macOS).
+/// `HON_GLASS_TINT` is how much of the dark sidebar colour sits over the glass, 0 to 1.
+pub fn glass() -> Option<&'static str> {
+    static GLASS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    GLASS
+        .get_or_init(|| {
+            if !cfg!(target_os = "macos") {
+                return None;
+            }
+            let v = std::env::var("HON_GLASS").unwrap_or_else(|_| "regular".into());
+            (v != "off").then_some(v)
+        })
+        .as_deref()
+}
+
+pub fn glass_tint() -> f32 {
+    std::env::var("HON_GLASS_TINT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.35)
+}
+
+pub fn opaque(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(BG.into()),
+        ..container::Style::default()
+    }
+}
+
 pub fn sidebar(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(DEEP.into()),
+        background: Some(match glass() {
+            Some(_) => alpha(DEEP, glass_tint()).into(),
+            None => DEEP.into(),
+        }),
         ..container::Style::default()
     }
 }

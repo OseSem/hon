@@ -3,6 +3,8 @@
 //! as the terminal app, so either one picks up where the other left off.
 
 mod covers;
+#[cfg(target_os = "macos")]
+mod glass;
 mod instance;
 mod local;
 mod look;
@@ -86,6 +88,14 @@ fn main() -> iced::Result {
     .window(window_settings())
     .default_font(theme::BODY)
     .theme(App::theme)
+    .style(|_, _| iced::theme::Style {
+        background_color: if theme::glass().is_some() {
+            iced::Color::TRANSPARENT
+        } else {
+            theme::BG
+        },
+        text_color: theme::TEXT,
+    })
     .subscription(App::subscription);
     let result = theme::FONTS
         .into_iter()
@@ -95,6 +105,23 @@ fn main() -> iced::Result {
         rt.block_on(ctx.finish_tracking());
     }
     result
+}
+
+/// Puts Liquid Glass (or the older frosted view) behind the window's see-through parts.
+fn glass() -> Task<Message> {
+    #[cfg(target_os = "macos")]
+    if let Some(kind) = theme::glass() {
+        return window::oldest()
+            .and_then(move |id| {
+                window::run(id, move |w| {
+                    if let Err(e) = glass::apply(w, kind) {
+                        eprintln!("warning: no glass: {e}");
+                    }
+                })
+            })
+            .discard();
+    }
+    Task::none()
 }
 
 /// The window: content runs under a hidden title bar on macOS, as media apps do.
@@ -108,6 +135,7 @@ fn window_settings() -> window::Settings {
             titlebar_transparent: true,
             fullsize_content_view: true,
         },
+        transparent: theme::glass().is_some(),
         ..window::Settings::default()
     }
 }
@@ -672,7 +700,12 @@ impl App {
             read_at: None,
             newest_first: true,
         };
-        let mut tasks = vec![app.refresh_library(), app.load_trending(), app.rescan()];
+        let mut tasks = vec![
+            glass(),
+            app.refresh_library(),
+            app.load_trending(),
+            app.rescan(),
+        ];
         if let Ok(ctx) = app.ctx.clone() {
             tasks.push(app.restore_tabs(&ctx));
         }
@@ -1972,7 +2005,12 @@ impl App {
         };
         let reading = self.tab().and_then(|t| Some((t.id, t.reader.as_ref()?)));
         let screen = if let Some((id, reader)) = reading {
-            reader.view().map(move |m| Message::Reader(id, m))
+            let view = reader.view().map(move |m| Message::Reader(id, m));
+            if theme::glass().is_some() {
+                iced::widget::container(view).style(theme::opaque).into()
+            } else {
+                view
+            }
         } else {
             let main = if let Some(view) = self.series() {
                 views::series(self, view)
