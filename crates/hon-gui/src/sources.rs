@@ -660,9 +660,9 @@ impl Page {
                 spacing: 10.0,
                 side: text_input::Side::Left,
             })
-            .padding([9, 16])
             .size(14)
             .style(theme::search);
+        let search = theme::clearable(search, !self.search.is_empty(), Msg::Search(String::new()));
 
         let shown = self.shown();
         let mut list = Column::new().spacing(2);

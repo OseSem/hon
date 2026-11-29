@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use hon::commands::Ctx;
 use hon::commands::all_chapters;
-use hon::commands::track::{Tracking, take_in, with_timeout};
+use hon::commands::track::{Choice as LinkChoice, Tracking, note, record, take_in, with_timeout};
 use hon::config::{Config, Paths, Setting, collapse_home};
 use hon_core::db::{Db, LibraryEntry, Progress, Series, resume_chapter, resume_page};
 use hon_core::download::downloaded;
@@ -37,6 +37,8 @@ use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title
 use hon_core::plugins::store::Store;
 use hon_core::search::{SearchOutcome, SourceSummary, TitleGroup, known, search_all};
 use hon_core::sources::Source;
+use hon_core::track::library::{first_status, missing_from_list, take_in_list};
+use hon_core::track::{ANILIST, Listed, Match, local_number};
 use iced::keyboard::{self, Key, key::Named};
 use iced::{Element, Size, Subscription, Task, Theme, window};
 use tokio::runtime::Handle;
@@ -51,6 +53,8 @@ use crate::welcome::gate::{self, Decision, Evidence};
 
 const WINDOW: Size = Size::new(1180.0, 900.0);
 const SEARCH_INPUT: &str = "search";
+/// How long fetching the whole AniList list may take.
+const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn main() -> iced::Result {
     abort_on_panic();
@@ -232,7 +236,7 @@ impl Launch {
     }
 }
 
-struct Started {
+pub(crate) struct Started {
     ctx: Rc<Ctx>,
     /// The context in use, which logging in or out of AniList swaps: sent from at exit.
     latest: Rc<RefCell<Rc<Ctx>>>,
@@ -455,6 +459,18 @@ pub enum Message {
     /// The viewer command, as it's typed.
     ViewerDraft(String),
     AniList(anilist::Msg),
+    /// AniList's matches for a series opened before it was linked, by series id.
+    LinkMatches(i64, Result<Vec<Match>, String>),
+    /// The AniList entry picked for a series, or not tracking it.
+    Link(i64, LinkChoice),
+    /// Closes the question of which entry a series is, until it's opened again.
+    LinkLater(i64),
+    /// The AniList list, to take into the library.
+    Listed(Result<Vec<Listed>, String>),
+    /// How many library series went on the AniList list.
+    ListSent(Result<usize, String>),
+    /// A series added to the AniList list on its own.
+    Sent(Result<(), String>),
     /// AniList's number for a series opened (series id, entry id), or the note to show
     /// when it couldn't be asked and that's worth saying.
     Pulled(i64, i64, Result<u32, Option<String>>),
@@ -564,6 +580,8 @@ pub struct SeriesView {
     pub downloads: Vec<(ChapterNo, PathBuf)>,
     /// The chosen source's chapters and the downloaded ones, ascending.
     chapters: Vec<ChapterRef>,
+    /// Asking which AniList entry the series is, the first time it's opened.
+    pub linking: Option<anilist::Picking>,
 }
 
 impl SeriesView {
@@ -580,6 +598,7 @@ impl SeriesView {
             progress,
             downloads,
             chapters: Vec::new(),
+            linking: None,
         };
         view.rebuild();
         view
@@ -836,6 +855,9 @@ impl App {
         ];
         if let Ok(ctx) = app.ctx.clone() {
             tasks.push(app.restore_tabs(&ctx));
+        }
+        if let Ok(ctx) = app.ctx.clone() {
+            tasks.push(app.sync_list(&ctx));
         }
         if let Ok(ctx) = app.ctx.clone() {
             tasks.push(app.launch(&ctx, launch));
@@ -1414,7 +1436,8 @@ impl App {
                 if let Err(e) = changed {
                     self.notes.push(format!("{e:#}"));
                 }
-                self.refresh_library()
+                let library = self.refresh_library();
+                Task::batch([library, self.send_to_list(&ctx, id)])
             }
             Message::LibrarySearch(query) => {
                 self.library_search = query;
@@ -1521,7 +1544,7 @@ impl App {
                 match group {
                     Some(group) => {
                         view.set_group(*group);
-                        let pull = self.pull(&ctx, i);
+                        let pull = Task::batch([self.pull(&ctx, i), self.ask_link(&ctx, i)]);
                         if read || self.resumes(i) {
                             return Task::batch([pull, self.continue_in(i)]);
                         }
@@ -1549,7 +1572,7 @@ impl App {
                             self.notes.push(format!("{e:#}"));
                         }
                         self.tabs[i].series.set_group(group);
-                        let pull = self.pull(&ctx, i);
+                        let pull = Task::batch([self.pull(&ctx, i), self.ask_link(&ctx, i)]);
                         if read || self.resumes(i) {
                             return Task::batch([pull, self.continue_in(i)]);
                         }
@@ -1769,11 +1792,66 @@ impl App {
                 let Some(file) = self.paths.as_ref().map(|p| p.tracking_file.clone()) else {
                     return Task::none();
                 };
-                let (task, changed) = self.anilist.update(msg, &ctx, &file, &self.rt);
-                if changed {
-                    self.restart_tracking();
+                let (task, outcome) = self.anilist.update(msg, &ctx, &file, &self.rt);
+                let next = match outcome {
+                    anilist::Outcome::Nothing => Task::none(),
+                    anilist::Outcome::Account => self.restart_tracking(),
+                    anilist::Outcome::Linked(series) => self.send_to_list(&ctx, series),
+                    anilist::Outcome::Sync => self.sync_list(&ctx),
+                };
+                Task::batch([task.map(Message::AniList), next])
+            }
+            Message::LinkMatches(series, matches) => {
+                if let Some(p) = self
+                    .tab_of(series)
+                    .and_then(|i| self.tabs[i].series.linking.as_mut())
+                {
+                    p.matches = Some(matches);
                 }
-                task.map(Message::AniList)
+                Task::none()
+            }
+            Message::LinkLater(series) => {
+                if let Some(i) = self.tab_of(series) {
+                    self.tabs[i].series.linking = None;
+                }
+                Task::none()
+            }
+            Message::Link(series, choice) => {
+                let (Some(t), Some(i)) = (&ctx.tracking, self.tab_of(series)) else {
+                    return Task::none();
+                };
+                self.tabs[i].series.linking = None;
+                let title = self.tabs[i].series.series.title.clone();
+                if let Err(e) = record(&ctx.db, t, series, &title, &choice) {
+                    self.notes
+                        .push(format!("couldn't save the AniList entry: {e:#}"));
+                    return Task::none();
+                }
+                if !matches!(choice, LinkChoice::Link(_)) {
+                    return Task::none();
+                }
+                if let Err(e) = t.read(&ctx.db, series) {
+                    self.notes.push(format!("{e:#}"));
+                }
+                Task::batch([self.pull(&ctx, i), self.send_to_list(&ctx, series)])
+            }
+            Message::Listed(listed) => self.took_in_list(&ctx, listed),
+            Message::ListSent(sent) => {
+                self.anilist.syncing = false;
+                match sent {
+                    Ok(sent) => {
+                        self.anilist.notice = Some(synced_note(self.anilist.joined, sent));
+                    }
+                    Err(e) => self.anilist.error = Some(e),
+                }
+                Task::none()
+            }
+            Message::Sent(sent) => {
+                if let Err(e) = sent {
+                    self.notes
+                        .push(format!("Couldn't put it on your AniList list: {e}"));
+                }
+                Task::none()
             }
             Message::Pulled(series, entry, pulled) => {
                 let remote = match pulled {
@@ -1827,10 +1905,11 @@ impl App {
         })
     }
 
-    /// Starts tracking again with the login saved now, or none, after logging in or out.
-    fn restart_tracking(&mut self) {
+    /// Starts tracking again with the login saved now, or none, after logging in or out;
+    /// a login brings the AniList list into the library.
+    fn restart_tracking(&mut self) -> Task<Message> {
         let (Ok(old), Some(paths)) = (&self.ctx, &self.paths) else {
-            return;
+            return Task::none();
         };
         let tracking = {
             let _inside = self.rt.enter();
@@ -1851,10 +1930,152 @@ impl App {
                     *latest.borrow_mut() = ctx.clone();
                 }
                 self.refresh_anilist(&ctx);
-                self.ctx = Ok(ctx);
+                self.ctx = Ok(ctx.clone());
+                self.sync_list(&ctx)
             }
-            Err(e) => self.anilist.error = Some(format!("{e:#}")),
+            Err(e) => {
+                self.anilist.error = Some(format!("{e:#}"));
+                Task::none()
+            }
         }
+    }
+
+    /// Asks which AniList entry the series in tab `i` is, when logged in and it was never
+    /// picked: as the terminal app does the first time a series opens.
+    fn ask_link(&mut self, ctx: &Ctx, i: usize) -> Task<Message> {
+        let view = &mut self.tabs[i].series;
+        let (Some(t), Some(group)) = (&ctx.tracking, &view.group) else {
+            return Task::none();
+        };
+        let unpicked = matches!(ctx.db.link(view.series.id, ANILIST, &t.account()), Ok(None));
+        if !unpicked || view.linking.is_some() {
+            return Task::none();
+        }
+        let (series, title) = (view.series.id, group.title.clone());
+        view.linking = Some(anilist::Picking {
+            series,
+            title: title.clone(),
+            matches: None,
+        });
+        let tracker = t.tracker.clone();
+        let job = self.rt.spawn(async move {
+            with_timeout(tracker.search(&title))
+                .await
+                .map_err(|e| note(&e))
+        });
+        Task::perform(job, move |r| {
+            Message::LinkMatches(series, r.unwrap_or_else(|e| Err(e.to_string())))
+        })
+    }
+
+    /// Fetches the AniList list, to take it into the library and put the library on it.
+    fn sync_list(&mut self, ctx: &Ctx) -> Task<Message> {
+        let Some(t) = &ctx.tracking else {
+            return Task::none();
+        };
+        if self.anilist.syncing {
+            return Task::none();
+        }
+        self.anilist.syncing = true;
+        let (tracker, account) = (t.tracker.clone(), t.account());
+        let job = self.rt.spawn(async move {
+            match tokio::time::timeout(LIST_TIMEOUT, tracker.list(&account)).await {
+                Ok(listed) => listed.map_err(|e| note(&e)),
+                Err(_) => Err("AniList didn't send your list in time".to_string()),
+            }
+        });
+        Task::perform(job, |r| {
+            Message::Listed(r.unwrap_or_else(|e| Err(e.to_string())))
+        })
+    }
+
+    /// Takes the AniList list's new entries into the library, then puts the linked library
+    /// series it doesn't have on it.
+    fn took_in_list(&mut self, ctx: &Ctx, listed: Result<Vec<Listed>, String>) -> Task<Message> {
+        let Some(t) = &ctx.tracking else {
+            self.anilist.syncing = false;
+            return Task::none();
+        };
+        let account = t.account();
+        let key = format!("{ANILIST}:{account}");
+        let seen: HashSet<i64> = self
+            .prefs
+            .tracked_lists
+            .get(&key)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        let before = ctx.db.library_series().map(|l| l.len()).unwrap_or(0);
+        let missing = listed.and_then(|listed| {
+            let taken = take_in_list(&ctx.db, ANILIST, &account, &listed, &seen)
+                .map_err(|e| format!("{e:#}"))?;
+            if !taken.is_empty() {
+                self.prefs
+                    .tracked_lists
+                    .entry(key)
+                    .or_default()
+                    .extend(taken);
+                self.save_prefs();
+            }
+            let on_list: HashSet<i64> = listed.iter().map(|l| l.id).collect();
+            missing_from_list(&ctx.db, ANILIST, &account, &on_list).map_err(|e| format!("{e:#}"))
+        });
+        let missing = match missing {
+            Ok(missing) => missing,
+            Err(e) => {
+                self.anilist.syncing = false;
+                self.anilist.error = Some(e);
+                return Task::none();
+            }
+        };
+        let after = ctx.db.library_series().map(|l| l.len()).unwrap_or(0);
+        self.anilist.joined = after.saturating_sub(before);
+        let library = self.refresh_library();
+        self.refresh_anilist(ctx);
+        let tracker = t.tracker.clone();
+        let job = self.rt.spawn(async move {
+            let mut sent = 0;
+            for (id, number, status) in missing {
+                with_timeout(tracker.save(id, number, status))
+                    .await
+                    .map_err(|e| note(&e))?;
+                sent += 1;
+            }
+            Ok(sent)
+        });
+        let sent = Task::perform(job, |r| {
+            Message::ListSent(r.unwrap_or_else(|e| Err(e.to_string())))
+        });
+        Task::batch([library, sent])
+    }
+
+    /// Puts the library series on the AniList list when it's linked and not on it yet.
+    fn send_to_list(&self, ctx: &Ctx, series: i64) -> Task<Message> {
+        let (Some(t), Some(id)) = (&ctx.tracking, linked_anilist(ctx, series)) else {
+            return Task::none();
+        };
+        if !self.in_library(series) {
+            return Task::none();
+        }
+        let number = ctx
+            .db
+            .progress(series)
+            .map(|p| local_number(&p))
+            .unwrap_or(0);
+        let tracker = t.tracker.clone();
+        let job = self.rt.spawn(async move {
+            let entry = with_timeout(tracker.entry(id)).await?;
+            if entry.progress.is_none() {
+                with_timeout(tracker.save(id, number, first_status(number))).await?;
+            }
+            anyhow::Ok(())
+        });
+        Task::perform(job, |r| {
+            Message::Sent(match r {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(note(&e)),
+                Err(e) => Err(e.to_string()),
+            })
+        })
     }
 
     /// The library's series for Settings → Tracking, by title.
@@ -2730,6 +2951,27 @@ fn linked_anilist(ctx: &Ctx, series: i64) -> Option<i64> {
     link.remote_id
 }
 
+/// What a sync with the AniList list did.
+fn synced_note(joined: usize, sent: usize) -> String {
+    let series = |n: usize| {
+        if n == 1 {
+            "1 series".to_string()
+        } else {
+            format!("{n} series")
+        }
+    };
+    match (joined, sent) {
+        (0, 0) => "Your library and your AniList list are in step.".into(),
+        (j, 0) => format!("{} from your AniList list joined the library.", series(j)),
+        (0, s) => format!("{} from your library went on your AniList list.", series(s)),
+        (j, s) => format!(
+            "{} from your AniList list joined the library, and {} went on the list.",
+            series(j),
+            series(s)
+        ),
+    }
+}
+
 fn not_found(title: &str, outcome: &SearchOutcome) -> String {
     let mut msg = format!("None of your sources has \"{title}\" right now.");
     if !outcome.failures.is_empty() {
@@ -2927,5 +3169,119 @@ mod tests {
         };
         assert!(find_group(&db, id, &none).unwrap().is_none());
         assert!(not_found("Old Title", &none).contains("Beta didn't answer"));
+    }
+
+    /// Starting while logged in takes the AniList list into the library and puts the
+    /// library on it; opening a series never picked asks which entry it is.
+    #[test]
+    fn anilist_list_and_first_open() {
+        use hon_core::track::fake::Fake;
+        use hon_core::track::login::Login;
+        use hon_core::track::{Listed, Match, Status};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        // No covers or trending from AniList in a test.
+        std::fs::write(dir.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let config = Config::load(&paths).unwrap();
+        let db = Db::open(&paths.db_file).unwrap();
+        let dandadan = db.series(&["dandadan".into()], "Dandadan").unwrap();
+        db.add_to_library(dandadan.id).unwrap();
+        db.set_link(dandadan.id, ANILIST, "8", Some(2), None)
+            .unwrap();
+        let fake = Arc::new(Fake {
+            list: vec![Listed {
+                id: 1,
+                title: "Bleach".into(),
+                titles: vec!["Bleach".into()],
+            }],
+            matches: vec![Match {
+                id: 3,
+                title: "Title".into(),
+                format: Some("MANGA".into()),
+                year: Some(2001),
+                chapters: None,
+            }],
+            ..Fake::default()
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tracking = {
+            let _inside = rt.enter();
+            let login = Login {
+                token: "tok".into(),
+                user_id: 8,
+                name: "sem".into(),
+            };
+            Tracking::with(login, fake.clone(), &paths.db_file)
+        };
+        let ctx = Rc::new(Ctx {
+            sources: Vec::new(),
+            db,
+            config: config.clone(),
+            tracking: Some(tracking),
+        });
+        let data = dir.path().to_path_buf();
+        let started = Started {
+            latest: Rc::new(RefCell::new(ctx.clone())),
+            ctx,
+            sources: Vec::new(),
+            sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
+            covers: Covers::new(data.join("covers")),
+            settings: settings::Store::new(&data),
+            paths,
+            local: Arc::new(LocalSource::new(config.local_roots())),
+            config,
+        };
+        let mut h = crate::snapshots::Harness::from(started, rt);
+
+        let mut library: Vec<String> = h.app.saved.iter().map(|s| s.title.clone()).collect();
+        library.sort();
+        assert_eq!(library, ["Bleach", "Dandadan"]);
+        assert_eq!(*fake.saves.lock().unwrap(), [(2, 0, Status::Planning)]);
+        assert_eq!(
+            h.app.anilist.notice.as_deref(),
+            Some(
+                "1 series from your AniList list joined the library, and 1 series went on \
+                 the list."
+            )
+        );
+        assert!(h.app.prefs.tracked_lists["anilist:8"].contains(&1));
+
+        let ctx = h.app.ctx.clone().unwrap();
+        let view = open_series(&ctx.db, group(&["title"]), Path::new("/nowhere")).unwrap();
+        let id = view.series.id;
+        h.app.show(view);
+        h.send(Message::Known(id, false, Some(Box::new(group(&["title"])))));
+        let asking = h.app.tabs[0].series.linking.as_ref().unwrap();
+        assert_eq!(asking.matches.as_ref().unwrap().as_ref().unwrap()[0].id, 3);
+
+        h.send(Message::LinkLater(id));
+        assert!(h.app.tabs[0].series.linking.is_none());
+
+        h.send(Message::Known(id, false, Some(Box::new(group(&["title"])))));
+        let picked = h.app.tabs[0]
+            .series
+            .linking
+            .as_ref()
+            .unwrap()
+            .matches
+            .clone();
+        let picked = picked.unwrap().unwrap()[0].clone();
+        h.send(Message::Link(id, LinkChoice::Link(picked)));
+        assert!(h.app.tabs[0].series.linking.is_none());
+        let link = ctx.db.link(id, ANILIST, "8").unwrap().unwrap();
+        assert_eq!(link.remote_id, Some(3));
+        h.send(Message::Known(id, false, Some(Box::new(group(&["title"])))));
+        assert!(
+            h.app.tabs[0].series.linking.is_none(),
+            "a linked series isn't asked about"
+        );
+
+        // Added to the library once linked, it goes on the list.
+        h.send(Message::ToggleLibrary(id));
+        assert_eq!(
+            fake.saves.lock().unwrap().last(),
+            Some(&(3, 0, Status::Planning))
+        );
     }
 }

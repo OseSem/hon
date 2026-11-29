@@ -279,10 +279,10 @@ fn topbar(app: &App) -> Element<'_, Message> {
             spacing: 10.0,
             side: text_input::Side::Left,
         })
-        .padding([9, 16])
         .size(14)
         .width(380)
         .style(theme::search);
+    let input = theme::clearable(input, !app.query.is_empty(), Message::ClearSearch);
     let help = button(icon(icon::KEYBOARD, 17.0))
         .on_press(Message::Help)
         .padding(9)
@@ -997,10 +997,14 @@ pub fn library(app: &App, shelf: Shelf) -> Element<'_, Message> {
             spacing: 10.0,
             side: text_input::Side::Left,
         })
-        .padding([9, 16])
         .size(14)
         .width(320)
         .style(theme::search);
+    let search = theme::clearable(
+        search,
+        !app.library_search().is_empty(),
+        Message::LibrarySearch(String::new()),
+    );
     scroll_page(
         column![
             row![
@@ -1638,6 +1642,9 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
     .into();
 
     let mut body = Column::new().spacing(34);
+    if let Some(p) = &view.linking {
+        body = body.push(link_card(p));
+    }
     if let Some(description) = art.and_then(|c| c.info.description.as_deref()) {
         let (short, cut) = synopsis(description);
         let shown = if app.more() {
@@ -2493,16 +2500,43 @@ fn tracking_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>
     .on_press(Message::AniList(AniListMsg::LogOut))
     .padding([7, 16])
     .style(theme::secondary);
+    let sync = button(
+        row![
+            icon(icon::REFRESH, 14.0),
+            text(if page.syncing {
+                "Syncing…"
+            } else {
+                "Sync now"
+            })
+            .font(theme::SEMI)
+            .size(13)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .on_press_maybe((!page.syncing).then_some(Message::AniList(AniListMsg::Sync)))
+    .padding([7, 16])
+    .style(theme::secondary);
     out.push(group(
         Some("AniList"),
-        vec![setting(
-            "Logged in",
-            format!(
-                "As {}. Chapters you finish raise your progress there, and hon never lowers it.",
-                t.login.name
+        vec![
+            setting(
+                "Logged in",
+                format!(
+                    "As {}. Chapters you finish raise your progress there, and hon never \
+                     lowers it.",
+                    t.login.name
+                ),
+                log_out,
             ),
-            log_out,
-        )],
+            setting(
+                "Library and list",
+                "Manga on your AniList list join the library, and library series with an \
+                 entry go on your list. hon does this when it starts. A series you take out \
+                 of the library stays out.",
+                sync,
+            ),
+        ],
     ));
     let series = app.anilist_series();
     let rows = if series.is_empty() {
@@ -2648,15 +2682,62 @@ fn link_row<'a>(page: &'a crate::anilist::Page, s: &'a Series) -> Element<'a, Me
     };
     let head = setting(&s.title, crate::anilist::status(link), control);
     match picking {
-        Some(p) => column![head, entry_picker(p, link)].into(),
+        Some(p) => column![
+            head,
+            entry_picker(p, link, |c| Message::AniList(AniListMsg::Choose(c)))
+        ]
+        .into(),
         None => head,
     }
 }
 
-/// AniList's matches for the series being picked, and not tracking it.
+/// The series page asking which AniList entry the series is, the first time it opens.
+fn link_card(p: &crate::anilist::Picking) -> Element<'_, Message> {
+    let series = p.series;
+    let later = button(text("Not now").font(theme::SEMI).size(13))
+        .on_press(Message::LinkLater(series))
+        .padding([7, 16])
+        .style(theme::secondary);
+    let head = row![
+        icon(icon::LINK, 18.0).color(colors().accent),
+        column![
+            text("Which AniList entry is this?")
+                .font(theme::BOLD)
+                .size(16),
+            text("Reading it then raises your progress there, and it can go on your list.")
+                .size(13)
+                .color(colors().muted),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        later,
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center);
+    container(
+        column![
+            head,
+            entry_picker(p, None, move |c| Message::Link(series, c))
+        ]
+        .spacing(12),
+    )
+    .padding(Padding {
+        top: 18.0,
+        right: 20.0,
+        bottom: 6.0,
+        left: 20.0,
+    })
+    .max_width(820)
+    .style(theme::fill(colors().surface, 12.0))
+    .into()
+}
+
+/// AniList's matches for the series being picked, and not tracking it; `choose` says what
+/// picking one does.
 fn entry_picker<'a>(
     p: &'a crate::anilist::Picking,
     link: Option<&'a hon_core::db::Link>,
+    choose: impl Fn(Choice) -> Message + 'a,
 ) -> Element<'a, Message> {
     let choice = |glyph_on: bool, label: String, choice: Choice| -> Element<'a, Message> {
         button(
@@ -2682,7 +2763,7 @@ fn entry_picker<'a>(
             .spacing(12)
             .align_y(Alignment::Center),
         )
-        .on_press(Message::AniList(AniListMsg::Choose(choice)))
+        .on_press(choose(choice))
         .padding([8, 10])
         .width(Length::Fill)
         .style(theme::ghost)

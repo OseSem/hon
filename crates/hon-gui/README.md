@@ -62,6 +62,14 @@ As in Mihon, the library holds what you add with "Add to library" on a series' p
 same button takes it out again. Reading a series doesn't add it; everything read is in
 History, by the day it was last read. The library is kept in `hon.db` and starts empty.
 
+## AniList
+
+Settings → Tracking logs in to AniList and out, and picks which AniList entry each library
+series is. The first time a series opens while you're logged in, its page asks which entry it
+is; "Not now" asks again next time. When hon-gui starts, manga on your AniList list join the
+library, and library series with an entry go on your list as Planning, or Reading once
+you've read some. An entry joins the library once: take it out and it stays out.
+
 ## Tabs
 
 Tabs are for reading: each series you read gets one, and the library is the first tab. A

@@ -32,6 +32,19 @@ pub enum Msg {
     Matches(i64, Result<Vec<Match>, String>),
     Choose(Choice),
     CancelPick,
+    /// Takes the AniList list into the library, and puts the library on the list.
+    Sync,
+}
+
+/// What the app does after an update.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Nothing,
+    /// Logged in or out: tracking starts again.
+    Account,
+    /// The series was linked to an entry.
+    Linked(i64),
+    Sync,
 }
 
 /// A series whose entry is being picked.
@@ -53,6 +66,10 @@ pub struct Page {
     pub picking: Option<Picking>,
     /// Each library series' link, as of the last [`Page::refresh`].
     pub links: HashMap<i64, Link>,
+    /// Taking in the AniList list, or putting the library on it.
+    pub syncing: bool,
+    /// Series the last sync put in the library.
+    pub joined: usize,
 }
 
 impl Page {
@@ -70,21 +87,24 @@ impl Page {
         }
     }
 
-    /// The task to run, and whether the login changed: then tracking starts again.
+    /// The task to run, and what the app does next.
     pub fn update(
         &mut self,
         msg: Msg,
         ctx: &Ctx,
         tracking_file: &Path,
         rt: &Handle,
-    ) -> (Task<Msg>, bool) {
+    ) -> (Task<Msg>, Outcome) {
         match msg {
             Msg::LogIn => {
                 self.pasting = true;
                 self.error = None;
                 self.notice = None;
                 let _ = open::that_detached(AUTHORIZE_URL);
-                return (iced::widget::operation::focus(TOKEN_INPUT), false);
+                return (
+                    iced::widget::operation::focus(TOKEN_INPUT),
+                    Outcome::Nothing,
+                );
             }
             Msg::OpenPage => {
                 let _ = open::that_detached(AUTHORIZE_URL);
@@ -97,7 +117,7 @@ impl Page {
             }
             Msg::Check => {
                 if self.checking {
-                    return (Task::none(), false);
+                    return (Task::none(), Outcome::Nothing);
                 }
                 self.checking = true;
                 self.error = None;
@@ -111,7 +131,7 @@ impl Page {
                     Task::perform(job, |r| {
                         Msg::Checked(r.unwrap_or_else(|e| Err(e.to_string())))
                     }),
-                    false,
+                    Outcome::Nothing,
                 );
             }
             Msg::Checked(result) => {
@@ -127,7 +147,7 @@ impl Page {
                         self.pasting = false;
                         self.token.clear();
                         self.notice = Some(format!("Logged in to AniList as {name}."));
-                        return (Task::none(), true);
+                        return (Task::none(), Outcome::Account);
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -138,14 +158,14 @@ impl Page {
                     Ok(_) => {
                         self.notice = Some("Logged out of AniList.".into());
                         self.error = None;
-                        return (Task::none(), true);
+                        return (Task::none(), Outcome::Account);
                     }
                     Err(e) => self.error = Some(format!("{e:#}")),
                 }
             }
             Msg::Pick(series, title) => {
                 let Some(t) = &ctx.tracking else {
-                    return (Task::none(), false);
+                    return (Task::none(), Outcome::Nothing);
                 };
                 self.picking = Some(Picking {
                     series,
@@ -162,7 +182,7 @@ impl Page {
                     Task::perform(job, move |r| {
                         Msg::Matches(series, r.unwrap_or_else(|e| Err(e.to_string())))
                     }),
-                    false,
+                    Outcome::Nothing,
                 );
             }
             Msg::Matches(series, matches) => {
@@ -172,7 +192,7 @@ impl Page {
             }
             Msg::Choose(choice) => {
                 let (Some(t), Some(p)) = (&ctx.tracking, self.picking.take()) else {
-                    return (Task::none(), false);
+                    return (Task::none(), Outcome::Nothing);
                 };
                 // A new link sends hon's progress when it's ahead; AniList's comes in when
                 // the series is opened.
@@ -188,10 +208,18 @@ impl Page {
                 if let Ok(Some(link)) = ctx.db.link(p.series, ANILIST, &t.account()) {
                     self.links.insert(p.series, link);
                 }
+                if matches!(choice, Choice::Link(_)) {
+                    return (Task::none(), Outcome::Linked(p.series));
+                }
             }
             Msg::CancelPick => self.picking = None,
+            Msg::Sync => {
+                self.error = None;
+                self.notice = None;
+                return (Task::none(), Outcome::Sync);
+            }
         }
-        (Task::none(), false)
+        (Task::none(), Outcome::Nothing)
     }
 }
 
@@ -264,19 +292,19 @@ mod tests {
         assert!(page.pasting);
         let _ = page.update(Msg::Token("tok".into()), &ctx, &file, &rt);
 
-        let (_, changed) = page.update(Msg::Checked(Err("nope".into())), &ctx, &file, &rt);
-        assert!(!changed);
+        let (_, outcome) = page.update(Msg::Checked(Err("nope".into())), &ctx, &file, &rt);
+        assert_eq!(outcome, Outcome::Nothing);
         assert_eq!(page.error.as_deref(), Some("nope"));
         assert!(page.pasting, "a refused token can be pasted again");
 
-        let (_, changed) = page.update(Msg::Checked(Ok(login())), &ctx, &file, &rt);
-        assert!(changed);
+        let (_, outcome) = page.update(Msg::Checked(Ok(login())), &ctx, &file, &rt);
+        assert_eq!(outcome, Outcome::Account);
         assert_eq!(page.error, None, "the refusal before is gone");
         assert!(!page.pasting && page.token.is_empty());
         assert_eq!(login::load(&file).unwrap(), Some(login()));
 
-        let (_, changed) = page.update(Msg::LogOut, &ctx, &file, &rt);
-        assert!(changed);
+        let (_, outcome) = page.update(Msg::LogOut, &ctx, &file, &rt);
+        assert_eq!(outcome, Outcome::Account);
         assert_eq!(login::load(&file).unwrap(), None);
     }
 
@@ -308,12 +336,13 @@ mod tests {
             .await
             .unwrap();
         let _ = page.update(Msg::Matches(series.id, Ok(found.clone())), &ctx, &file, &rt);
-        let _ = page.update(
+        let (_, outcome) = page.update(
             Msg::Choose(Choice::Link(found[0].clone())),
             &ctx,
             &file,
             &rt,
         );
+        assert_eq!(outcome, Outcome::Linked(series.id));
 
         assert!(page.picking.is_none());
         assert_eq!(page.error, None);

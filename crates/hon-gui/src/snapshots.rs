@@ -42,6 +42,19 @@ impl Harness {
         harness
     }
 
+    /// The app booted from `started`, with nothing rendered: for tests that drive it.
+    pub fn from(started: crate::Started, rt: tokio::runtime::Runtime) -> Harness {
+        let (app, task) = App::boot(Ok(started), Launch::default(), rt.handle().clone());
+        let mut harness = Harness {
+            app,
+            rt,
+            out: PathBuf::new(),
+            size: crate::WINDOW,
+        };
+        harness.run(task);
+        harness
+    }
+
     /// Runs `task` and every task its messages lead to, until all are done.
     pub fn run(&mut self, task: Task<Message>) {
         let mut queue = vec![task];
@@ -515,7 +528,8 @@ fn settings_short() {
 }
 
 /// Settings → Tracking logged out, pasting a token, then logged in with a made-up login (in
-/// the copy's `anilist.json`) and picking an entry. Asks AniList nothing.
+/// the copy's `anilist.json`) and picking an entry, and a series page asking which entry
+/// it is. AniList refuses the made-up login, so nothing changes there.
 #[test]
 #[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
 fn anilist() {
@@ -549,6 +563,9 @@ fn anilist() {
         name: "snapshot".into(),
     };
     h.send(Message::AniList(Msg::Checked(Ok(login))));
+    // The made-up login can't fetch the list; that refusal isn't what's being looked at.
+    h.app.anilist.error = None;
+    h.app.anilist.notice = Some("Logged in to AniList as snapshot.".into());
     assert!(
         h.app.ctx.as_ref().unwrap().tracking.is_some(),
         "logging in starts tracking"
@@ -587,6 +604,26 @@ fn anilist() {
     h.size = Size::new(940.0, 620.0);
     h.shot("anilist-narrow");
     h.size = size;
+    // The series page the first time a series opens while logged in.
+    if let Some(second) = h.app.anilist_series().get(1).map(|s| s.id) {
+        h.send(Message::OpenEntry {
+            id: second,
+            read: false,
+        });
+        if let Some(tab) = h.app.tabs.iter_mut().find(|t| t.series.series.id == second) {
+            let title = tab.series.series.title.clone();
+            tab.series.linking = Some(Picking {
+                series: second,
+                title: title.clone(),
+                matches: Some(Ok(vec![
+                    m(4, &title, 2016),
+                    m(5, &format!("{title}: Side Story"), 2019),
+                ])),
+            });
+            h.shot("anilist-first-open");
+        }
+        h.send(Message::Nav(Screen::Settings));
+    }
     h.send(Message::AniList(Msg::LogOut));
     assert!(h.app.ctx.as_ref().unwrap().tracking.is_none());
     h.shot("anilist-logged-out-again");

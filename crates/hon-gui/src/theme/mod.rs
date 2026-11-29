@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use iced::border::Radius;
 use iced::font::{Family, Weight};
 use iced::widget::{
-    Text, button, container, overlay, pick_list, scrollable, slider, text, text_input, toggler,
+    Text, TextInput, button, container, overlay, pick_list, scrollable, slider, stack, text,
+    text_input, toggler,
 };
 use iced::{Background, Border, Color, Font, Gradient, Shadow, Theme, Vector, gradient};
 
@@ -116,6 +117,36 @@ pub mod icon {
     pub const EXTERNAL: char = '\u{e0bd}';
     pub const ARROW_LEFT: char = '\u{e04c}';
     pub const ARROW_RIGHT: char = '\u{e04d}';
+}
+
+/// A search field with an x at its end that empties it, while there's anything to empty.
+pub fn clearable<'a, M: Clone + 'a>(
+    input: TextInput<'a, M>,
+    filled: bool,
+    clear: M,
+) -> iced::Element<'a, M> {
+    // Room for the x always, so the text doesn't shift when it shows.
+    let input = input.padding(iced::Padding {
+        top: 9.0,
+        right: 40.0,
+        bottom: 9.0,
+        left: 16.0,
+    });
+    if !filled {
+        return input.into();
+    }
+    let x = button(icon(icon::CLOSE, 13.0))
+        .on_press(clear)
+        .padding(6)
+        .style(round_icon(false));
+    stack![
+        input,
+        container(x)
+            .align_right(iced::Length::Fill)
+            .center_y(iced::Length::Fill)
+            .padding([0, 8]),
+    ]
+    .into()
 }
 
 pub fn icon<'a>(glyph: char, size: f32) -> Text<'a> {

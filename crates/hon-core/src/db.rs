@@ -462,6 +462,25 @@ impl Db {
             .optional()?)
     }
 
+    /// The series linked to tracker entry `remote_id`, the oldest when there are several.
+    pub fn linked_series(
+        &self,
+        tracker: &str,
+        account: &str,
+        remote_id: i64,
+    ) -> anyhow::Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT series_id FROM track_link
+                 WHERE tracker = ?1 AND account = ?2 AND remote_id = ?3
+                 ORDER BY series_id LIMIT 1",
+                params![tracker, account, remote_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Links the series to `remote_id`, or records that it isn't tracked (`None`). The
     /// tracker's number is unknown again.
     pub fn set_link(

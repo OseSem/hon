@@ -1,7 +1,7 @@
 //! Preferences, kept in `gui.json` next to hon's database: how the reader shows pages, how
 //! the library is sorted and shown, bookmarked pages, and how hon looks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -223,6 +223,9 @@ pub struct Prefs {
     pub onboarded: u32,
     /// The welcome step to come back to, when hon was closed partway through it.
     pub welcome_step: u8,
+    /// The tracker entries already taken into the library, by `tracker:account`: one
+    /// taken out of the library afterwards stays out.
+    pub tracked_lists: BTreeMap<String, BTreeSet<i64>>,
 }
 
 /// Bumped when the welcome gains a step everyone should see.
@@ -257,6 +260,7 @@ impl Default for Prefs {
             glass: cfg!(target_os = "macos"),
             onboarded: 0,
             welcome_step: 0,
+            tracked_lists: BTreeMap::new(),
         }
     }
 }
