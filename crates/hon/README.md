@@ -13,7 +13,7 @@
   <a href="#sources">Sources</a>
 </p>
 
-![hon reading a Pepper&Carrot episode in Ghostty](../../docs/images/terminal-reader.jpg)
+![hon reading a Pepper&Carrot episode in Ghostty](../../docs/images/terminal-reader.webp)
 
 `hon` is one binary. There's no Java or Python to install and no config file to write
 before it works. Type a title and it searches every source you've installed at once, then

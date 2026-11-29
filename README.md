@@ -48,7 +48,7 @@ desktop app isn't released yet, so for now you build it from source.
 - Hands chapters to OpenComic and follows your progress there.
 
 <p>
-  <img src="docs/images/terminal-reader.jpg" alt="hon reading in Ghostty" width="44%">
+  <img src="docs/images/terminal-reader.webp" alt="hon reading in Ghostty" width="44%">
   <img src="docs/images/desktop-reader.jpg" alt="Two pages side by side in hon-gui" width="54%">
 </p>
 
