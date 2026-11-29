@@ -21,8 +21,20 @@ hon-gui --read "solo leveling"           # read where you left off
 hon-gui --read "solo leveling" --chapter 12
 ```
 
-A file inside a library folder opens as part of that series. You can also drop a file or
-folder on the window.
+A file inside a library folder opens as part of that series. Several files open in a tab
+each. You can also drop a file or folder on the window.
+
+On Linux, [packaging/hon-gui.desktop](../../packaging/hon-gui.desktop) puts hon in your
+launcher and in "Open with" for CBZ, CBR, CB7, CBT and PDF files. It runs `hon-gui` from
+your `PATH`:
+
+```sh
+cp packaging/hon-gui.desktop ~/.local/share/applications/
+update-desktop-database ~/.local/share/applications
+```
+
+It doesn't make hon the default app for those files. To do that for CBZ:
+`xdg-mime default hon-gui.desktop application/vnd.comicbook+zip`.
 
 With "One window" on (the default), a second `hon-gui` passes its arguments to the window
 that's already open and exits. The open window listens on a local port. The port and a
