@@ -129,6 +129,9 @@ impl RepoLocation {
         if !url.username().is_empty() || url.password().is_some() {
             bail!("repo URLs can't hold a user name or password; hon sends no credentials");
         }
+        if let Some(raw) = github_raw(&url) {
+            url = raw;
+        }
         if !url.path().ends_with(".json") {
             if !url.path().ends_with('/') {
                 let dir = format!("{}/", url.path());
@@ -310,6 +313,27 @@ fn redirect_hop(previous: &[Url], next: &Url) -> Result<(), String> {
 
 fn too_big(name: &str, cap: Cap) -> anyhow::Error {
     anyhow!("`{name}` in the repo is larger than {}", cap.label)
+}
+
+/// A github.com repo page (`/o/r`, `/o/r.git`, `/o/r/tree/<ref>/…`, `/o/r/blob/<ref>/…`)
+/// serves HTML, not the repo's files, so point it at raw.githubusercontent.com instead.
+/// Without a ref it reads the default branch (`HEAD`).
+fn github_raw(url: &Url) -> Option<Url> {
+    if !matches!(url.host_str(), Some("github.com" | "www.github.com")) {
+        return None;
+    }
+    let mut segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return None;
+    }
+    segs[1] = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
+    let rest = match segs.get(2..) {
+        Some(["tree" | "blob", rest @ ..]) if !rest.is_empty() => rest.to_vec(),
+        Some([]) | None => vec!["HEAD"],
+        Some(_) => return None,
+    };
+    let path = [&segs[..2], &rest].concat().join("/");
+    Url::parse(&format!("https://raw.githubusercontent.com/{path}")).ok()
 }
 
 fn text(bytes: Option<Vec<u8>>, name: &str) -> anyhow::Result<String> {
@@ -538,6 +562,23 @@ mod tests {
         assert_eq!(
             index_url("http://localhost/r"),
             "http://localhost/r/index.json"
+        );
+        let raw = "https://raw.githubusercontent.com/o/r/HEAD/index.json";
+        for input in [
+            "https://github.com/o/r",
+            "https://github.com/o/r/",
+            "https://github.com/o/r.git",
+            "https://www.github.com/o/r",
+        ] {
+            assert_eq!(index_url(input), raw, "{input}");
+        }
+        assert_eq!(
+            index_url("https://github.com/o/r/tree/dev/sub"),
+            "https://raw.githubusercontent.com/o/r/dev/sub/index.json"
+        );
+        assert_eq!(
+            index_url("https://github.com/o/r/blob/main/main.json"),
+            "https://raw.githubusercontent.com/o/r/main/main.json"
         );
 
         for bad in [
