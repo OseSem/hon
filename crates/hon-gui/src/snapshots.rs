@@ -285,3 +285,24 @@ fn reader_panel() {
     h.send(Message::ReaderEscape(iced::window::Mode::Windowed));
     assert!(!reading(&h), "back to the chapters");
 }
+
+/// Two pages side by side, which should meet in the middle.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn two_pages() {
+    use crate::reader::{Msg as R, Setting};
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let id = h.app.library_entries()[0].series.id;
+    h.send(Message::OpenEntry { id, read: true });
+    let tab = h.app.tab().unwrap().id;
+    h.send(Message::Reader(
+        tab,
+        R::Set(Setting::Mode(crate::settings::Mode::Pages)),
+    ));
+    h.send(Message::Reader(tab, R::Set(Setting::TwoPages(true))));
+    h.send(Message::Reader(tab, R::Seek(2)));
+    h.shot("two-pages");
+}

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use iced::widget::image::{self as picture, FilterMethod};
 use iced::widget::{
-    Column, Row, button, center, column, container, mouse_area, pick_list, row, scrollable, slider,
-    space, stack, text, tooltip,
+    Column, Row, button, center, column, container, mouse_area, pick_list, responsive, row,
+    scrollable, slider, space, stack, text, tooltip,
 };
 use iced::{
     Alignment, Color, ContentFit, Element, Length, Padding, Point, Radians, Rectangle, Rotation,
@@ -243,6 +243,33 @@ impl Reader {
         }
         let (bw, bh) = self.body();
         match self.settings.fit {
+            // Facing pages share one height and meet at the spine, the pair centered. Sized
+            // from the space actually there, which the window's size alone doesn't tell.
+            Fit::Page if shown.len() > 1 && self.rotation % 2 == 0 => {
+                let aspects: Vec<f32> = shown
+                    .iter()
+                    .map(|&i| {
+                        let (w, h) = self.pixels(i);
+                        w / h
+                    })
+                    .collect();
+                responsive(move |size| {
+                    let (aw, ah) = (size.width - 2.0 * MARGIN, size.height - 2.0 * MARGIN);
+                    let height = ah.min(aw / aspects.iter().sum::<f32>()).max(1.0);
+                    let sides = shown.iter().zip(&aspects).map(|(&i, &aspect)| {
+                        self.page_element(
+                            i,
+                            Length::Fixed(height * aspect),
+                            Length::Fixed(height),
+                            true,
+                        )
+                    });
+                    container(Row::with_children(sides))
+                        .center(Length::Fill)
+                        .into()
+                })
+                .into()
+            }
             Fit::Page => {
                 let half = shown.len() > 1;
                 let sides = shown.iter().enumerate().map(|(n, &i)| {
@@ -374,29 +401,31 @@ impl Reader {
         let (bw, bh) = self.body();
         let (aw, ah) = (bw - 2.0 * MARGIN, bh - 2.0 * MARGIN);
         let shown = self.shown();
-        let slot_w = aw / shown.len() as f32;
+        // As `page_view` draws them: one height for all, side by side, centered together.
+        let aspects: Vec<f32> = shown
+            .iter()
+            .map(|&i| {
+                let (w, h) = self.pixels(i);
+                w / h
+            })
+            .collect();
+        let height = ah.min(aw / aspects.iter().sum::<f32>());
+        let total: f32 = aspects.iter().map(|a| a * height).sum();
+        let mut x = MARGIN + (aw - total) / 2.0;
+        let y = MARGIN + (ah - height) / 2.0;
         shown
             .iter()
-            .enumerate()
-            .map(|(n, &i)| {
-                let (iw, ih) = self.pixels(i);
-                let scale = (slot_w / iw).min(ah / ih);
-                let (dw, dh) = (iw * scale, ih * scale);
-                let x = match (shown.len(), n) {
-                    (1, _) => MARGIN + (aw - dw) / 2.0,
-                    (_, 0) => MARGIN + slot_w - dw,
-                    _ => MARGIN + slot_w * n as f32,
+            .zip(aspects)
+            .map(|(&i, aspect)| {
+                let width = aspect * height;
+                let rect = Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
                 };
-                let y = MARGIN + (ah - dh) / 2.0;
-                (
-                    i,
-                    Rectangle {
-                        x,
-                        y,
-                        width: dw,
-                        height: dh,
-                    },
-                )
+                x += width;
+                (i, rect)
             })
             .collect()
     }
