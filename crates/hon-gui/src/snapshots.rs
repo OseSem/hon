@@ -348,3 +348,28 @@ fn library() {
     h.send(Message::ToggleLibrary(ids[0]));
     assert!(!h.app.in_library(ids[0]), "the same button takes it out");
 }
+
+/// A series two sources title differently, found as one result once AniList's names for it
+/// are in. Searches the sources and AniList, so it needs the network.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn joined_search() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let query =
+        std::env::var("HON_QUERY").unwrap_or_else(|_| "The Mortifying Ordeal of Being Seen".into());
+    h.send(Message::Nav(Screen::Discover));
+    h.send(Message::Query(query));
+    h.send(Message::Search);
+    h.shot("search-joined");
+    let titles: Vec<String> = h
+        .app
+        .outcome
+        .as_ref()
+        .map(|o| o.groups.iter().map(|g| g.title.clone()).collect())
+        .unwrap_or_default();
+    eprintln!("results: {titles:?}");
+    assert_eq!(titles.len(), 1, "one series, found under two names");
+}

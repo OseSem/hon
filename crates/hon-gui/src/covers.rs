@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hon_core::local::LocalSeries;
+use hon_core::model::normalize_title;
+use hon_core::search::TitleGroup;
 use iced::Color;
 use iced::widget::image;
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,16 @@ pub struct Info {
     color: Option<String>,
     banner_url: Option<String>,
 }
+
+/// AniList's entry for a title, and every name it knows the series by.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Names {
+    pub anilist_id: Option<i64>,
+    /// Titles and synonyms, normalized as search keys are.
+    pub names: Vec<String>,
+}
+
+const NAMES: &str = "fragment m on Media { id title { english romaji native } synonyms }";
 
 #[derive(Debug, Clone, Default)]
 pub struct Cover {
@@ -108,6 +120,30 @@ impl Covers {
         }
         self.store(&base, &media).await;
         load(base).await.unwrap_or_default()
+    }
+
+    /// AniList's names for the series under `key`: from disk, else asked by its linked entry
+    /// or by `title`. `None` on network errors, so it's asked again later.
+    pub async fn names(&self, key: &str, title: &str, anilist_id: Option<i64>) -> Option<Names> {
+        let path = self.base(key).with_extension("names");
+        if let Ok(bytes) = tokio::fs::read(&path).await
+            && let Ok(names) = serde_json::from_slice(&bytes)
+        {
+            return Some(names);
+        }
+        let _turn = self.gate.acquire().await;
+        let body = match anilist_id {
+            Some(id) => json!({ "query": format!("{BY_ID} {NAMES}"), "variables": { "id": id } }),
+            None => json!({ "query": format!("{BY_TITLE} {NAMES}"), "variables": { "q": title } }),
+        };
+        let media = self.ask(body).await.ok()?["data"]["Media"].clone();
+        let found = Names {
+            anilist_id: media["id"].as_i64(),
+            names: names(&media),
+        };
+        let _ = tokio::fs::create_dir_all(&self.dir).await;
+        let _ = tokio::fs::write(&path, serde_json::to_vec(&found).ok()?).await;
+        Some(found)
     }
 
     /// The cover of a series in the library folders: the cover image in its folder, else
@@ -257,6 +293,25 @@ impl Covers {
         };
         let _ = save(base, &info, Some(&bytes));
     }
+}
+
+/// A media's titles and synonyms, normalized as search keys are.
+fn names(media: &Value) -> Vec<String> {
+    let titles = ["english", "romaji", "native"]
+        .into_iter()
+        .filter_map(|k| media["title"][k].as_str());
+    let synonyms = media["synonyms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let mut out: Vec<String> = Vec::new();
+    for name in titles.chain(synonyms).map(normalize_title) {
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 fn status(s: &str) -> Option<&'static str> {
@@ -440,5 +495,138 @@ mod tests {
             cached(&base).is_none(),
             "written before the facts were kept"
         );
+    }
+}
+
+/// Search results AniList says are one series: the same entry, with a title of each among
+/// its names, as when two sources title a series differently (one by its English name, one
+/// by a synonym). Each such pair is joined into the first, which keeps its title. `None`
+/// when nothing joins.
+pub fn join_same_series(
+    groups: &[TitleGroup],
+    info: impl Fn(&TitleGroup) -> Option<Names>,
+) -> Option<Vec<TitleGroup>> {
+    let mut out: Vec<TitleGroup> = Vec::new();
+    let mut seen: Vec<Option<Names>> = Vec::new();
+    let mut joined = false;
+    for g in groups {
+        let mine = info(g).filter(|i| i.anilist_id.is_some());
+        let named = |g: &TitleGroup, i: &Names| g.keys.iter().any(|k| i.names.contains(k));
+        let into = mine.as_ref().and_then(|i| {
+            out.iter().zip(&seen).position(|(o, theirs)| {
+                theirs
+                    .as_ref()
+                    .is_some_and(|t| t.anilist_id == i.anilist_id)
+                    && named(o, i)
+                    && named(g, i)
+                    && o.sources
+                        .iter()
+                        .all(|s| g.source(&s.manga.source).is_none())
+            })
+        });
+        match into {
+            Some(at) => {
+                let o = &mut out[at];
+                for key in &g.keys {
+                    if !o.keys.contains(key) {
+                        o.keys.push(key.clone());
+                    }
+                }
+                o.sources.extend(g.sources.iter().cloned());
+                o.sources.sort_by_key(|s| std::cmp::Reverse(s.latest));
+                for id in &g.unavailable {
+                    if !o.unavailable.contains(id) && o.source(id).is_none() {
+                        o.unavailable.push(id.clone());
+                    }
+                }
+                joined = true;
+            }
+            None => {
+                out.push(g.clone());
+                seen.push(mine);
+            }
+        }
+    }
+    joined.then_some(out)
+}
+
+#[cfg(test)]
+mod join_tests {
+    use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId};
+    use hon_core::search::SourceSummary;
+
+    use super::*;
+
+    fn group(title: &str, source: &str) -> TitleGroup {
+        let source = SourceId::new(source, source);
+        let manga = MangaRef {
+            source: source.clone(),
+            id: title.into(),
+            title: title.into(),
+            alt_titles: Vec::new(),
+            url: String::new(),
+        };
+        let chapter = ChapterRef {
+            source,
+            id: "1".into(),
+            number: ChapterNo::parse("120").unwrap(),
+            title: None,
+            published: None,
+        };
+        TitleGroup {
+            keys: vec![normalize_title(title)],
+            title: title.into(),
+            sources: vec![SourceSummary::new(manga, vec![chapter])],
+            unavailable: Vec::new(),
+        }
+    }
+
+    fn info(id: i64, names: &[&str]) -> Names {
+        Names {
+            anilist_id: Some(id),
+            names: names.iter().map(|n| normalize_title(n)).collect(),
+        }
+    }
+
+    const SEEN: &str = "The Mortifying Ordeal of Being Seen";
+    const NEXT_TO: &str = "The Person Sitting Next to Me Looking at Me with Perverted Eyes";
+
+    #[test]
+    fn two_names_for_one_series_become_one_result() {
+        let groups = vec![group(SEEN, "weebcentral"), group(NEXT_TO, "mangakatana")];
+        let names = info(177096, &[SEEN, NEXT_TO]);
+        let joined = join_same_series(&groups, |_| Some(names.clone())).unwrap();
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].title, SEEN);
+        assert_eq!(joined[0].sources.len(), 2);
+        assert!(joined[0].keys.contains(&normalize_title(NEXT_TO)));
+    }
+
+    #[test]
+    fn a_guess_anilist_made_joins_nothing() {
+        // AniList found the same entry for both, but only one title is among its names: the
+        // other search was a near miss.
+        let groups = vec![
+            group(SEEN, "weebcentral"),
+            group("Something Else", "mangakatana"),
+        ];
+        let names = info(177096, &[SEEN]);
+        assert!(join_same_series(&groups, |_| Some(names.clone())).is_none());
+    }
+
+    #[test]
+    fn different_entries_or_the_same_source_stay_apart() {
+        let groups = vec![group(SEEN, "weebcentral"), group(NEXT_TO, "mangakatana")];
+        let by_title = |g: &TitleGroup| {
+            Some(if g.title == SEEN {
+                info(1, &[SEEN, NEXT_TO])
+            } else {
+                info(2, &[SEEN, NEXT_TO])
+            })
+        };
+        assert!(join_same_series(&groups, by_title).is_none());
+        let same_source = vec![group(SEEN, "weebcentral"), group(NEXT_TO, "weebcentral")];
+        let names = info(177096, &[SEEN, NEXT_TO]);
+        assert!(join_same_series(&same_source, |_| Some(names.clone())).is_none());
     }
 }

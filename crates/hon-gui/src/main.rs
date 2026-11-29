@@ -402,6 +402,8 @@ pub enum Message {
     /// answered, so it's searched for instead.
     Known(i64, bool, Option<Box<TitleGroup>>),
     CoverLoaded(String, Box<Cover>),
+    /// AniList's names for a title, by cover key; `None` when AniList couldn't be asked.
+    NamesLoaded(String, Option<covers::Names>),
     BannerLoaded(String, Option<iced::widget::image::Handle>),
     Trending(Vec<Trend>),
     /// Searches the sources for a title picked on Discover.
@@ -462,6 +464,8 @@ pub struct App {
     local_covers: HashSet<String>,
     viewer_draft: String,
     covers: Option<Covers>,
+    /// AniList's names by cover key; `None` while asked, or when asking failed.
+    names: HashMap<String, Option<covers::Names>>,
     /// Covers by key; `None` while one is being fetched.
     cover_cache: HashMap<String, Option<Cover>>,
     settings_store: Option<settings::Store>,
@@ -761,6 +765,7 @@ impl App {
             viewer_draft,
             covers,
             cover_cache: HashMap::new(),
+            names: HashMap::new(),
             settings_store: store,
             prefs,
             places,
@@ -1014,6 +1019,48 @@ impl App {
             }));
         }
         Task::batch(tasks)
+    }
+
+    /// AniList's names for search results, to find the ones that are one series.
+    fn want_names(&mut self, titles: &[(String, Option<i64>)]) -> Task<Message> {
+        let (Ok(ctx), Some(covers)) = (&self.ctx, &self.covers) else {
+            return Task::none();
+        };
+        if !self.prefs.covers {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for (title, series) in titles {
+            let key = cover_key(title);
+            if self.names.get(&key).is_some_and(Option::is_some) {
+                continue;
+            }
+            self.names.insert(key.clone(), None);
+            let anilist = series.and_then(|id| linked_anilist(ctx, id));
+            let (covers, title) = (covers.clone(), title.clone());
+            let job = self.rt.spawn({
+                let key = key.clone();
+                async move { covers.names(&key, &title, anilist).await }
+            });
+            tasks.push(Task::perform(job, move |names| {
+                Message::NamesLoaded(key.clone(), names.ok().flatten())
+            }));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Joins search results AniList says are one series, once its names for them are in.
+    fn join_results(&mut self) {
+        let Some(outcome) = &self.outcome else {
+            return;
+        };
+        let info = |g: &TitleGroup| self.names.get(&cover_key(&g.title)).cloned().flatten();
+        if let Some(groups) = covers::join_same_series(&outcome.groups, info) {
+            self.outcome = Some(Arc::new(SearchOutcome {
+                groups,
+                failures: outcome.failures.clone(),
+            }));
+        }
     }
 
     pub fn cover(&self, title: &str) -> Option<&Cover> {
@@ -1369,13 +1416,15 @@ impl App {
                     return Task::none();
                 }
                 self.searching = false;
-                let titles = outcome
+                let titles: Vec<(String, Option<i64>)> = outcome
                     .groups
                     .iter()
                     .map(|g| (g.title.clone(), ctx.db.find_series(&g.keys).ok().flatten()))
                     .collect();
                 self.outcome = Some(outcome);
-                let covers = self.want_covers(titles);
+                let names = self.want_names(&titles);
+                self.join_results();
+                let covers = Task::batch([self.want_covers(titles), names]);
                 if !std::mem::take(&mut self.read_first) {
                     return covers;
                 }
@@ -1473,6 +1522,11 @@ impl App {
                     Some(title) => Task::batch([local, self.want_banner(&title)]),
                     None => local,
                 }
+            }
+            Message::NamesLoaded(key, names) => {
+                self.names.insert(key, names);
+                self.join_results();
+                Task::none()
             }
             Message::BannerLoaded(key, banner) => {
                 if let Some(Some(cover)) = self.cover_cache.get_mut(&key) {
