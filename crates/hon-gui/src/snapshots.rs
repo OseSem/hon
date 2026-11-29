@@ -496,3 +496,20 @@ fn mode_per_series() {
     });
     assert_eq!(mode_of(&h), Some(other), "the series keeps its own");
 }
+
+/// Settings in a short window: the pane scrolls, the list of panes beside it doesn't.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn settings_short() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    h.size = Size::new(940.0, 620.0);
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::SettingsPane(crate::views::Pane::Appearance));
+    h.shot("settings-short");
+}

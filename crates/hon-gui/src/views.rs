@@ -1983,13 +1983,36 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
     ]
     .spacing(28)
     .max_width(720);
-    scroll_page(
+    // Only the pane scrolls: the list of panes stays where it is.
+    let body = scrollable(container(body).padding(Padding {
+        bottom: 72.0,
+        right: 16.0,
+        ..Padding::ZERO
+    }))
+    .height(Length::Fill)
+    .width(Length::Fill)
+    .style(theme::scroll);
+    let page = container(
         column![
             text("Settings").font(theme::BLACK).size(38),
-            row![nav, body].spacing(36),
+            row![nav, body].spacing(36).height(Length::Fill),
         ]
-        .spacing(28),
+        .spacing(28)
+        .height(Length::Fill),
     )
+    .max_width(CONTENT_MAX)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(Padding {
+        top: 12.0,
+        right: 20.0,
+        bottom: 0.0,
+        left: 36.0,
+    });
+    container(page)
+        .center_x(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 /// A setting: its name, and a line of help when there's one, with `control` at the end.
