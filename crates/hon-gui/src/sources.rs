@@ -11,7 +11,7 @@ use hon_core::db::Db;
 use hon_core::plugins::runtime::display_text;
 use hon_core::plugins::store::{RepoInfo, SourceRow, Status, Store, UpdateReport};
 use iced::widget::{Column, Row, button, column, container, row, space, text, text_input};
-use iced::{Alignment, Background, Border, Element, Length, Task, Theme};
+use iced::{Alignment, Background, Border, Element, Length, Padding, Task, Theme};
 use tokio::runtime::Handle;
 
 use crate::theme::{self, colors, icon};
@@ -49,7 +49,11 @@ pub enum Msg {
     AskRemoveRepo(String),
     RemoveRepo(String),
     CancelRemove,
-    Install(String),
+    /// Installs the source with this id from the repo at this location.
+    Install(String, String),
+    /// Asks which repo to install this source from, when more than one offers it.
+    ChooseRepo(String),
+    CancelChoose,
     /// Refreshes the repo this installed source came from and updates it.
     UpdateSource(String),
     UpdateAll,
@@ -70,7 +74,8 @@ enum Op {
         git: bool,
         key: Option<String>,
     },
-    Install(String),
+    /// A source's id, and the location of the repo to take it from.
+    Install(String, String),
     Update(Option<String>),
 }
 
@@ -80,12 +85,25 @@ impl Op {
             Op::Add { location, git, key } => {
                 Done::Added(store.add_repo(&location, git, key.as_deref()).await?)
             }
-            Op::Install(id) => {
-                store.install(&id).await?;
+            Op::Install(id, location) => {
+                store.install_from(&id, Some(&location)).await?;
                 Done::Installed(id)
             }
             Op::Update(id) => Done::Updated(store.update(id.as_deref()).await?),
         })
+    }
+}
+
+/// A source as the list shows it: the row that speaks for it, and every repo's row for it.
+struct Listed<'a> {
+    row: &'a SourceRow,
+    offers: Vec<&'a SourceRow>,
+}
+
+impl Listed<'_> {
+    /// More than one repo offers it and none of them is installed, so installing asks which.
+    fn asks(&self) -> bool {
+        self.offers.len() > 1 && self.row.installed.is_none()
     }
 }
 
@@ -102,6 +120,8 @@ pub struct Page {
     search: String,
     busy: Option<Busy>,
     confirm: Option<String>,
+    /// The source whose repos are listed to pick from.
+    choosing: Option<String>,
     /// What the last change did.
     notice: Option<String>,
     error: Option<String>,
@@ -122,6 +142,7 @@ impl Page {
             search: String::new(),
             busy: None,
             confirm: None,
+            choosing: None,
             notice: None,
             error: None,
         }
@@ -189,10 +210,13 @@ impl Page {
                 self.refresh(db);
                 return (Task::none(), true);
             }
-            Msg::Install(id) => {
-                let op = Op::Install(id.clone());
+            Msg::Install(id, location) => {
+                self.choosing = None;
+                let op = Op::Install(id.clone(), location);
                 return (self.start(Busy::Source(id), op, rt), false);
             }
+            Msg::ChooseRepo(id) => self.choosing = Some(id),
+            Msg::CancelChoose => self.choosing = None,
             Msg::UpdateSource(id) => {
                 let op = Op::Update(Some(id.clone()));
                 return (self.start(Busy::Source(id), op, rt), false);
@@ -315,24 +339,42 @@ impl Page {
             .map_or_else(|| location.to_string(), |r| r.name.clone())
     }
 
-    /// The sources the tab and the search leave. The search matches the name, id, repo or
-    /// language, ignoring case.
-    fn shown(&self) -> Vec<&SourceRow> {
+    /// The sources the tab and the search leave, one each however many repos offer it. The
+    /// search matches the name, id, repo or language, ignoring case.
+    fn shown(&self) -> Vec<Listed<'_>> {
         let query = self.search.trim().to_lowercase();
-        self.rows
-            .iter()
-            .filter(|r| match self.filter {
+        let matches = |r: &SourceRow| {
+            query.is_empty()
+                || [&r.name, &r.id, &r.repo, &r.lang]
+                    .iter()
+                    .any(|f| f.to_lowercase().contains(&query))
+        };
+        // `rows` is sorted by id, so a source's repos sit together.
+        let mut out: Vec<Listed<'_>> = Vec::new();
+        for r in &self.rows {
+            match out.last_mut() {
+                Some(last) if last.row.id == r.id => last.offers.push(r),
+                _ => out.push(Listed {
+                    row: r,
+                    offers: vec![r],
+                }),
+            }
+        }
+        for listed in &mut out {
+            // The one installed speaks for the source; otherwise the first.
+            if let Some(installed) = listed.offers.iter().find(|r| r.installed.is_some()) {
+                listed.row = installed;
+            }
+        }
+        out.retain(|l| {
+            let tab = match self.filter {
                 Filter::All => true,
-                Filter::Installed => r.installed.is_some(),
-                Filter::Updates => r.status == Status::UpdateAvailable,
-            })
-            .filter(|r| {
-                query.is_empty()
-                    || [&r.name, &r.id, &r.repo, &r.lang]
-                        .iter()
-                        .any(|f| f.to_lowercase().contains(&query))
-            })
-            .collect()
+                Filter::Installed => l.row.installed.is_some(),
+                Filter::Updates => l.row.status == Status::UpdateAvailable,
+            };
+            tab && l.offers.iter().any(|r| matches(r))
+        });
+        out
     }
 
     fn idle(&self) -> bool {
@@ -624,8 +666,8 @@ impl Page {
 
         let shown = self.shown();
         let mut list = Column::new().spacing(2);
-        for r in &shown {
-            list = list.push(self.source_row(r));
+        for l in &shown {
+            list = list.push(self.source_row(l));
         }
         let query = self.search.trim();
         let body: Element<'_, Msg> = if shown.is_empty() {
@@ -647,7 +689,8 @@ impl Page {
         section("Sources", col.push(tabs).push(body).into())
     }
 
-    fn source_row<'a>(&'a self, r: &'a SourceRow) -> Element<'a, Msg> {
+    fn source_row<'a>(&'a self, listed: &Listed<'a>) -> Element<'a, Msg> {
+        let r = listed.row;
         let working = self.busy.as_ref() == Some(&Busy::Source(r.id.clone()));
         let version = match (r.installed, r.available) {
             (Some(i), Some(a)) if i != a => format!("v{i} → v{a}"),
@@ -682,7 +725,14 @@ impl Page {
             })]
         } else {
             match r.status {
-                Status::Available => vec![action("Install", Msg::Install(r.id.clone()), true)],
+                Status::Available if listed.asks() => {
+                    vec![action("Install", Msg::ChooseRepo(r.id.clone()), true)]
+                }
+                Status::Available => vec![action(
+                    "Install",
+                    Msg::Install(r.id.clone(), r.repo_location.clone()),
+                    true,
+                )],
                 Status::UpdateAvailable => vec![
                     action("Update", Msg::UpdateSource(r.id.clone()), true),
                     remove(),
@@ -700,7 +750,12 @@ impl Page {
             _ => (icon::PUZZLE, colors().faint),
         };
         let mut facts = Row::new().spacing(8).align_y(Alignment::Center);
-        facts = facts.push(text(&r.repo).size(12).color(colors().faint));
+        let repo = if listed.asks() {
+            format!("In {} repos", listed.offers.len())
+        } else {
+            r.repo.clone()
+        };
+        facts = facts.push(text(repo).size(12).color(colors().faint));
         facts = facts.push(text("·").size(12).color(colors().faint));
         facts = facts.push(
             text(r.lang.to_uppercase())
@@ -712,20 +767,66 @@ impl Page {
             facts = facts.push(text("·").size(12).color(colors().faint));
             facts = facts.push(text(version).size(12).color(colors().faint));
         }
+        let line = row![
+            tile(glyph, tint),
+            column![text(&r.name).font(theme::SEMI).size(15), facts]
+                .spacing(3)
+                .width(Length::Fill),
+            Row::with_children(controls)
+                .spacing(10)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+        let mut body = column![line].spacing(12);
+        if self.choosing.as_deref() == Some(&r.id) && !working {
+            body = body.push(self.repo_choice(listed));
+        }
+        container(body).padding([8, 0]).into()
+    }
+
+    /// The repos offering a source, to install it from one of them.
+    fn repo_choice<'a>(&'a self, listed: &Listed<'a>) -> Element<'a, Msg> {
+        let mut options = Row::new().spacing(8).align_y(Alignment::Center);
+        for offer in &listed.offers {
+            let version = offer
+                .available
+                .map(|v| format!(" · v{v}"))
+                .unwrap_or_default();
+            let usable = offer.status == Status::Available;
+            let label = if usable {
+                format!("{}{version}", offer.repo)
+            } else {
+                format!("{}{version} · {}", offer.repo, offer.status)
+            };
+            options = options.push(
+                button(text(label).font(theme::SEMI).size(13))
+                    .on_press_maybe(
+                        usable.then(|| Msg::Install(offer.id.clone(), offer.repo_location.clone())),
+                    )
+                    .padding([7, 14])
+                    .style(theme::secondary),
+            );
+        }
+        options = options.push(
+            button(text("Cancel").font(theme::SEMI).size(13))
+                .on_press(Msg::CancelChoose)
+                .padding([7, 12])
+                .style(theme::ghost),
+        );
         container(
-            row![
-                tile(glyph, tint),
-                column![text(&r.name).font(theme::SEMI).size(15), facts]
-                    .spacing(3)
-                    .width(Length::Fill),
-                Row::with_children(controls)
-                    .spacing(10)
-                    .align_y(Alignment::Center),
+            column![
+                text("Install from which repo?")
+                    .size(13)
+                    .color(colors().muted),
+                options.wrap(),
             ]
-            .spacing(14)
-            .align_y(Alignment::Center),
+            .spacing(10),
         )
-        .padding([8, 0])
+        .padding(Padding {
+            left: 54.0,
+            ..Padding::ZERO
+        })
         .into()
     }
 }
@@ -872,7 +973,7 @@ mod tests {
         let step = |p: &mut Page, msg: Msg| -> bool {
             let busy = match &msg {
                 Msg::AddRepo => Busy::Adding,
-                Msg::Install(id) | Msg::UpdateSource(id) => Busy::Source(id.clone()),
+                Msg::Install(id, _) | Msg::UpdateSource(id) => Busy::Source(id.clone()),
                 _ => Busy::Updating,
             };
             let op = match msg {
@@ -881,7 +982,7 @@ mod tests {
                     git: false,
                     key: None,
                 },
-                Msg::Install(id) => Op::Install(id),
+                Msg::Install(id, location) => Op::Install(id, location),
                 _ => Op::Update(None),
             };
             p.busy = Some(busy);
@@ -903,8 +1004,9 @@ mod tests {
         assert_eq!(status(&p, "alpha"), Status::Available);
         assert_eq!(status(&p, "gamma"), Status::LanguageNotSupported);
 
+        let location = p.repos[0].location.clone();
         assert!(
-            step(&mut p, Msg::Install("alpha".into())),
+            step(&mut p, Msg::Install("alpha".into(), location)),
             "sources load again"
         );
         assert_eq!(p.error, None);
@@ -945,6 +1047,7 @@ mod tests {
             name: name.into(),
             lang: lang.into(),
             repo: repo.into(),
+            repo_location: format!("/repos/{repo}"),
             installed,
             available: Some(1),
             status: if installed.is_some() {
@@ -959,7 +1062,12 @@ mod tests {
             row("weebcentral", "WeebCentral", "en", "rustyoushi", None),
             row("lelscan", "Lel Scan", "fr", "other", None),
         ];
-        let ids = |p: &Page| p.shown().iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let ids = |p: &Page| {
+            p.shown()
+                .iter()
+                .map(|l| l.row.id.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids(&p).len(), 3, "an empty search shows everything");
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -991,6 +1099,46 @@ mod tests {
     }
 
     #[test]
+    fn a_source_in_two_repos_is_listed_once_and_asks_which() {
+        let row = |repo: &str, installed: Option<u32>| SourceRow {
+            id: "mangadex".into(),
+            name: "MangaDex".into(),
+            lang: "en".into(),
+            repo: repo.into(),
+            repo_location: format!("/repos/{repo}"),
+            installed,
+            available: Some(2),
+            status: if installed.is_some() {
+                Status::Installed
+            } else {
+                Status::Available
+            },
+        };
+        let mut p = page();
+        p.rows = vec![row("first", None), row("second", None)];
+        let shown = p.shown();
+        assert_eq!(shown.len(), 1, "one row for the source");
+        assert_eq!(shown[0].offers.len(), 2);
+        assert!(shown[0].asks(), "installing asks which repo");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let _ = p.update(Msg::ChooseRepo("mangadex".into()), &db, rt.handle());
+        assert_eq!(p.choosing.as_deref(), Some("mangadex"));
+        let _ = p.update(Msg::CancelChoose, &db, rt.handle());
+        assert_eq!(p.choosing, None);
+
+        // Installed from the second: that row speaks for it, and nothing asks.
+        p.rows = vec![row("first", None), row("second", Some(2))];
+        let shown = p.shown();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].row.repo, "second");
+        assert!(!shown[0].asks());
+    }
+
+    #[test]
     fn nothing_starts_while_a_change_runs() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1004,4 +1152,60 @@ mod tests {
         let _ = p.update(Msg::Location("https://x".into()), &db, rt.handle());
         assert_eq!(p.location, "https://x", "typing still works");
     }
+}
+
+/// The list with a source two repos offer, its repos asked for:
+/// `HON_SNAPSHOTS=<dir> cargo test -p hon-gui sources::picker_snapshot -- --ignored`
+#[cfg(test)]
+#[test]
+#[ignore = "needs HON_SNAPSHOTS"]
+fn picker_snapshot() {
+    let Some(out) = std::env::var_os("HON_SNAPSHOTS").map(PathBuf::from) else {
+        panic!("set HON_SNAPSHOTS");
+    };
+    let row = |id: &str, name: &str, repo: &str, installed: Option<u32>| SourceRow {
+        id: id.into(),
+        name: name.into(),
+        lang: "en".into(),
+        repo: repo.into(),
+        repo_location: format!("/repos/{repo}"),
+        installed,
+        available: Some(3),
+        status: if installed.is_some() {
+            Status::Installed
+        } else {
+            Status::Available
+        },
+    };
+    let mut p = Page::new(PathBuf::new(), PathBuf::new());
+    p.repos = vec![
+        RepoInfo {
+            name: "hon-sources".into(),
+            location: "/repos/hon-sources".into(),
+            pubkey: String::new(),
+        },
+        RepoInfo {
+            name: "RustYoushi".into(),
+            location: "/repos/RustYoushi".into(),
+            pubkey: String::new(),
+        },
+    ];
+    p.rows = vec![
+        row("mangadex", "MangaDex", "hon-sources", None),
+        row("mangadex", "MangaDex", "RustYoushi", None),
+        row("weebcentral", "WeebCentral", "RustYoushi", Some(3)),
+        row("weebcentral", "WeebCentral", "hon-sources", None),
+    ];
+    p.choosing = Some("mangadex".into());
+    let settings = iced::Settings {
+        fonts: crate::theme::FONTS.iter().map(|f| (*f).into()).collect(),
+        default_font: crate::theme::BODY,
+        ..iced::Settings::default()
+    };
+    let view = container(p.view()).padding(24);
+    let mut ui = iced_test::Simulator::with_size(settings, iced::Size::new(960.0, 1000.0), view);
+    let snapshot = ui.snapshot(&crate::theme::theme()).unwrap();
+    snapshot
+        .matches_image(out.join("sources-picker.png"))
+        .unwrap();
 }
