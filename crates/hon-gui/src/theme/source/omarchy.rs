@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context, anyhow};
 
 use super::{Places, Watch, read};
-use crate::theme::{Base, hex};
+use crate::theme::{Base, hex, palette};
 
 fn current(places: &Places) -> PathBuf {
     places.state.join("omarchy/current")
@@ -67,9 +67,23 @@ pub fn parse(text: &str) -> anyhow::Result<Base> {
         base.raised = color("selection");
     }
     base.faint = color("dark_foreground");
-    base.danger = color("red");
-    base.success = color("green");
+    // Monochrome themes fill `red` and `green` with greys, so take whichever of the plain and
+    // bright one is that hue, else keep hon's.
+    let hued = |keys: [&str; 2], hue: f32| {
+        keys.into_iter()
+            .filter_map(&color)
+            .find(|&c| looks_like(c, hue))
+    };
+    base.danger = hued(["red", "bright_red"], 0.0);
+    base.success = hued(["green", "bright_green"], 130.0);
     Ok(base)
+}
+
+/// Whether `c` is clearly a color near `hue` (in degrees), not a grey.
+fn looks_like(c: iced::Color, hue: f32) -> bool {
+    let (h, s, l) = palette::hsl(c);
+    let off = (h - hue).abs().min(360.0 - (h - hue).abs());
+    s > 0.3 && (0.15..0.85).contains(&l) && off < 45.0
 }
 
 #[cfg(test)]
@@ -118,6 +132,26 @@ green = "#40a02b"
         assert_eq!(base.danger, hex("#f7768e"));
         assert_eq!(base.light, Some(false));
         assert_eq!(parse(LATTE).unwrap().light, Some(true));
+    }
+
+    #[test]
+    fn grey_reds_and_greens_are_passed_over() {
+        // Omarchy's Solitude: red and green are greys, bright_red is the real red.
+        let solitude = r##"mode = "dark"
+accent = "#798186"
+background = "#101315"
+foreground = "#cacccc"
+red = "#565d60"
+green = "#9fa5a9"
+bright_red = "#de6145"
+bright_green = "#343d41"
+"##;
+        let base = parse(solitude).unwrap();
+        assert_eq!(base.danger, hex("#de6145"));
+        assert_eq!(base.success, None, "hon's own green, then");
+        let tokyo = parse(TOKYO_NIGHT).unwrap();
+        assert_eq!(tokyo.danger, hex("#f7768e"));
+        assert_eq!(tokyo.success, hex("#9ece6a"));
     }
 
     #[test]
