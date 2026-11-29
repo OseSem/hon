@@ -14,6 +14,7 @@ use crate::model::ChapterNo;
 pub mod anilist;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
+pub mod library;
 pub mod login;
 pub mod sync;
 
@@ -30,6 +31,8 @@ pub struct Match {
     pub year: Option<i32>,
     /// The series' chapter count, once it's finished.
     pub chapters: Option<u32>,
+    /// The cover image's address.
+    pub cover: Option<String>,
 }
 
 /// Where the account stands on an entry.
@@ -46,8 +49,20 @@ pub enum Status {
     Current,
     Completed,
     Repeating,
-    /// Planning, paused or dropped: hon sets reading once a chapter is read.
+    /// On the list to read later.
+    Planning,
+    /// Paused or dropped: hon sets reading once a chapter is read.
     Other,
+}
+
+/// An entry on the account's list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub id: i64,
+    /// The title to show: English when there is one.
+    pub title: String,
+    /// Every title the entry goes by, to find it among hon's series.
+    pub titles: Vec<String>,
 }
 
 /// Failures that end a round of sending: the rest would fail the same way.
@@ -75,6 +90,8 @@ pub trait Tracker: Send + Sync {
     async fn search(&self, title: &str) -> anyhow::Result<Vec<Match>>;
     async fn entry(&self, id: i64) -> anyhow::Result<Entry>;
     async fn save(&self, id: i64, progress: u32, status: Status) -> anyhow::Result<()>;
+    /// Every entry on the account's manga list, novels left out.
+    async fn list(&self, account: &str) -> anyhow::Result<Vec<Listed>>;
 }
 
 /// Whether `e` ends a round of sending.

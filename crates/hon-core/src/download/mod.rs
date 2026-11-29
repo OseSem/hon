@@ -81,6 +81,9 @@ pub fn chapter_path(
     series_dir(download_dir, series_title).join(name)
 }
 
+/// The folder in a series' download folder that pages saved from the reader go to.
+pub const SAVED_PAGES: &str = "Saved pages";
+
 /// The folder a series' chapters download into.
 pub fn series_dir(download_dir: &Path, series_title: &str) -> PathBuf {
     download_dir.join(sanitize(series_title))
@@ -99,6 +102,133 @@ pub fn chapter_of(download_dir: &Path, series_title: &str, path: &Path) -> Optio
         .unwrap_or(name);
     let number = stem.strip_prefix(&format!("{} - Ch ", sanitize(series_title)))?;
     ChapterNo::parse(number)
+}
+
+/// Every downloaded chapter of `series_title`, in chapter order, with its file. A chapter
+/// on disk in more than one format is listed once.
+pub fn downloaded(download_dir: &Path, series_title: &str) -> Vec<(ChapterNo, PathBuf)> {
+    let Ok(entries) = fs::read_dir(series_dir(download_dir, series_title)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(ChapterNo, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_none_or(|ext| ext != "part"))
+        .filter_map(|p| Some((chapter_of(download_dir, series_title, &p)?, p)))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found.dedup_by(|a, b| a.0 == b.0);
+    found
+}
+
+/// Archives read through bsdtar (libarchive): RAR, 7-Zip and tar comics.
+const BSDTAR_EXTENSIONS: [&str; 6] = ["cbr", "rar", "cb7", "7z", "cbt", "tar"];
+
+/// Whether `read_chapter` reads files with this name: PDFs, zip, RAR, 7-Zip and tar comics.
+pub fn is_chapter_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    ["pdf", "cbz", "zip"].contains(&ext.as_str()) || BSDTAR_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// Whether the file is an image, going by its name.
+pub fn is_image_file(path: &Path) -> bool {
+    image::ImageFormat::from_path(path).is_ok()
+}
+
+/// The pages of a chapter, in order, from a PDF, a comic archive or a folder of images.
+pub fn read_chapter(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let pages = if path.is_dir() {
+        read_images(path)
+    } else {
+        match ext.as_deref() {
+            Some("pdf") => pdf::read_pdf(path),
+            Some("cbz" | "zip") => cbz::read_cbz(path),
+            Some(ext) if BSDTAR_EXTENSIONS.contains(&ext) => read_with_bsdtar(path),
+            _ => anyhow::bail!("not a chapter hon can read"),
+        }
+    }
+    .with_context(|| format!("reading {}", path.display()))?;
+    ensure!(!pages.is_empty(), "{} has no pages", path.display());
+    Ok(pages)
+}
+
+/// Has bsdtar repack the archive as an uncompressed zip on stdout, and reads that.
+fn read_with_bsdtar(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    // macOS and Windows ship bsdtar as `tar`; on Linux `tar` is GNU tar, which can't.
+    let programs: &[&str] = if cfg!(target_os = "linux") {
+        &["bsdtar"]
+    } else {
+        &["bsdtar", "tar"]
+    };
+    let mut input = OsString::from("@");
+    input.push(path.as_os_str());
+    for program in programs {
+        let output = std::process::Command::new(program)
+            .args(["-c", "-f", "-", "--format", "zip"])
+            .args(["--options", "zip:compression=store"])
+            .arg(&input)
+            .stdin(std::process::Stdio::null())
+            .output();
+        match output {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("running {program}")),
+            Ok(out) if !out.status.success() => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                anyhow::bail!("{program} couldn't open it: {}", stderr.trim());
+            }
+            Ok(out) => return cbz::read_zip(std::io::Cursor::new(out.stdout)),
+        }
+    }
+    anyhow::bail!(
+        "reading .cbr, .cb7 and .cbt files needs bsdtar; install libarchive-tools (or bsdtar)"
+    )
+}
+
+fn read_images(dir: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort_by_key(|p| natural(&p.file_name().unwrap_or_default().to_string_lossy()));
+    let mut pages = Vec::new();
+    for path in files {
+        let bytes = fs::read(&path)?;
+        if image::guess_format(&bytes).is_ok() {
+            pages.push(bytes);
+        }
+    }
+    Ok(pages)
+}
+
+/// A sort key that orders runs of digits by value: `page2` before `page10`.
+pub(crate) fn natural(name: &str) -> Vec<(String, u64)> {
+    let mut key = Vec::new();
+    let mut text = String::new();
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        if !c.is_ascii_digit() {
+            text.extend(c.to_lowercase());
+            continue;
+        }
+        let mut digits = c.to_string();
+        while let Some(d) = chars.next_if(char::is_ascii_digit) {
+            digits.push(d);
+        }
+        key.push((
+            std::mem::take(&mut text),
+            digits.parse().unwrap_or(u64::MAX),
+        ));
+    }
+    key.push((text, 0));
+    key
 }
 
 /// The chapter's file on disk in any format, preferring `preferred`.
@@ -247,6 +377,40 @@ mod tests {
 
     fn ch(s: &str) -> ChapterNo {
         ChapterNo::parse(s).unwrap()
+    }
+
+    #[test]
+    fn tar_and_upper_case_archives_read_through_bsdtar() {
+        let has_bsdtar = std::process::Command::new("bsdtar")
+            .arg("--version")
+            .output()
+            .is_ok();
+        if !has_bsdtar {
+            eprintln!("skipped: no bsdtar");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join("pages");
+        fs::create_dir(&pages).unwrap();
+        let images = [test_images::png(), test_images::jpeg_rgb()];
+        fs::write(pages.join("p10.png"), &images[1]).unwrap();
+        fs::write(pages.join("p2.png"), &images[0]).unwrap();
+        let cbt = dir.path().join("c.CBT");
+        let made = std::process::Command::new("bsdtar")
+            .arg("-cf")
+            .arg(&cbt)
+            .arg("-C")
+            .arg(&pages)
+            .args(["p10.png", "p2.png"])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(is_chapter_file(&cbt));
+        assert_eq!(read_chapter(&cbt).unwrap(), images, "in natural order");
+
+        let cbz = dir.path().join("c.CBZ");
+        write_chapter(&images, Format::Cbz, &cbz).unwrap();
+        assert_eq!(read_chapter(&cbz).unwrap(), images);
     }
 
     #[test]
@@ -420,5 +584,68 @@ mod tests {
         let calls = calls.into_inner().unwrap();
         assert_eq!(calls, (1..=10).map(|d| (d, 10)).collect::<Vec<_>>());
         assert!(source.failed_once.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn chapters_read_back_in_every_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = vec![
+            test_images::jpeg_rgb(),
+            test_images::jpeg_gray(),
+            test_images::png(),
+        ];
+        for fmt in [Format::Pdf, Format::Cbz, Format::Images] {
+            let dest = chapter_path(dir.path(), "Some Title", ch("3"), fmt);
+            write_chapter(&pages, fmt, &dest).unwrap();
+            let back = read_chapter(&dest).unwrap();
+            assert_eq!(back.len(), 3, "{fmt:?}");
+            assert_eq!(
+                back[0], pages[0],
+                "{fmt:?}: JPEGs come back as they went in"
+            );
+            assert_eq!(back[1], pages[1], "{fmt:?}");
+            let third = image::load_from_memory(&back[2]).unwrap();
+            let original = image::load_from_memory(&pages[2]).unwrap();
+            assert_eq!(third.to_rgb8(), original.to_rgb8(), "{fmt:?}: same pixels");
+            remove_path(&dest);
+        }
+    }
+
+    #[test]
+    fn downloaded_lists_each_chapter_once_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = vec![test_images::jpeg_rgb()];
+        for (n, fmt) in [
+            ("10", Format::Cbz),
+            ("2", Format::Pdf),
+            ("2", Format::Cbz),
+            ("2.5", Format::Images),
+        ] {
+            write_chapter(&page, fmt, &chapter_path(dir.path(), "T", ch(n), fmt)).unwrap();
+        }
+        let series = series_dir(dir.path(), "T");
+        fs::write(series.join("T - Ch 4.cbz.part"), b"half").unwrap();
+        fs::write(series.join("notes.txt"), b"x").unwrap();
+        let found: Vec<String> = downloaded(dir.path(), "T")
+            .iter()
+            .map(|(n, _)| n.to_string())
+            .collect();
+        assert_eq!(found, ["2", "2.5", "10"]);
+        assert!(downloaded(dir.path(), "Nothing").is_empty());
+    }
+
+    #[test]
+    fn names_sort_with_numbers_as_numbers() {
+        let mut names = vec!["page10.jpg", "page2.jpg", "Page1.jpg", "cover.jpg"];
+        names.sort_by_key(|n| natural(n));
+        assert_eq!(names, ["cover.jpg", "Page1.jpg", "page2.jpg", "page10.jpg"]);
+    }
+
+    #[test]
+    fn something_else_is_not_a_chapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        fs::write(&path, b"x").unwrap();
+        assert!(read_chapter(&path).is_err());
     }
 }

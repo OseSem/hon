@@ -19,7 +19,7 @@ use tokio::time::MissedTickBehavior;
 use crate::commands::track::{self, Choice, Tracking};
 use crate::commands::{Ctx, FOLLOW_INTERVAL, all_chapters, import_opencomic, source_name_width};
 use crate::config::Config;
-use crate::viewer::{open_chapter, opencomic};
+use crate::viewer::{is_hon_gui, open_chapter, open_in_hon_gui, opencomic};
 use app::{App, AppEvent, Effect};
 use hon_core::db::{Db, Series};
 use hon_core::download::{chapter_path, existing_download, fetch_pages, write_chapter};
@@ -68,6 +68,7 @@ async fn event_loop(
 ) -> anyhow::Result<()> {
     let reader_mode = ctx.config.reader;
     let viewer_reports_progress = opencomic::is_opencomic(ctx.config.viewer.as_deref());
+    let viewer_is_gui = is_hon_gui(ctx.config.viewer.as_deref());
     let (tx, mut results) = unbounded_channel();
     let mut runtime = Runtime::new(ctx, tx);
     // What the AniList syncer reports goes to the status line.
@@ -85,6 +86,7 @@ async fn event_loop(
     follow_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let (mut app, mut effects) = App::new(start, reader_mode);
     app.viewer_reports_progress = viewer_reports_progress;
+    app.viewer_is_gui = viewer_is_gui;
     app.suggest = runtime.config.suggestions;
     app.source_name_width = source_name_width(&runtime.sources);
     app.has_sources = !runtime.sources.is_empty();
@@ -290,6 +292,12 @@ impl Runtime {
                 ch,
                 then_open,
             } => self.download(source, ch, then_open),
+            Effect::OpenInGui(n) => {
+                let (Some((_, title)), Some(viewer)) = (&self.series, &self.config.viewer) else {
+                    return vec![AppEvent::Opened(n, Err(anyhow!("no series open")))];
+                };
+                vec![AppEvent::Opened(n, open_in_hon_gui(viewer, title, n))]
+            }
             Effect::SearchLink => self.ask_link(false, app),
             Effect::Link(choice) => self.link(choice),
             Effect::ApplyRemote { id, progress } => self.apply_remote(id, progress, app),
@@ -1143,6 +1151,7 @@ mod tests {
             format: None,
             year: None,
             chapters: None,
+            cover: None,
         };
         let tracker = Arc::new(FakeTracker {
             matches: vec![m.clone()],

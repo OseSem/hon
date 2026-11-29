@@ -3,6 +3,7 @@
 
 pub mod db;
 pub mod download;
+pub mod local;
 pub mod model;
 pub mod plugins;
 pub mod search;

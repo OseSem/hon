@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=hon
+GenericName=Manga reader
+Comment=Read manga and comics from your sources and your disk
+Exec=hon-gui %F
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=application/vnd.comicbook+zip;application/vnd.comicbook-rar;application/x-cbz;application/x-cbr;application/x-cb7;application/x-cbt;application/pdf;
+Keywords=manga;comic;comics;cbz;cbr;reader;
+StartupWMClass=hon-gui

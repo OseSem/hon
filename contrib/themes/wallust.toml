@@ -1,0 +1,11 @@
+# hon's theme.toml from wallust. In wallust.toml:
+#
+#   [templates]
+#   hon = { template = "hon.toml", target = "~/.config/hon/theme.toml" }
+#
+# with this file copied to ~/.config/wallust/templates/hon.toml. A wallpaper's colors
+# aren't red and green, so hon keeps its own for errors; the accent is color4.
+name = "wallust"
+background = "{{background}}"
+text = "{{foreground}}"
+accent = "{{color4}}"

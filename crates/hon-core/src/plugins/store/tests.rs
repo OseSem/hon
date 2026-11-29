@@ -240,6 +240,7 @@ async fn add_repo_pins_key_and_lists() {
             name: "T".into(),
             lang: "en".into(),
             repo: "Test repo".into(),
+            repo_location: want.location.clone(),
             installed: None,
             available: Some(1),
             status: Status::Available,
@@ -857,6 +858,26 @@ async fn duplicate_id_across_repos_refused() {
             a_info.location, b_info.location
         )
     );
+
+    // Either can be picked, though.
+    store.remove("t").unwrap();
+    store
+        .install_from("t", Some(&b_info.location))
+        .await
+        .unwrap();
+    let rows = store.list_sources(false).unwrap();
+    let from_b = rows
+        .iter()
+        .find(|r| r.repo_location == b_info.location)
+        .unwrap();
+    assert_eq!(from_b.status, Status::Installed);
+    let err = store.install_from("t", Some("/nowhere")).await.unwrap_err();
+    assert_eq!(err.to_string(), "/nowhere doesn't offer `t`");
+    store.remove("t").unwrap();
+    store
+        .install_from("t", Some(&a_info.location))
+        .await
+        .unwrap();
 
     // Installed from a, and only b lists it now.
     let mut a = a;

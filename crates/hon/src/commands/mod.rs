@@ -10,7 +10,7 @@ use anyhow::{Context, anyhow, bail};
 use crate::cli::ChapterRange;
 use crate::config::{Config, Reader};
 use crate::tui::{self, Start};
-use crate::viewer::{open_chapter, opencomic};
+use crate::viewer::{is_hon_gui, open_chapter, open_in_hon_gui, opencomic};
 use hon_core::db::{Db, Progress, Series, resume_chapter};
 use hon_core::download::Format;
 use hon_core::download::{chapter_of, chapter_path, existing_download, fetch_pages, write_chapter};
@@ -34,6 +34,16 @@ pub struct Ctx {
     pub config: Config,
     /// Set while logged in to AniList.
     pub tracking: Option<track::Tracking>,
+}
+
+/// The installed sources, plus the Local source when a library folder or the download
+/// folder exists, so hon without plugins still reads what's on disk.
+pub fn with_local(mut sources: Vec<Arc<dyn Source>>, config: &Config) -> Vec<Arc<dyn Source>> {
+    let roots = config.local_roots();
+    if roots.iter().any(|r| r.is_dir()) {
+        sources.push(Arc::new(hon_core::local::LocalSource::new(roots)));
+    }
+    sources
 }
 
 type Ask<'a> = &'a mut dyn FnMut(&str) -> anyhow::Result<bool>;
@@ -209,7 +219,14 @@ async fn download_to(
     mut term: Interaction<'_>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let outcome = search_all(&ctx.sources, title).await;
+    // What's on disk already needn't download again.
+    let online: Vec<Arc<dyn Source>> = ctx
+        .sources
+        .iter()
+        .filter(|s| s.id().slug() != hon_core::local::SLUG)
+        .cloned()
+        .collect();
+    let outcome = search_all(&online, title).await;
     let (group, on) = resolve_title(ctx, title, source.as_ref(), &outcome)?;
     let summary = group.source(&on).expect("resolve_title checks the source");
     let in_range = |c: &&ChapterRef| range.contains(c.number);
@@ -321,6 +338,24 @@ pub async fn read(
 ) -> anyhow::Result<()> {
     need_sources(&ctx)?;
     let source = source.map(|s| resolve_source(&ctx, s)).transpose()?;
+    if ctx.config.reader == Reader::Viewer
+        && let Some(viewer) = ctx.config.viewer.as_deref().filter(|v| is_hon_gui(Some(v)))
+    {
+        // hon-gui reads from the source and saves progress itself: nothing to download.
+        let Start::Read {
+            group,
+            chapter: Some(n),
+            ..
+        } = read_start(&ctx, title, chapter, source, Linking::Here(None)).await?
+        else {
+            unreachable!("read_start picks a chapter unless the TUI does");
+        };
+        let series = ctx.db.series(&group.keys, &group.title)?;
+        open_in_hon_gui(viewer, &series.title, n)?;
+        println!("opened {} Ch {n} in hon-gui", series.title);
+        ctx.finish_tracking().await;
+        return Ok(());
+    }
     if ctx.config.reader == Reader::Viewer {
         let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
         let mut ask = ask_on_terminal;
@@ -772,7 +807,7 @@ fn start_chapter(group: &TitleGroup, progress: &HashMap<ChapterNo, Progress>) ->
 }
 
 /// Every source's chapter numbers, ascending and distinct.
-pub(crate) fn all_chapters(group: &TitleGroup) -> Vec<ChapterNo> {
+pub fn all_chapters(group: &TitleGroup) -> Vec<ChapterNo> {
     let mut numbers: Vec<ChapterNo> = group
         .sources
         .iter()

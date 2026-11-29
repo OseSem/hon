@@ -1,8 +1,8 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use anyhow::{Context, bail};
-use image::{ImageFormat, ImageReader};
+use anyhow::{Context, anyhow, bail};
+use image::{GrayImage, ImageFormat, ImageReader, RgbImage};
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 
 /// PDF readers reject pages longer than this many points (200 inches).
@@ -79,6 +79,57 @@ fn image_xobject(bytes: &[u8]) -> anyhow::Result<(Stream, u32, u32)> {
     let mut stream = Stream::new(dict, rgb.into_raw());
     stream.compress()?;
     Ok((stream, width, height))
+}
+
+/// The pages of a PDF hon wrote: each page's image, the JPEGs exactly as they went in and
+/// the others (stored as raw pixels) encoded as PNG.
+pub fn read_pdf(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    let doc = Document::load(path)?;
+    let mut pages = Vec::new();
+    for (number, page_id) in doc.get_pages() {
+        let image = page_image(&doc, page_id).with_context(|| format!("page {number}"))?;
+        pages.push(image);
+    }
+    Ok(pages)
+}
+
+fn page_image(doc: &Document, page_id: lopdf::ObjectId) -> anyhow::Result<Vec<u8>> {
+    let page = doc.get_dictionary(page_id)?;
+    let xobjects = page
+        .get_deref(b"Resources", doc)?
+        .as_dict()?
+        .get_deref(b"XObject", doc)?
+        .as_dict()?;
+    let (_, image) = xobjects
+        .iter()
+        .next()
+        .ok_or_else(|| anyhow!("no image on the page"))?;
+    let stream = doc.dereference(image)?.1.as_stream()?;
+    let filter = stream.dict.get(b"Filter").and_then(Object::as_name).ok();
+    if filter == Some(b"DCTDecode".as_slice()) {
+        return Ok(stream.content.clone());
+    }
+    let size =
+        |key: &[u8]| -> anyhow::Result<u32> { Ok(u32::try_from(stream.dict.get(key)?.as_i64()?)?) };
+    let (width, height) = (size(b"Width")?, size(b"Height")?);
+    let pixels = stream.decompressed_content()?;
+    let grey = stream
+        .dict
+        .get(b"ColorSpace")
+        .and_then(Object::as_name)
+        .ok()
+        == Some(b"DeviceGray".as_slice());
+    let mut png = Cursor::new(Vec::new());
+    if grey {
+        GrayImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow!("image data doesn't match its size"))?
+            .write_to(&mut png, ImageFormat::Png)?;
+    } else {
+        RgbImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow!("image data doesn't match its size"))?
+            .write_to(&mut png, ImageFormat::Png)?;
+    }
+    Ok(png.into_inner())
 }
 
 /// Component count from the JPEG's start-of-frame header.

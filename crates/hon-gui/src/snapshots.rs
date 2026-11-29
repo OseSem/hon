@@ -1,0 +1,651 @@
+//! Screens rendered to PNG without opening a window, to look at by eye:
+//!
+//! `HON_HOME=<a copy of hon's files> HON_SNAPSHOTS=<dir> cargo test -p hon-gui snapshots -- --ignored`
+//!
+//! Tasks run here as the app would run them (searches, covers, scans), so use a copy of
+//! hon's files without `anilist.json`: reading to a chapter's end marks it read.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use futures::StreamExt;
+use iced::{Size, Task};
+use iced_test::runtime::Action;
+
+use crate::{App, Launch, Message, Screen, Shelf, start};
+
+/// The palette is one global, so two harnesses at once would draw in each other's colours.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub struct Harness {
+    pub app: App,
+    rt: tokio::runtime::Runtime,
+    out: PathBuf,
+    pub size: Size,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Harness {
+    pub fn boot(out: &Path, launch: Launch) -> Harness {
+        crate::abort_on_panic();
+        let turn = one_at_a_time();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = {
+            let _inside = rt.enter();
+            start().map_err(|e| format!("{e:#}"))
+        };
+        let (app, task) = App::boot(started, launch, rt.handle().clone());
+        let mut harness = Harness {
+            app,
+            rt,
+            out: out.to_path_buf(),
+            size: crate::WINDOW,
+            _turn: turn,
+        };
+        harness.run(task);
+        harness
+    }
+
+    /// The app booted from `started`, with nothing rendered: for tests that drive it.
+    pub fn from(started: crate::Started, rt: tokio::runtime::Runtime) -> Harness {
+        let turn = one_at_a_time();
+        let (app, task) = App::boot(Ok(started), Launch::default(), rt.handle().clone());
+        let mut harness = Harness {
+            app,
+            rt,
+            out: PathBuf::new(),
+            size: crate::WINDOW,
+            _turn: turn,
+        };
+        harness.run(task);
+        harness
+    }
+
+    /// Runs `task` and every task its messages lead to, until all are done.
+    pub fn run(&mut self, task: Task<Message>) {
+        let mut queue = vec![task];
+        while let Some(task) = queue.pop() {
+            let Some(mut stream) = iced_test::runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = self.rt.block_on(stream.next()) {
+                if let Action::Output(message) = action {
+                    queue.push(self.app.update(message));
+                }
+            }
+        }
+    }
+
+    pub fn send(&mut self, message: Message) {
+        let task = self.app.update(message);
+        self.run(task);
+    }
+
+    /// Writes the screen as `<name>-<renderer>.png`.
+    pub fn shot(&self, name: &str) {
+        let settings = iced::Settings {
+            fonts: crate::theme::FONTS.iter().map(|f| (*f).into()).collect(),
+            default_font: crate::theme::BODY,
+            ..iced::Settings::default()
+        };
+        let mut ui = iced_test::Simulator::with_size(settings, self.size, self.app.view());
+        // Images decode in the background; the first frame draws without them.
+        let _ = ui.snapshot(&self.app.theme()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let snapshot = ui.snapshot(&self.app.theme()).unwrap();
+        let path = self.out.join(format!("{name}.png"));
+        // Only `<name>-<renderer>.png`: `home` mustn't take `home-light-<renderer>.png` with it.
+        for old in std::fs::read_dir(&self.out).into_iter().flatten().flatten() {
+            let file = old.file_name().to_string_lossy().into_owned();
+            let renderer = file
+                .strip_prefix(&format!("{name}-"))
+                .and_then(|rest| rest.strip_suffix(".png"));
+            if renderer.is_some_and(|r| !r.contains('-')) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+        snapshot.matches_image(&path).unwrap();
+    }
+}
+
+fn out_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("HON_SNAPSHOTS")?);
+    std::fs::create_dir_all(&dir).unwrap();
+    Some(dir)
+}
+
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn snapshots() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    assert!(h.app.tabs().is_empty(), "start with no tabs open");
+    h.shot("home");
+    h.send(Message::Nav(Screen::History));
+    h.shot("history");
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.shot("library-all");
+    h.send(Message::Nav(Screen::Library(Shelf::Local)));
+    h.shot("library-local");
+    let paths: Vec<PathBuf> = h
+        .app
+        .local_series()
+        .iter()
+        .map(|l| l.series.path.clone())
+        .collect();
+    if let [first, second, ..] = paths.as_slice() {
+        // Tabs are for reading: the series read gets one, a series page only looked at doesn't.
+        h.send(Message::OpenLocal(first.clone()));
+        h.shot("local-series");
+        h.send(Message::Continue);
+        h.shot("local-reader");
+        h.send(Message::SelectTab(None));
+        h.send(Message::Nav(Screen::Library(Shelf::Local)));
+        h.send(Message::OpenLocal(second.clone()));
+        assert_eq!(h.app.reading_tabs().len(), 1, "a series page isn't a tab");
+        h.shot("tabs");
+        h.send(Message::SelectTab(Some(0)));
+        assert!(
+            h.app.tab().unwrap().reader.is_some(),
+            "the first tab still reads"
+        );
+
+        // Opening hon again brings the tabs back, reading where it was.
+        drop(h);
+        h = Harness::boot(&out, Launch::default());
+        assert_eq!(h.app.tabs().len(), 1, "the reading tab is restored");
+        assert_eq!(h.app.active(), Some(0));
+        assert!(
+            h.app.tab().unwrap().reader.is_some(),
+            "the shown tab reads again"
+        );
+        h.shot("tabs-restored");
+        h.send(Message::CloseTab(0));
+        assert!(h.app.tabs().is_empty());
+    }
+    // Another app hands over a file: it reads, at the page asked for, with its neighbours.
+    let harbor = h
+        .app
+        .local_series()
+        .iter()
+        .find(|l| l.series.chapters.len() > 1 && l.series.title != "Field Notes")
+        .map(|l| l.series.chapters[1].path.clone());
+    if let Some(file) = harbor {
+        let args = [
+            file.to_string_lossy().into_owned(),
+            "--page".into(),
+            "2".into(),
+        ];
+        h.send(Message::Launched(Launch::parse(args.into_iter())));
+        let tab = h.app.tab().expect("a tab for the file");
+        let reader = tab.reader.as_ref().expect("reading the file");
+        assert_eq!(reader.chapter().id, file.to_string_lossy());
+        assert_eq!(
+            tab.series.chapters().len(),
+            2,
+            "the other volume is there too"
+        );
+        h.shot("opened-file");
+        h.send(Message::CloseTab(h.app.active().unwrap()));
+    }
+    // hon in the terminal hands over a series and chapter.
+    let args = ["--read", "Field Notes", "--chapter", "2"].map(String::from);
+    h.send(Message::Launched(Launch::parse(args.into_iter())));
+    let tab = h.app.tab().expect("a tab for Field Notes");
+    let reader = tab.reader.as_ref().expect("reading chapter 2");
+    assert_eq!(reader.chapter().number.to_string(), "2");
+    h.send(Message::CloseTab(h.app.active().unwrap()));
+
+    // Library folders changed in the settings are read right away, and saved.
+    let folders = h.app.config().unwrap().library.clone();
+    if let Some(first) = folders.first().cloned() {
+        let before = h.app.local_series().len();
+        h.send(Message::RemoveFolder(0));
+        assert!(
+            h.app.local_series().len() < before,
+            "the folder's series went"
+        );
+        h.send(Message::Picked(crate::Folder::Library, Some(first)));
+        assert_eq!(h.app.local_series().len(), before);
+        assert_eq!(h.app.config().unwrap().library.len(), folders.len());
+    }
+    h.send(Message::Nav(Screen::Settings));
+    for pane in crate::views::Pane::ALL {
+        h.send(Message::SettingsPane(pane));
+        h.shot(&format!("settings-{pane:?}").to_lowercase());
+    }
+    // At the smallest window the settings list and the widest rows still fit.
+    h.size = Size::new(940.0, 620.0);
+    h.send(Message::SettingsPane(crate::views::Pane::Reading));
+    h.shot("settings-narrow");
+}
+
+/// Settings → Appearance and the welcome, in hon's looks. Picks looks in the copy's
+/// `gui.json`, and leaves it on Graphite.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn looks() {
+    use crate::theme::source::Source;
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::SettingsPane(crate::views::Pane::Appearance));
+    for (look, name) in [
+        (Source::System, "system"),
+        (Source::Graphite, "graphite"),
+        (Source::Dark, "dark"),
+        (Source::Light, "light"),
+    ] {
+        h.send(Message::Theme(look));
+        h.shot(&format!("appearance-{name}"));
+    }
+    h.send(Message::Nav(Screen::Home));
+    h.shot("home-light");
+    h.send(Message::Theme(Source::System));
+    h.shot("home-system");
+    h.send(Message::Theme(Source::Light));
+    h.send(Message::RunWelcome);
+    for step in ["hello", "look", "reading", "library", "sources", "done"] {
+        h.shot(&format!("welcome-{step}-light"));
+        h.app.welcome.as_mut().unwrap().looked = true;
+        h.app.welcome.as_mut().unwrap().picked_mode = true;
+        h.app.welcome.as_mut().unwrap().picked_order = true;
+        h.send(Message::Welcome(crate::welcome::Msg::Next));
+    }
+    h.size = Size::new(940.0, 620.0);
+    h.send(Message::Welcome(crate::welcome::Msg::Back));
+    h.shot("welcome-sources-small");
+    h.send(Message::Theme(Source::Graphite));
+    h.send(Message::WelcomeDone);
+}
+
+/// The Sources page, whole and searched. Use a copy of hon's files with a repo added.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn sources() {
+    use crate::sources::Msg;
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    if h.app.welcome.is_some() {
+        h.send(Message::WelcomeDone);
+    }
+    h.size = Size::new(h.size.width, 1400.0);
+    h.send(Message::Nav(Screen::Sources));
+    h.shot("sources");
+    h.send(Message::Sources(Msg::Search("manga".into())));
+    h.shot("sources-search");
+    h.send(Message::Sources(Msg::Search("nothing like this".into())));
+    h.shot("sources-search-none");
+}
+
+/// The reader's settings panel, with the click layouts drawn. Opens the first library series
+/// from its source, so it needs the network.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn reader_panel() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let id = h.app.library_entries()[0].series.id;
+    h.send(Message::OpenEntry { id, read: true });
+    let tab = h.app.tab().unwrap().id;
+    h.send(Message::Reader(tab, crate::reader::Msg::TogglePanel));
+    h.shot("reader-panel");
+    // Esc in full screen only leaves full screen; out of it, Esc closes the reader.
+    let reading = |h: &Harness| h.app.tab().is_some_and(|t| t.reader.is_some());
+    assert!(reading(&h), "reading before Esc");
+    h.send(Message::ReaderEscape(iced::window::Mode::Fullscreen));
+    assert!(reading(&h), "still reading");
+    h.send(Message::ReaderEscape(iced::window::Mode::Windowed));
+    assert!(!reading(&h), "back to the chapters");
+}
+
+/// Two pages side by side, which should meet in the middle.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn two_pages() {
+    use crate::reader::{Msg as R, Setting};
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let id = h.app.library_entries()[0].series.id;
+    h.send(Message::OpenEntry { id, read: true });
+    let tab = h.app.tab().unwrap().id;
+    h.send(Message::Reader(
+        tab,
+        R::Set(Setting::Mode(crate::settings::Mode::Pages)),
+    ));
+    h.send(Message::Reader(tab, R::Set(Setting::TwoPages(true))));
+    h.send(Message::Reader(tab, R::Seek(2)));
+    h.shot("two-pages");
+}
+
+/// The library as Mihon keeps it: empty until a series is added from its page, searchable,
+/// and the same button taking it out again. Adds and removes in the copy's database.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn library() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let ids: Vec<i64> = h
+        .app
+        .library_entries()
+        .iter()
+        .map(|e| e.series.id)
+        .collect();
+    for &id in &ids {
+        if h.app.in_library(id) {
+            h.send(Message::ToggleLibrary(id));
+        }
+    }
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.shot("library-empty");
+    h.send(Message::OpenEntry {
+        id: ids[0],
+        read: false,
+    });
+    h.shot("series-add");
+    h.send(Message::ToggleLibrary(ids[0]));
+    assert!(h.app.in_library(ids[0]));
+    h.shot("series-in-library");
+    h.send(Message::ToggleLibrary(ids[1]));
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.shot("library-two");
+    let title = h.app.library_entries()[1].series.title.clone();
+    h.send(Message::LibrarySearch(title[..4].to_string()));
+    assert_eq!(h.app.shelf(Shelf::All).len(), 1, "the search narrows it");
+    h.shot("library-search");
+    h.send(Message::LibrarySearch(String::new()));
+    h.send(Message::ToggleLibrary(ids[0]));
+    assert!(!h.app.in_library(ids[0]), "the same button takes it out");
+}
+
+/// A series two sources title differently, found as one result once AniList's names for it
+/// are in. Searches the sources and AniList, so it needs the network.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn joined_search() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let query =
+        std::env::var("HON_QUERY").unwrap_or_else(|_| "The Mortifying Ordeal of Being Seen".into());
+    h.send(Message::Nav(Screen::Discover));
+    h.send(Message::Query(query));
+    h.send(Message::Search);
+    h.shot("search-joined");
+    let titles: Vec<String> = h
+        .app
+        .outcome
+        .as_ref()
+        .map(|o| o.groups.iter().map(|g| g.title.clone()).collect())
+        .unwrap_or_default();
+    eprintln!("results: {titles:?}");
+    assert_eq!(titles.len(), 1, "one series, found under two names");
+}
+
+/// Tabs are for reading only: a series page opened from the library or Discover isn't one,
+/// and closing the reader takes its tab away. Opens two library series from their sources.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn tabs_are_for_reading() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    let ids: Vec<i64> = h
+        .app
+        .library_entries()
+        .iter()
+        .map(|e| e.series.id)
+        .collect();
+    let (a, b) = (ids[0], ids[1]);
+    h.send(Message::OpenEntry { id: a, read: false });
+    assert!(h.app.reading_tabs().is_empty());
+    assert!(!h.app.tab_strip_shown(), "no strip for a series page");
+    h.send(Message::OpenEntry { id: b, read: false });
+    assert_eq!(h.app.tabs().len(), 1, "one series page at a time");
+    h.send(Message::OpenEntry { id: b, read: true });
+    assert_eq!(h.app.reading_tabs().len(), 1, "reading makes it a tab");
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.send(Message::OpenEntry { id: a, read: false });
+    assert_eq!(h.app.reading_tabs().len(), 1);
+    h.shot("tabs-series-page");
+    let reading = h.app.reading_tabs()[0];
+    h.send(Message::SelectTab(Some(reading)));
+    assert_eq!(h.app.tabs().len(), 1, "leaving the series page closes it");
+    h.send(Message::ReaderEscape(iced::window::Mode::Windowed));
+    assert!(h.app.reading_tabs().is_empty(), "done reading, no tab");
+    assert!(h.app.tab().is_some(), "its chapters still show");
+}
+
+/// The history screen alone, quicker than the whole tour.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn history() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    h.send(Message::Nav(Screen::History));
+    h.shot("history");
+}
+
+/// Strip or pages is kept per series; the setting is the default for one read the first
+/// time. Reads two library series from their sources.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn mode_per_series() {
+    use crate::reader::{Msg as R, Setting};
+    use crate::settings::Mode;
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    let ids: Vec<i64> = h
+        .app
+        .library_entries()
+        .iter()
+        .map(|e| e.series.id)
+        .collect();
+    let (manga, manhwa) = (ids[0], ids[1]);
+    let default = h.app.prefs().reader.mode;
+    let other = if default == Mode::Strip {
+        Mode::Pages
+    } else {
+        Mode::Strip
+    };
+    let mode_of = |h: &Harness| {
+        h.app
+            .tab()
+            .and_then(|t| t.reader.as_ref())
+            .map(|r| r.mode())
+    };
+
+    h.send(Message::OpenEntry {
+        id: manga,
+        read: true,
+    });
+    let tab = h.app.tab().unwrap().id;
+    h.send(Message::Reader(tab, R::Set(Setting::Mode(other))));
+    assert_eq!(h.app.prefs().series_modes.get(&manga), Some(&other));
+    assert_eq!(h.app.prefs().reader.mode, default, "the default stays");
+
+    h.send(Message::OpenEntry {
+        id: manhwa,
+        read: true,
+    });
+    assert_eq!(
+        mode_of(&h),
+        Some(
+            h.app
+                .prefs()
+                .series_modes
+                .get(&manhwa)
+                .copied()
+                .unwrap_or(default)
+        )
+    );
+    // Closed and opened again, as on another day.
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    h.send(Message::OpenEntry {
+        id: manga,
+        read: true,
+    });
+    assert_eq!(mode_of(&h), Some(other), "the series keeps its own");
+}
+
+/// Settings in a short window: the pane scrolls, the list of panes beside it doesn't.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn settings_short() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    h.size = Size::new(940.0, 620.0);
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::SettingsPane(crate::views::Pane::Appearance));
+    h.shot("settings-short");
+}
+
+/// Settings → Tracking logged out, pasting a token, then logged in with a made-up login (in
+/// the copy's `anilist.json`); and a series page asking which AniList entry it is.
+/// AniList refuses the made-up login, so nothing changes there.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn tracking() {
+    use hon_core::db::Link;
+    use hon_core::track::Match;
+    use hon_core::track::login::Login;
+
+    use crate::tracking::{Msg, Picking};
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    assert!(
+        h.app.ctx.as_ref().unwrap().tracking.is_none(),
+        "use a copy without anilist.json"
+    );
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::SettingsPane(crate::views::Pane::Tracking));
+    h.shot("tracking-logged-out");
+    // As LogIn leaves it, without opening a browser.
+    h.app.tracking.pasting = true;
+    h.send(Message::Tracking(Msg::Token("not a real token".into())));
+    h.send(Message::Tracking(Msg::Checked(Err(
+        "AniList didn't accept that token".into(),
+    ))));
+    h.shot("tracking-refused");
+    let login = Login {
+        token: "not a real token".into(),
+        user_id: 1,
+        name: "snapshot".into(),
+    };
+    h.send(Message::Tracking(Msg::Checked(Ok(login))));
+    assert!(h.app.logged_in(), "logging in starts tracking");
+    // The made-up login can't fetch the list; that refusal isn't what's being looked at.
+    h.app.tracking.error = None;
+    h.app.tracking.syncing = false;
+    h.app.tracking.notice = Some("Logged in to AniList as snapshot.".into());
+    h.shot("tracking-logged-in");
+    let size = h.size;
+    h.size = Size::new(940.0, 620.0);
+    h.shot("tracking-narrow");
+    h.size = size;
+
+    let m = |id, title: &str, year| Match {
+        id,
+        title: title.into(),
+        format: Some("MANGA".into()),
+        year: Some(year),
+        chapters: None,
+        cover: None,
+    };
+    let series = h.app.saved.first().cloned();
+    let series = series.or_else(|| h.app.library.first().map(|e| e.series.clone()));
+    if let Some(series) = series {
+        h.send(Message::OpenEntry {
+            id: series.id,
+            read: false,
+        });
+        let i = h.app.tab_of(series.id).unwrap();
+        let title = series.title.clone();
+        let matches = vec![
+            m(4, &title, 2016),
+            m(5, &format!("{title}: Side Story"), 2019),
+            m(6, &format!("{title} (Official Anthology)"), 2023),
+        ];
+        // The series' own cover stands in for AniList's posters, but one, still coming.
+        let poster = h.app.cover(&title).and_then(|c| c.image.clone());
+        let picking = |selected| {
+            let mut p = Picking::new(series.id, title.clone());
+            p.matches = Some(Ok(matches.clone()));
+            p.selected = selected;
+            if let Some(poster) = &poster {
+                p.posters.insert(4, poster.clone());
+                p.posters.insert(5, poster.clone());
+            }
+            p
+        };
+        // Reading it the first time: the reader, with the question over it.
+        h.app.tabs[i].series.link = None;
+        h.send(Message::Continue);
+        h.app.tabs[i].series.link = None;
+        h.app.tabs[i].series.linking = Some(picking(0));
+        h.shot("tracking-first-read");
+        let narrow = h.size;
+        h.size = Size::new(940.0, 620.0);
+        h.shot("tracking-first-read-narrow");
+        h.size = narrow;
+        h.app.tabs[i].reader = None;
+        // Linked: the AniList button on its page shows it, and opens the popup to change it.
+        let view = &mut h.app.tabs[i].series;
+        view.link = Some(Link {
+            remote_id: Some(4),
+            title: Some(title.clone()),
+            synced: None,
+        });
+        view.linking = None;
+        h.shot("tracking-linked");
+        h.app.tabs[i].series.linking = Some(picking(1));
+        h.shot("tracking-change");
+    }
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::Tracking(Msg::LogOut));
+    assert!(!h.app.logged_in());
+    h.shot("tracking-logged-out-again");
+}

@@ -1,9 +1,9 @@
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 /// Pages are stored uncompressed (images are already compressed) as `001.ext`, `002.ext`, …
 pub fn write_cbz(pages: &[Vec<u8>], dest: &Path) -> anyhow::Result<()> {
@@ -15,6 +15,32 @@ pub fn write_cbz(pages: &[Vec<u8>], dest: &Path) -> anyhow::Result<()> {
     }
     zip.finish()?.flush()?;
     Ok(())
+}
+
+/// The pages of a CBZ: its image entries, in name order with numbers compared as numbers
+/// (`page2` before `page10`), so other tools' archives read in order too.
+pub fn read_cbz(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    read_zip(BufReader::new(File::open(path)?))
+}
+
+/// `read_cbz`, from any zip archive.
+pub fn read_zip(archive: impl Read + Seek) -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut zip = ZipArchive::new(archive)?;
+    let mut pages = Vec::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name()?.into_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        if image::guess_format(&bytes).is_ok() {
+            pages.push((name, bytes));
+        }
+    }
+    pages.sort_by_key(|(name, _)| super::natural(name));
+    Ok(pages.into_iter().map(|(_, bytes)| bytes).collect())
 }
 
 #[cfg(test)]

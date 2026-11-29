@@ -135,7 +135,7 @@ hon runs without a config file. To change the defaults, create `config.toml` in:
 | macOS | `~/Library/Application Support/hon/config.toml` |
 | Windows | `%APPDATA%\hon\config.toml` |
 
-It takes five keys, all optional:
+It takes six keys, all optional:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -143,6 +143,7 @@ It takes five keys, all optional:
 | `viewer` | the OS default app | Command that opens a downloaded chapter; the chapter's path is added as the last argument |
 | `reader` | `"terminal"` | What Enter on a chapter and `hon read` use: `"terminal"` for hon's reader, `"viewer"` to download the chapter in `format` and open it in `viewer` |
 | `download_dir` | `hon` in your Downloads folder | Where chapters are saved; `~/` expands to your home directory |
+| `library` | `[]` | Folders of comics and manga you already have, read as the Local source; see [Comics on disk](#comics-on-disk) |
 | `suggestions` | `true` | Suggest titles from [AniList](https://anilist.co) and MangaDex while you type a search; `false` keeps what you type on your machine until you press Enter |
 
 ```toml
@@ -150,6 +151,7 @@ format = "cbz"
 viewer = "open -a YACReader"
 reader = "viewer"
 download_dir = "~/manga"
+library = ["~/Comics"]
 ```
 
 With `reader = "viewer"`, opening a chapter marks it read, since hon can't follow your pages
@@ -163,6 +165,42 @@ has backslashes or spaces. Without quotes the backslashes are dropped. A TOML li
 ```toml
 viewer = '"C:\Program Files\SumatraPDF\SumatraPDF.exe"'
 ```
+
+### Comics on disk
+
+hon reads what's already on your disk as one more source, Local. It looks in the `library`
+folders and in `download_dir`, so chapters you downloaded count too. In a library folder:
+
+- each folder is a series, and each comic file or folder of images in it is a chapter
+- a comic file on its own is a one-shot
+- series can sit up to three folders deep, like `Comics/Publisher/Series/Ch 1.cbz`
+- a `cover.jpg` (or `folder.jpg`, `poster.jpg`) in a series folder is its cover in hon-gui
+
+Chapter numbers come from file names: `Series - Ch 12`, `c012`, `Chapter 10.5`, `#7`,
+`Vol 3` or a bare `012`. If a name has no number, or two names share one, the chapters
+are numbered in name order instead.
+
+hon reads `.cbz`, `.zip` and `.pdf` files and folders of images itself. For `.cbr`, `.cb7`
+and `.cbt` it runs `bsdtar`, which macOS and Windows 10 and later include. On Linux,
+install `libarchive-tools` (Debian, Ubuntu) or `libarchive` (Arch).
+
+Local series show up in search next to the other sources, and the page you stop on is
+saved like any other. A Local series with the same title as one on a source shares its
+progress. `hon download` never downloads from Local.
+
+### hon-gui
+
+hon-gui is hon's desktop app, still in development in [crates/hon-gui](crates/hon-gui).
+Set it as the viewer, and `hon read` and Enter in the chapter list open the chapter in
+hon-gui from its source, without downloading it first:
+
+```toml
+viewer = "hon-gui"
+reader = "viewer"
+```
+
+hon-gui saves progress to the same database, so hon doesn't mark the chapter read when it
+opens.
 
 ### OpenComic
 

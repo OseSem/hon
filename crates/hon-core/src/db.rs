@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{ChapterNo, SourceId};
+use crate::model::{ChapterNo, MangaRef, SourceId};
 
 const MIGRATIONS: &[&str] = &[
     "
@@ -57,6 +57,33 @@ const TRACK_TABLES: &str = "
       PRIMARY KEY (series_id, tracker, account));
 ";
 
+/// Where each series was found: its entry on each source, so opening it again fetches
+/// those entries' chapters instead of searching every source. Not a migration, for the same
+/// reason as `PLUGIN_TABLES`.
+const SOURCE_TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS series_source (
+      series_id INTEGER NOT NULL REFERENCES series(id), source TEXT NOT NULL,
+      manga_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+      PRIMARY KEY (series_id, source));
+";
+
+/// The series added to the library, as Mihon's library is: only what's added, reading alone
+/// doesn't. Not a migration, for the same reason as `PLUGIN_TABLES`.
+const LIBRARY_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS library (
+      series_id INTEGER PRIMARY KEY REFERENCES series(id), added_at INTEGER NOT NULL);
+";
+
+/// A series' entry on a source, as `Db::series_sources` returns it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceEntry {
+    /// The source's slug.
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    pub url: String,
+}
+
 pub struct Db {
     conn: Connection,
 }
@@ -97,6 +124,17 @@ pub struct Progress {
     pub source: Option<String>,
     /// Unix seconds of the last change.
     pub updated_at: i64,
+}
+
+/// A series in the library: one with any reading progress, and where reading last was.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryEntry {
+    pub series: Series,
+    /// The chapter changed most recently and its progress.
+    pub chapter: ChapterNo,
+    pub progress: Progress,
+    /// How many of its chapters are marked read.
+    pub read: u32,
 }
 
 /// A source plugin repo the user added.
@@ -156,6 +194,8 @@ impl Db {
         }
         conn.execute_batch(PLUGIN_TABLES)?;
         conn.execute_batch(TRACK_TABLES)?;
+        conn.execute_batch(SOURCE_TABLES)?;
+        conn.execute_batch(LIBRARY_TABLE)?;
         Ok(Db { conn })
     }
 
@@ -196,6 +236,144 @@ impl Db {
         let title = tx.query_row("SELECT title FROM series WHERE id = ?1", [id], |r| r.get(0))?;
         tx.commit()?;
         Ok(Series { id, title })
+    }
+
+    /// The series one of `keys` names, without adding it or learning new keys.
+    pub fn find_series(&self, keys: &[String]) -> anyhow::Result<Option<i64>> {
+        for key in keys {
+            let found = self
+                .conn
+                .query_row(
+                    "SELECT series_id FROM series_alias WHERE key = ?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The series with library id `id`, if there is one.
+    pub fn series_by_id(&self, id: i64) -> anyhow::Result<Option<Series>> {
+        Ok(self
+            .conn
+            .query_row("SELECT id, title FROM series WHERE id = ?1", [id], |r| {
+                Ok(Series {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// Remembers where `series` was found. An entry for a source already remembered is
+    /// replaced; other sources' entries are kept.
+    pub fn set_series_sources(&self, series: i64, found: &[MangaRef]) -> anyhow::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for m in found {
+            tx.execute(
+                "INSERT OR REPLACE INTO series_source (series_id, source, manga_id, title, url)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![series, m.source.slug(), m.id, m.title, m.url],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Where `series` was found before, by source slug.
+    pub fn series_sources(&self, series: i64) -> anyhow::Result<Vec<SourceEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source, manga_id, title, url FROM series_source
+             WHERE series_id = ?1 ORDER BY source",
+        )?;
+        let rows = stmt.query_map([series], |r| {
+            Ok(SourceEntry {
+                source: r.get(0)?,
+                id: r.get(1)?,
+                title: r.get(2)?,
+                url: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Adds `series` to the library; adding it again changes nothing.
+    pub fn add_to_library(&self, series: i64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO library (series_id, added_at) VALUES (?1, ?2)",
+            params![series, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Takes `series` out of the library. Its reading progress stays.
+    pub fn remove_from_library(&self, series: i64) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM library WHERE series_id = ?1", [series])?;
+        Ok(())
+    }
+
+    /// The series in the library, most recently added first.
+    pub fn library_series(&self) -> anyhow::Result<Vec<Series>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.title FROM library l JOIN series s ON s.id = l.series_id
+             ORDER BY l.added_at DESC, s.id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Series {
+                id: r.get(0)?,
+                title: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every series with reading progress, most recently read first: what was read, whether
+    /// or not it's in the library.
+    pub fn library(&self) -> anyhow::Result<Vec<LibraryEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.title, c.chapter, c.read, c.last_page, c.page_count, c.source,
+                    c.updated_at,
+                    (SELECT COUNT(*) FROM chapter_progress r WHERE r.series_id = s.id AND r.read)
+             FROM series s JOIN chapter_progress c ON c.series_id = s.id
+             WHERE c.rowid = (SELECT m.rowid FROM chapter_progress m WHERE m.series_id = s.id
+                              ORDER BY m.updated_at DESC, m.rowid DESC LIMIT 1)
+             ORDER BY c.updated_at DESC, s.id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                Series {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                },
+                r.get::<_, String>(2)?,
+                Progress {
+                    read: r.get(3)?,
+                    last_page: r.get(4)?,
+                    page_count: r.get(5)?,
+                    source: r.get(6)?,
+                    updated_at: r.get(7)?,
+                },
+                r.get::<_, u32>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (series, chapter, progress, read) = row?;
+            let chapter = ChapterNo::parse(&chapter)
+                .ok_or_else(|| anyhow!("invalid chapter number in database: {chapter:?}"))?;
+            out.push(LibraryEntry {
+                series,
+                chapter,
+                progress,
+                read,
+            });
+        }
+        Ok(out)
     }
 
     pub fn progress(&self, series: i64) -> anyhow::Result<HashMap<ChapterNo, Progress>> {
@@ -280,6 +458,25 @@ impl Db {
                         synced: r.get(2)?,
                     })
                 },
+            )
+            .optional()?)
+    }
+
+    /// The series linked to tracker entry `remote_id`, the oldest when there are several.
+    pub fn linked_series(
+        &self,
+        tracker: &str,
+        account: &str,
+        remote_id: i64,
+    ) -> anyhow::Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT series_id FROM track_link
+                 WHERE tracker = ?1 AND account = ?2 AND remote_id = ?3
+                 ORDER BY series_id LIMIT 1",
+                params![tracker, account, remote_id],
+                |r| r.get(0),
             )
             .optional()?)
     }
@@ -558,6 +755,130 @@ mod tests {
 
     fn sid(db: &Db, key: &str) -> i64 {
         db.series(&keys(&[key]), &key.to_uppercase()).unwrap().id
+    }
+
+    #[test]
+    fn series_are_found_by_id() {
+        let db = Db::open_in_memory().unwrap();
+        let made = db.series(&["title".into()], "Title").unwrap();
+        assert_eq!(db.series_by_id(made.id).unwrap(), Some(made));
+        assert_eq!(db.series_by_id(9999).unwrap(), None);
+    }
+
+    #[test]
+    fn where_a_series_was_found_is_remembered_per_source() {
+        let db = Db::open_in_memory().unwrap();
+        let a = sid(&db, "a");
+        let b = sid(&db, "b");
+        let entry = |source: SourceId, id: &str| MangaRef {
+            source,
+            id: id.into(),
+            title: "A".into(),
+            alt_titles: vec!["ignored".into()],
+            url: format!("https://x/{id}"),
+        };
+        assert!(db.series_sources(a).unwrap().is_empty());
+        db.set_series_sources(a, &[entry(alpha(), "1"), entry(beta(), "2")])
+            .unwrap();
+        db.set_series_sources(a, &[entry(alpha(), "9")]).unwrap();
+        db.set_series_sources(b, &[entry(alpha(), "5")]).unwrap();
+        let found = db.series_sources(a).unwrap();
+        let ids: Vec<(&str, &str)> = found
+            .iter()
+            .map(|e| (e.source.as_str(), e.id.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [("alpha", "9"), ("beta", "2")],
+            "replaced, not dropped"
+        );
+        assert_eq!(found[0].url, "https://x/9");
+    }
+
+    #[test]
+    fn find_series_looks_up_without_adding() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.find_series(&keys(&["solo leveling"])).unwrap(), None);
+        let id = db
+            .series(
+                &keys(&["na honjaman level up", "solo leveling"]),
+                "Solo Leveling",
+            )
+            .unwrap()
+            .id;
+        assert_eq!(
+            db.find_series(&keys(&["other", "solo leveling"])).unwrap(),
+            Some(id)
+        );
+        assert_eq!(db.find_series(&keys(&["other"])).unwrap(), None);
+        assert_eq!(
+            db.series(&keys(&["other"]), "Other").unwrap().id,
+            id + 1,
+            "finding learned no keys"
+        );
+    }
+
+    #[test]
+    fn the_library_holds_what_was_added_and_reading_alone_adds_nothing() {
+        let db = Db::open_in_memory().unwrap();
+        let a = sid(&db, "a");
+        let b = sid(&db, "b");
+        db.set_read(a, ch("1"), true).unwrap();
+        assert!(
+            db.library_series().unwrap().is_empty(),
+            "reading doesn't add"
+        );
+        db.add_to_library(b).unwrap();
+        db.add_to_library(b).unwrap();
+        let ids = |db: &Db| {
+            db.library_series()
+                .unwrap()
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&db), [b]);
+        db.remove_from_library(b).unwrap();
+        assert!(ids(&db).is_empty());
+        assert_eq!(db.library().unwrap().len(), 1, "progress stays");
+    }
+
+    #[test]
+    fn library_lists_series_by_last_read_with_where_reading_was() {
+        let db = Db::open_in_memory().unwrap();
+        let a = sid(&db, "a");
+        let b = sid(&db, "b");
+        sid(&db, "unread");
+        let conn = &db.conn;
+        db.set_read(a, ch("1"), true).unwrap();
+        db.set_read(a, ch("2"), true).unwrap();
+        db.save_page(a, ch("3"), &alpha(), 4, 20).unwrap();
+        db.set_read(b, ch("7"), true).unwrap();
+        conn.execute(
+            "UPDATE chapter_progress SET updated_at = 100 WHERE series_id = ?1",
+            [a],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE chapter_progress SET updated_at = 200 WHERE series_id = ?1 AND chapter = '3'",
+            [a],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE chapter_progress SET updated_at = 150 WHERE series_id = ?1",
+            [b],
+        )
+        .unwrap();
+
+        let library = db.library().unwrap();
+        let ids: Vec<i64> = library.iter().map(|e| e.series.id).collect();
+        assert_eq!(ids, [a, b], "most recent first; no progress, not listed");
+        assert_eq!(library[0].chapter, ch("3"));
+        assert_eq!(library[0].progress.last_page, Some(4));
+        assert_eq!(library[0].progress.page_count, Some(20));
+        assert_eq!(library[0].read, 2);
+        assert_eq!(library[1].chapter, ch("7"));
+        assert!(library[1].progress.read);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, anyhow, bail};
+use hon_core::model::ChapterNo;
 
 /// Splits `viewer` shell-style and appends `extra` as the last arguments.
 pub fn viewer_command(viewer: &str, extra: Vec<String>) -> anyhow::Result<(String, Vec<String>)> {
@@ -15,6 +16,32 @@ pub fn viewer_command(viewer: &str, extra: Vec<String>) -> anyhow::Result<(Strin
     let program = args.remove(0);
     args.extend(extra);
     Ok((program, args))
+}
+
+/// Whether the `viewer` command runs hon's desktop app, which reads chapters from their
+/// source itself and saves progress in hon's database, so nothing needs downloading first.
+pub fn is_hon_gui(viewer: Option<&str>) -> bool {
+    let Some(Ok((program, _))) = viewer.map(|v| viewer_command(v, Vec::new())) else {
+        return false;
+    };
+    // Split by hand: a Windows path's backslashes aren't separators elsewhere.
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(&program);
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name) == "hon-gui"
+}
+
+/// Opens series `title` at chapter `n` in hon's desktop app (`viewer`).
+pub fn open_in_hon_gui(viewer: &str, title: &str, n: ChapterNo) -> anyhow::Result<()> {
+    spawn(viewer, hon_gui_args(title, n))
+}
+
+fn hon_gui_args(title: &str, n: ChapterNo) -> Vec<String> {
+    vec![
+        "--read".into(),
+        title.into(),
+        "--chapter".into(),
+        n.to_string(),
+    ]
 }
 
 /// Opens the chapter at `path` like `open_in_viewer`, except that OpenComic gets what
@@ -77,6 +104,23 @@ fn detach(command: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hon_gui_is_recognised_by_its_program() {
+        assert!(is_hon_gui(Some("hon-gui")));
+        assert!(is_hon_gui(Some("/usr/local/bin/hon-gui")));
+        assert!(is_hon_gui(Some(r#""C:\Program Files\hon\hon-gui.exe""#)));
+        assert!(!is_hon_gui(Some("open -a YACReader")));
+        assert!(!is_hon_gui(Some("hon")));
+        assert!(!is_hon_gui(None));
+        let n = ChapterNo::parse("12.5").unwrap();
+        assert_eq!(
+            viewer_command("hon-gui", hon_gui_args("Re:Zero", n))
+                .unwrap()
+                .1,
+            ["--read", "Re:Zero", "--chapter", "12.5"]
+        );
+    }
 
     #[test]
     fn viewer_command_splits_and_appends() {
