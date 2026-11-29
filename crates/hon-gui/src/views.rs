@@ -199,14 +199,15 @@ pub fn tab_strip(app: &App) -> Element<'_, Message> {
         .spacing(8)
         .align_y(Alignment::Center)
         .into(),
-        app.active().is_none(),
+        // A series page open counts as the library's, not a tab of its own.
+        !app.tab().is_some_and(crate::Tab::reading),
         Message::SelectTab(None),
     );
     let mut strip = Row::new()
         .push(library)
         .spacing(4)
         .align_y(Alignment::Center);
-    for (i, t) in app.tabs().iter().enumerate() {
+    for (i, t) in app.tabs().iter().enumerate().filter(|(_, t)| t.reading()) {
         let title = &t.series.series.title;
         let label = match &t.reader {
             Some(reader) => format!("{title} · Ch {}", reader.chapter().number),
@@ -2364,8 +2365,8 @@ fn window_settings(app: &App) -> Vec<Element<'_, Message>> {
         None,
         vec![
             setting(
-                "Open series in tabs",
-                "Each series gets a tab, and the tabs open again next time.",
+                "Read in tabs",
+                "Each series you read gets a tab, and the tabs open again next time.",
                 switch(app.prefs.tabs, |on| Message::Pref(Pref::Tabs(on))),
             ),
             setting(

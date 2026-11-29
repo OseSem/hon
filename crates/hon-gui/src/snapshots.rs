@@ -114,7 +114,7 @@ fn snapshots() {
         .map(|l| l.series.path.clone())
         .collect();
     if let [first, second, ..] = paths.as_slice() {
-        // Tabs: each series opens in its own, the library stays a tab away.
+        // Tabs are for reading: the series read gets one, a series page only looked at doesn't.
         h.send(Message::OpenLocal(first.clone()));
         h.shot("local-series");
         h.send(Message::Continue);
@@ -122,7 +122,7 @@ fn snapshots() {
         h.send(Message::SelectTab(None));
         h.send(Message::Nav(Screen::Library(Shelf::Local)));
         h.send(Message::OpenLocal(second.clone()));
-        assert_eq!(h.app.tabs().len(), 2);
+        assert_eq!(h.app.reading_tabs().len(), 1, "a series page isn't a tab");
         h.shot("tabs");
         h.send(Message::SelectTab(Some(0)));
         assert!(
@@ -133,14 +133,13 @@ fn snapshots() {
         // Opening hon again brings the tabs back, reading where it was.
         drop(h);
         h = Harness::boot(&out, Launch::default());
-        assert_eq!(h.app.tabs().len(), 2, "tabs restored");
+        assert_eq!(h.app.tabs().len(), 1, "the reading tab is restored");
         assert_eq!(h.app.active(), Some(0));
         assert!(
             h.app.tab().unwrap().reader.is_some(),
             "the shown tab reads again"
         );
         h.shot("tabs-restored");
-        h.send(Message::CloseTab(1));
         h.send(Message::CloseTab(0));
         assert!(h.app.tabs().is_empty());
     }
@@ -372,4 +371,42 @@ fn joined_search() {
         .unwrap_or_default();
     eprintln!("results: {titles:?}");
     assert_eq!(titles.len(), 1, "one series, found under two names");
+}
+
+/// Tabs are for reading only: a series page opened from the library or Discover isn't one,
+/// and closing the reader takes its tab away. Opens two library series from their sources.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn tabs_are_for_reading() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    let ids: Vec<i64> = h
+        .app
+        .library_entries()
+        .iter()
+        .map(|e| e.series.id)
+        .collect();
+    let (a, b) = (ids[0], ids[1]);
+    h.send(Message::OpenEntry { id: a, read: false });
+    assert!(h.app.reading_tabs().is_empty());
+    assert!(!h.app.tab_strip_shown(), "no strip for a series page");
+    h.send(Message::OpenEntry { id: b, read: false });
+    assert_eq!(h.app.tabs().len(), 1, "one series page at a time");
+    h.send(Message::OpenEntry { id: b, read: true });
+    assert_eq!(h.app.reading_tabs().len(), 1, "reading makes it a tab");
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.send(Message::OpenEntry { id: a, read: false });
+    assert_eq!(h.app.reading_tabs().len(), 1);
+    h.shot("tabs-series-page");
+    let reading = h.app.reading_tabs()[0];
+    h.send(Message::SelectTab(Some(reading)));
+    assert_eq!(h.app.tabs().len(), 1, "leaving the series page closes it");
+    h.send(Message::ReaderEscape(iced::window::Mode::Windowed));
+    assert!(h.app.reading_tabs().is_empty(), "done reading, no tab");
+    assert!(h.app.tab().is_some(), "its chapters still show");
 }

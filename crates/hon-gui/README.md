@@ -64,9 +64,11 @@ Recently read and on Home either way. It's kept in `hon.db`, so it starts empty.
 
 ## Tabs
 
-Each series opens in a tab of its own, and the library is the first tab. Tabs close with
-the x, a middle click or ⌘W (Ctrl+W). ⌘1 to ⌘9 and Ctrl+Tab switch between them. Open
-tabs come back the next time hon-gui starts. Turn tabs off in Settings → Window.
+Tabs are for reading: each series you read gets one, and the library is the first tab. A
+series page opened from the library or Discover isn't a tab, and closing the reader takes its
+tab away. Tabs close with the x, a middle click or ⌘W (Ctrl+W). ⌘1 to ⌘9 and Ctrl+Tab
+switch between them. Open tabs come back the next time hon-gui starts. Turn tabs off in
+Settings → Window.
 
 ## Checking screens without a window
 

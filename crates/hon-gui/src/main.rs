@@ -529,6 +529,14 @@ pub struct Tab {
     pub opening: bool,
 }
 
+impl Tab {
+    /// Reading, or about to: what the tab strip shows. A series page opened only to look at
+    /// its chapters isn't a tab.
+    pub fn reading(&self) -> bool {
+        self.reader.is_some() || self.resume || self.opening
+    }
+}
+
 pub struct SeriesView {
     pub series: Series,
     /// `None` while the series is being looked up on the sources.
@@ -2101,7 +2109,9 @@ impl App {
             self.save_tabs();
             return i;
         }
-        if !self.prefs.tabs {
+        if self.prefs.tabs {
+            self.drop_browsing(None);
+        } else {
             self.tabs.clear();
         }
         self.next_tab += 1;
@@ -2120,13 +2130,31 @@ impl App {
         i
     }
 
-    /// Goes to the library screens; without tabs that closes the series open.
+    /// Goes to the library screens, closing the series page open; reading tabs stay.
     fn leave(&mut self) {
-        if !self.prefs.tabs {
+        if self.prefs.tabs {
+            self.drop_browsing(None);
+        } else {
             self.tabs.clear();
         }
         self.active = None;
         self.save_tabs();
+    }
+
+    /// Closes the series pages open without reading, but the one at `keep`: tabs are for
+    /// reading, and only one series page is open at a time.
+    fn drop_browsing(&mut self, keep: Option<usize>) {
+        let keep = keep.and_then(|i| self.tabs.get(i)).map(|t| t.id);
+        let active = self.tab().map(|t| t.id);
+        self.tabs.retain(|t| t.reading() || Some(t.id) == keep);
+        self.active = active.and_then(|id| self.tabs.iter().position(|t| t.id == id));
+    }
+
+    /// The tabs the strip shows, by index into `tabs`.
+    pub fn reading_tabs(&self) -> Vec<usize> {
+        (0..self.tabs.len())
+            .filter(|&i| self.tabs[i].reading())
+            .collect()
     }
 
     fn select_tab(&mut self, to: Option<usize>) -> Task<Message> {
@@ -2134,6 +2162,10 @@ impl App {
         if self.active == to {
             return Task::none();
         }
+        // Leaving a series page closes it; the tab gone to stays.
+        let to_id = to.map(|i| self.tabs[i].id);
+        self.drop_browsing(to);
+        let to = to_id.and_then(|id| self.tabs.iter().position(|t| t.id == id));
         self.active = to;
         self.save_tabs();
         let Some(i) = to else {
@@ -2169,19 +2201,22 @@ impl App {
 
     /// Remembers the open tabs, to open them again next time.
     fn save_tabs(&mut self) {
-        let open: Vec<OpenTab> = self
-            .tabs
+        let reading = self.reading_tabs();
+        let open: Vec<OpenTab> = reading
             .iter()
-            .map(|t| OpenTab {
-                series: t.series.series.id,
-                reading: t.reader.is_some() || t.resume,
+            .map(|&i| OpenTab {
+                series: self.tabs[i].series.series.id,
+                reading: true,
             })
             .collect();
-        if open == self.prefs.open_tabs && self.active == self.prefs.active_tab {
+        let active = self
+            .active
+            .and_then(|a| reading.iter().position(|&i| i == a));
+        if open == self.prefs.open_tabs && active == self.prefs.active_tab {
             return;
         }
         self.prefs.open_tabs = open;
-        self.prefs.active_tab = self.active;
+        self.prefs.active_tab = active;
         self.save_prefs();
     }
 
@@ -2229,6 +2264,13 @@ impl App {
         if tab.reader.take().is_none() {
             return;
         }
+        // Back to its chapters: a series page now, so no longer a tab.
+        if self.prefs.tabs {
+            self.drop_browsing(self.active);
+        }
+        let Some(tab) = self.tab_mut() else {
+            return;
+        };
         let view = &mut tab.series;
         match ctx.db.progress(view.series.id) {
             Ok(progress) => view.progress = progress,
@@ -2380,15 +2422,20 @@ impl App {
         if let Key::Named(Named::Tab) = key.as_ref()
             && modifiers.control()
         {
-            // The library, then each tab, round again.
-            let count = self.tabs.len() + 1;
-            let at = self.active.map_or(0, |i| i + 1);
+            // The library, then each reading tab, round again.
+            let reading = self.reading_tabs();
+            let count = reading.len() + 1;
+            let at = self
+                .active
+                .and_then(|a| reading.iter().position(|&i| i == a))
+                .map_or(0, |n| n + 1);
             let to = if modifiers.shift() {
                 (at + count - 1) % count
             } else {
                 (at + 1) % count
             };
-            return Some(self.select_tab(to.checked_sub(1)));
+            let to = to.checked_sub(1).map(|n| reading[n]);
+            return Some(self.select_tab(to));
         }
         if !modifiers.command() {
             return None;
@@ -2400,7 +2447,11 @@ impl App {
             }
             Key::Character(digit) => {
                 let n: usize = digit.parse().ok().filter(|n| (1..=9).contains(n))?;
-                Some(self.select_tab(n.checked_sub(2)))
+                let to = match n.checked_sub(2) {
+                    Some(n) => Some(*self.reading_tabs().get(n)?),
+                    None => None,
+                };
+                Some(self.select_tab(to))
             }
             _ => None,
         }
@@ -2464,7 +2515,9 @@ impl App {
 
     /// Tabs are on and open, and no reader wants the whole window.
     pub fn tab_strip_shown(&self) -> bool {
-        self.prefs.tabs && !self.tabs.is_empty() && !self.reader().is_some_and(Reader::immersive)
+        self.prefs.tabs
+            && self.tabs.iter().any(Tab::reading)
+            && !self.reader().is_some_and(Reader::immersive)
     }
 
     /// The open series' description is unfolded.

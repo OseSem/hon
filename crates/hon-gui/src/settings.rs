@@ -200,7 +200,7 @@ pub struct Prefs {
     pub covers: bool,
     /// Bookmarked pages by series id.
     pub bookmarks: BTreeMap<i64, Vec<Bookmark>>,
-    /// Open series in tabs, instead of in place of the one open.
+    /// Read series in tabs, instead of in place of the one open.
     pub tabs: bool,
     /// The tabs open when hon last closed, to open again.
     pub open_tabs: Vec<OpenTab>,
