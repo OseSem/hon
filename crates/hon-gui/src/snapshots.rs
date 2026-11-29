@@ -1,0 +1,127 @@
+//! Screens rendered to PNG without opening a window, to look at by eye:
+//!
+//! `HON_HOME=<a copy of hon's files> HON_SNAPSHOTS=<dir> cargo test -p hon-gui snapshots -- --ignored`
+//!
+//! Tasks run here as the app would run them (searches, covers, scans), so use a copy of
+//! hon's files without `anilist.json`: reading to a chapter's end marks it read.
+
+use std::path::{Path, PathBuf};
+
+use futures::StreamExt;
+use iced::{Size, Task};
+use iced_test::runtime::Action;
+
+use crate::{App, Launch, Message, Screen, Shelf, start};
+
+pub struct Harness {
+    pub app: App,
+    rt: tokio::runtime::Runtime,
+    out: PathBuf,
+    pub size: Size,
+}
+
+impl Harness {
+    pub fn boot(out: &Path, launch: Launch) -> Harness {
+        crate::abort_on_panic();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = {
+            let _inside = rt.enter();
+            start().map_err(|e| format!("{e:#}"))
+        };
+        let (app, task) = App::boot(started, launch, rt.handle().clone());
+        let mut harness = Harness {
+            app,
+            rt,
+            out: out.to_path_buf(),
+            size: crate::WINDOW,
+        };
+        harness.run(task);
+        harness
+    }
+
+    /// Runs `task` and every task its messages lead to, until all are done.
+    pub fn run(&mut self, task: Task<Message>) {
+        let mut queue = vec![task];
+        while let Some(task) = queue.pop() {
+            let Some(mut stream) = iced_test::runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = self.rt.block_on(stream.next()) {
+                if let Action::Output(message) = action {
+                    queue.push(self.app.update(message));
+                }
+            }
+        }
+    }
+
+    pub fn send(&mut self, message: Message) {
+        let task = self.app.update(message);
+        self.run(task);
+    }
+
+    /// Writes the screen as `<name>-<renderer>.png`.
+    pub fn shot(&self, name: &str) {
+        let settings = iced::Settings {
+            fonts: crate::theme::FONTS.iter().map(|f| (*f).into()).collect(),
+            default_font: crate::theme::BODY,
+            ..iced::Settings::default()
+        };
+        let mut ui = iced_test::Simulator::with_size(settings, self.size, self.app.view());
+        // Images decode in the background; the first frame draws without them.
+        let _ = ui.snapshot(&self.app.theme()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let snapshot = ui.snapshot(&self.app.theme()).unwrap();
+        let path = self.out.join(format!("{name}.png"));
+        for old in std::fs::read_dir(&self.out).into_iter().flatten().flatten() {
+            if old.file_name().to_string_lossy().starts_with(&format!("{name}-")) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+        snapshot.matches_image(&path).unwrap();
+    }
+}
+
+fn out_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("HON_SNAPSHOTS")?);
+    std::fs::create_dir_all(&dir).unwrap();
+    Some(dir)
+}
+
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn snapshots() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    h.shot("home");
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.shot("library-all");
+    h.send(Message::Nav(Screen::Library(Shelf::Local)));
+    h.shot("library-local");
+    let first = h.app.local_series().first().map(|l| l.series.path.clone());
+    if let Some(path) = first {
+        h.send(Message::OpenLocal(path));
+        h.shot("local-series");
+        h.send(Message::Continue);
+        h.shot("local-reader");
+        h.send(Message::Back);
+        h.send(Message::Back);
+    }
+    // Library folders changed in the settings are read right away, and saved.
+    let folders = h.app.config().unwrap().library.clone();
+    if let Some(first) = folders.first().cloned() {
+        let before = h.app.local_series().len();
+        h.send(Message::RemoveFolder(0));
+        assert!(h.app.local_series().len() < before, "the folder's series went");
+        h.send(Message::Picked(crate::Folder::Library, Some(first)));
+        assert_eq!(h.app.local_series().len(), before);
+        assert_eq!(h.app.config().unwrap().library.len(), folders.len());
+    }
+    h.send(Message::Nav(Screen::Settings));
+    h.size.height = 3000.0;
+    h.shot("settings");
+}

@@ -86,6 +86,9 @@ pub mod icon {
     pub const PAUSE: char = '\u{e131}';
     pub const SKIP_BACK: char = '\u{e162}';
     pub const SKIP_FORWARD: char = '\u{e163}';
+    pub const REFRESH: char = '\u{e148}';
+    pub const FOLDER: char = '\u{e0dc}';
+    pub const FOLDER_PLUS: char = '\u{e0de}';
 }
 
 pub fn icon<'a>(glyph: char, size: f32) -> Text<'a> {

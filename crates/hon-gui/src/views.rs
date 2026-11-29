@@ -4,6 +4,8 @@
 use std::time::Duration;
 
 use hon::commands::Ctx;
+use hon::config::{Reader, Setting};
+use hon_core::download::Format;
 use hon_core::db::{LibraryEntry, resume_page};
 use hon_core::model::SourceId;
 use hon_core::search::TitleGroup;
@@ -16,7 +18,9 @@ use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 use crate::covers::Cover;
 use crate::settings::{Backdrop, Fit, Mode, Sort, View};
 use crate::theme::{self, ACCENT, FAINT, MUTED, TEXT, icon};
-use crate::{App, Message, Pref, SEARCH_INPUT, Screen, SeriesView, Shelf};
+use crate::{
+    App, Folder, Item, LocalItem, Message, Pref, SEARCH_INPUT, Screen, SeriesView, Shelf,
+};
 
 /// A source in the series' source picker.
 #[derive(Debug, Clone, PartialEq)]
@@ -248,7 +252,7 @@ fn sidebar<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
             .spacing(8),
         );
     }
-    let sources = match ctx.sources.len() {
+    let sources = match app.plugin_sources(ctx).len() {
         1 => "1 source".to_string(),
         n => format!("{n} sources"),
     };
@@ -808,6 +812,7 @@ pub fn library(app: &App, shelf: Shelf) -> Element<'_, Message> {
         Shelf::All => "Series you start reading show up here.",
         Shelf::Reading => "Nothing half read. Every chapter you opened, you finished.",
         Shelf::Favorites => "Tap the heart on a series to keep it here.",
+        Shelf::Local => "Add a folder of comics in Settings. Downloaded chapters show up here too.",
     };
     let tab = |label: &'static str, to: Shelf| {
         let n = app.shelf(to).len();
@@ -847,16 +852,29 @@ pub fn library(app: &App, shelf: Shelf) -> Element<'_, Message> {
             Message::Pref(Pref::View(View::List)),
         ),
     ]);
-    let toolbar = row![
+    let mut toolbar = row![
         tab("All", Shelf::All),
         tab("Reading", Shelf::Reading),
         tab("Favorites", Shelf::Favorites),
+        tab("On disk", Shelf::Local),
         space().width(Length::Fill),
-        sorts,
-        views,
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+    if shelf == Shelf::Local {
+        let rescan = button(icon(icon::REFRESH, 15.0))
+            .on_press(Message::Rescan)
+            .padding([7, 10])
+            .style(theme::round_icon(false));
+        toolbar = toolbar.push(tip(
+            rescan,
+            "Read the folders again",
+            tooltip::Position::Bottom,
+        ));
+    } else {
+        toolbar = toolbar.push(sorts);
+    }
+    let toolbar = toolbar.push(views);
     let body: Element<'_, Message> = if entries.is_empty() {
         container(text(empty).size(15).color(MUTED))
             .padding([40, 0])
@@ -864,7 +882,15 @@ pub fn library(app: &App, shelf: Shelf) -> Element<'_, Message> {
     } else if view == View::List {
         list_rows(app, entries)
     } else {
-        cover_grid(entries.into_iter().map(|e| entry_card(app, e)).collect())
+        cover_grid(
+            entries
+                .into_iter()
+                .map(|item| match item {
+                    Item::Entry(e) => entry_card(app, e),
+                    Item::Local(l) => local_card(app, l),
+                })
+                .collect(),
+        )
     };
     scroll_page(
         column![
@@ -901,9 +927,16 @@ fn seg_icon<'a>(glyph: char, on: bool, msg: Message) -> Element<'a, Message> {
         .into()
 }
 
-fn list_rows<'a>(app: &'a App, entries: Vec<&'a LibraryEntry>) -> Element<'a, Message> {
+fn list_rows<'a>(app: &'a App, items: Vec<Item<'a>>) -> Element<'a, Message> {
     let mut rows = Column::new().spacing(2);
-    for e in entries {
+    for item in items {
+        let e = match item {
+            Item::Entry(e) => e,
+            Item::Local(l) => {
+                rows = rows.push(local_row(app, l));
+                continue;
+            }
+        };
         let title = &e.series.title;
         let color = theme::vivid(cover_color(app, title));
         let progress: Element<'a, Message> = match entry_progress(e) {
@@ -956,6 +989,59 @@ fn list_rows<'a>(app: &'a App, entries: Vec<&'a LibraryEntry>) -> Element<'a, Me
         );
     }
     rows.into()
+}
+
+/// A series on disk that was never opened, as a list row.
+fn local_row<'a>(app: &'a App, l: &'a LocalItem) -> Element<'a, Message> {
+    let title = &l.series.title;
+    let line = row![
+        cover(
+            app,
+            title,
+            46.0.into(),
+            (46.0 * COVER_RATIO).into(),
+            16.0,
+            5.0
+        ),
+        column![
+            text(title).font(theme::BOLD).size(16),
+            text(chapter_count(l.series.chapters.len()))
+                .size(12)
+                .color(MUTED),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        text(hon::config::collapse_home(&l.series.path))
+            .size(12)
+            .color(FAINT)
+            .wrapping(text::Wrapping::None),
+    ]
+    .spacing(18)
+    .align_y(Alignment::Center);
+    button(line)
+        .on_press(Message::OpenLocal(l.series.path.clone()))
+        .width(Length::Fill)
+        .padding([8, 12])
+        .clip(true)
+        .style(theme::row)
+        .into()
+}
+
+fn local_card<'a>(app: &'a App, l: &'a LocalItem) -> Element<'a, Message> {
+    card(
+        app,
+        &l.series.title,
+        chapter_count(l.series.chapters.len()),
+        None,
+        Message::OpenLocal(l.series.path.clone()),
+    )
+}
+
+fn chapter_count(n: usize) -> String {
+    match n {
+        1 => "1 chapter".into(),
+        n => format!("{n} chapters"),
+    }
 }
 
 fn card_height() -> f32 {
@@ -1652,12 +1738,14 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
             ]),
         )],
     );
+    let library = library_settings(app, &setting);
+    let terminal = terminal_settings(app, &setting);
     let data = app
         .data_dir()
         .map(|d| d.display().to_string())
         .unwrap_or_default();
-    let mut names: Vec<String> = ctx
-        .sources
+    let mut names: Vec<String> = app
+        .plugin_sources(ctx)
         .iter()
         .map(|s| s.id().name().to_string())
         .collect();
@@ -1699,13 +1787,163 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
         column![
             text("Settings").font(theme::BLACK).size(38),
             reading,
+            section("Library", library),
             library_section,
+            section("Terminal app", terminal),
             keys,
             about,
         ]
         .spacing(18)
         .max_width(920),
     )
+}
+
+/// A settings row: its name and help on the left, its control on the right.
+type SettingRow<'a> = dyn Fn(&'a str, &'a str, Element<'a, Message>) -> Element<'a, Message>;
+
+/// Where comics are read from and downloads go: `library` and the download keys of
+/// `config.toml`, which the terminal app reads too.
+fn library_settings<'a>(app: &'a App, setting: &SettingRow<'a>) -> Vec<Element<'a, Message>> {
+    let Some(config) = app.config() else {
+        return Vec::new();
+    };
+    let mut folders = Column::new().spacing(2);
+    for (i, dir) in config.library.iter().enumerate() {
+        let remove = button(icon(icon::CLOSE, 13.0))
+            .on_press(Message::RemoveFolder(i))
+            .padding(6)
+            .style(theme::round_icon(false));
+        folders = folders.push(folder_line(
+            dir,
+            tip(remove, "Stop reading this folder", tooltip::Position::Left),
+        ));
+    }
+    let add = button(
+        row![
+            icon(icon::FOLDER_PLUS, 14.0),
+            text("Add folder").font(theme::SEMI).size(13)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::PickFolder(Folder::Library))
+    .padding([7, 14])
+    .style(theme::secondary);
+    let format = config.format;
+    let choose = |label: &'a str, f: Format| {
+        seg_text(
+            label,
+            format == f,
+            Message::Config(Setting::Format(f)),
+        )
+    };
+    let change = button(text("Change").font(theme::SEMI).size(13))
+        .on_press(Message::PickFolder(Folder::Downloads))
+        .padding([7, 14])
+        .style(theme::secondary);
+    vec![
+        setting(
+            "Library folders",
+            "Each folder in them is a series, and each comic file or folder of images in a series a chapter. Changes show up as you make them.",
+            add.into(),
+        ),
+        folders.into(),
+        setting(
+            "Downloads",
+            "Where downloaded chapters go. They're part of the library too.",
+            change.into(),
+        ),
+        folder_line(&config.download_dir, space().into()),
+        setting(
+            "Download as",
+            "PDF and CBZ open in most comic readers; images are one file per page.",
+            segmented(vec![
+                choose("PDF", Format::Pdf),
+                choose("CBZ", Format::Cbz),
+                choose("Images", Format::Images),
+            ]),
+        ),
+    ]
+}
+
+/// A folder as the settings list it, with `end` at the row's end.
+fn folder_line<'a>(dir: &std::path::Path, end: Element<'a, Message>) -> Element<'a, Message> {
+    container(
+        row![
+            icon(icon::FOLDER, 14.0).color(MUTED),
+            text(hon::config::collapse_home(dir))
+                .size(13)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            end,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 14])
+    .width(Length::Fill)
+    .style(theme::fill(theme::alpha(TEXT, 0.04), 8.0))
+    .into()
+}
+
+/// The keys of `config.toml` only the terminal app uses.
+fn terminal_settings<'a>(app: &'a App, setting: &SettingRow<'a>) -> Vec<Element<'a, Message>> {
+    let Some(config) = app.config() else {
+        return Vec::new();
+    };
+    let reader = config.reader;
+    let draft = app.viewer_draft();
+    let saved = config.viewer.as_deref().unwrap_or_default();
+    let viewer = draft.trim().to_string();
+    let save = Message::Config(Setting::Viewer((!viewer.is_empty()).then_some(viewer)));
+    let input = text_input("The system's default app", draft)
+        .on_input(Message::ViewerDraft)
+        .on_submit(save.clone())
+        .padding([8, 12])
+        .size(13)
+        .width(280)
+        .style(theme::search);
+    let mut viewer_row = row![input].spacing(8).align_y(Alignment::Center);
+    if draft.trim() != saved {
+        viewer_row = viewer_row.push(
+            button(text("Save").font(theme::SEMI).size(13))
+                .on_press(save)
+                .padding([7, 14])
+                .style(theme::secondary),
+        );
+    }
+    let on = config.suggestions;
+    vec![
+        setting(
+            "Open chapters in",
+            "Where Enter on a chapter, and hon read, open it.",
+            segmented(vec![
+                seg_text(
+                    "hon's reader",
+                    reader == Reader::Terminal,
+                    Message::Config(Setting::Reader(Reader::Terminal)),
+                ),
+                seg_text(
+                    "Viewer",
+                    reader == Reader::Viewer,
+                    Message::Config(Setting::Reader(Reader::Viewer)),
+                ),
+            ]),
+        ),
+        setting(
+            "Viewer",
+            "The app chapters open in, like hon-gui or open -a YACReader. Empty opens them in the system's default app.",
+            viewer_row.into(),
+        ),
+        setting(
+            "Search suggestions",
+            "Suggest titles from AniList and MangaDex while typing a search.",
+            segmented(vec![
+                seg_text("On", on, Message::Config(Setting::Suggestions(true))),
+                seg_text("Off", !on, Message::Config(Setting::Suggestions(false))),
+            ]),
+        ),
+    ]
 }
 
 #[cfg(test)]

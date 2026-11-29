@@ -8,6 +8,7 @@ mod view;
 mod zones;
 
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -166,6 +167,7 @@ struct Slot {
 
 pub struct Reader {
     pub series: Series,
+    saved_pages: PathBuf,
     pub source_id: SourceId,
     source: Arc<dyn Source>,
     /// The source's chapters, ascending.
@@ -213,6 +215,8 @@ pub struct Opening {
     pub settings: Settings,
     pub cover_color: Option<Color>,
     pub bookmarks: Vec<Bookmark>,
+    /// Where `s` saves the page on screen.
+    pub saved_pages: PathBuf,
 }
 
 impl Reader {
@@ -246,6 +250,7 @@ impl Reader {
             current: None,
             marked_read: false,
             bookmarks: o.bookmarks,
+            saved_pages: o.saved_pages,
             bars: true,
             panel: false,
             side: Side::Pages,
@@ -519,7 +524,7 @@ impl Reader {
                 }
                 (Task::none(), None)
             }
-            Msg::SavePage => (self.save_page(ctx, rt), None),
+            Msg::SavePage => (self.save_page(rt), None),
             Msg::Saved(Ok(path)) => (Task::none(), Some(format!("Saved the page to {path}"))),
             Msg::Saved(Err(e)) => (Task::none(), Some(format!("Couldn't save the page: {e}"))),
             Msg::ToggleAutoScroll => {
@@ -912,13 +917,12 @@ impl Reader {
     }
 
     /// Writes the page on screen to the series' download folder.
-    fn save_page(&self, ctx: &Ctx, rt: &Handle) -> Task<Msg> {
+    fn save_page(&self, rt: &Handle) -> Task<Msg> {
         let page = self.current_page();
         let Some(bytes) = self.slots.get(page).and_then(|s| s.bytes.clone()) else {
             return Task::done(Msg::Saved(Err("the page hasn't loaded yet".into())));
         };
-        let dir = hon_core::download::series_dir(&ctx.config.download_dir, &self.series.title)
-            .join("Saved pages");
+        let dir = self.saved_pages.clone();
         let name = format!("Chapter {} page {}", self.chapter().number, page + 1);
         let job = rt.spawn_blocking(move || {
             let ext = ::image::guess_format(&bytes)

@@ -74,6 +74,7 @@ impl Paths {
     }
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub format: Format,
     pub viewer: Option<String>,

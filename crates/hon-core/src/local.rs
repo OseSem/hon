@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use anyhow::{Context, anyhow};
 use regex::Regex;
 
-use crate::download::{is_chapter_file, is_image_file, natural, read_chapter};
+use crate::download::{SAVED_PAGES, is_chapter_file, is_image_file, natural, read_chapter};
 use crate::model::{ChapterNo, ChapterRef, MangaRef, PageRef, SourceId, normalize_title};
 use crate::sources::Source;
 
@@ -118,9 +118,10 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Dotfiles, unfinished downloads and the reader's saved pages aren't chapters.
 fn is_hidden_or_partial(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    name.starts_with('.') || name.ends_with(".part")
+    name.starts_with('.') || name.ends_with(".part") || name == SAVED_PAGES
 }
 
 /// The series at `path`: a folder of chapters, a folder of images (a one-shot), or a comic
@@ -551,6 +552,11 @@ mod tests {
             .collect();
         assert_eq!(numbers, ["3", "4.5"]);
         assert!(found[0].chapters.iter().all(|c| c.title.is_none()));
+
+        let saved = dir.path().join("Solo Leveling").join(crate::download::SAVED_PAGES);
+        fs::create_dir(&saved).unwrap();
+        fs::write(saved.join("Chapter 3 page 1.png"), test_images::png()).unwrap();
+        assert_eq!(scan(&[dir.path().to_path_buf()]), found, "saved pages aren't a chapter");
 
         let loose = dir.path().join("Loose");
         fs::create_dir(&loose).unwrap();

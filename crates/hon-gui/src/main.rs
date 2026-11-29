@@ -7,9 +7,12 @@ mod local;
 mod look;
 mod reader;
 mod settings;
+#[cfg(test)]
+mod snapshots;
 mod strip;
 mod theme;
 mod views;
+mod watch;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -19,12 +22,13 @@ use std::sync::Arc;
 
 use hon::commands::track::Tracking;
 use hon::commands::{Ctx, NO_SOURCES};
-use hon::config::{Config, Paths};
+use hon::config::{Config, Paths, Setting, collapse_home};
 use hon_core::db::{Db, LibraryEntry, Progress, Series, resume_chapter, resume_page};
 use hon_core::download::downloaded;
+use hon_core::local::{LocalSeries, LocalSource};
 use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
 use hon_core::plugins::store::Store;
-use hon_core::search::{SearchOutcome, TitleGroup, known, search_all};
+use hon_core::search::{SearchOutcome, SourceSummary, TitleGroup, known, search_all};
 use hon_core::sources::Source;
 use iced::keyboard::{self, Key, key::Named};
 use iced::{Element, Size, Subscription, Task, Theme, window};
@@ -115,6 +119,10 @@ struct Started {
     ctx: Rc<Ctx>,
     covers: Covers,
     settings: settings::Store,
+    paths: Paths,
+    /// The config as the settings screen last saved it; `ctx.config` is as hon started.
+    config: Config,
+    local: Arc<LocalSource>,
 }
 
 /// What hon's terminal app sets up (installed sources, the database, config and tracking),
@@ -124,7 +132,10 @@ fn start() -> anyhow::Result<Started> {
     let paths = Paths::detect()?;
     let config = Config::load(&paths)?;
     let db = Db::open(&paths.db_file)?;
-    let sources = Store::new(&db, &paths.plugins_dir).load_installed()?;
+    let mut sources = Store::new(&db, &paths.plugins_dir).load_installed()?;
+    // Always there, so library folders added in the settings read right away.
+    let local = Arc::new(LocalSource::new(config.local_roots()));
+    sources.push(local.clone());
     let tracking = Tracking::start(&paths).unwrap_or_else(|e| {
         eprintln!("warning: {e:#}");
         None
@@ -138,11 +149,14 @@ fn start() -> anyhow::Result<Started> {
         ctx: Rc::new(Ctx {
             sources,
             db,
-            config,
+            config: config.clone(),
             tracking,
         }),
         covers: Covers::new(data.join("covers")),
         settings: settings::Store::new(&data),
+        paths,
+        config,
+        local,
     })
 }
 
@@ -173,6 +187,28 @@ pub enum Shelf {
     /// Series with a chapter left partly read.
     Reading,
     Favorites,
+    /// Series in the library folders and the downloads.
+    Local,
+}
+
+/// A series a library screen shows: one with progress, or one on disk not opened yet.
+pub enum Item<'a> {
+    Entry(&'a LibraryEntry),
+    Local(&'a LocalItem),
+}
+
+/// A series found in the library folders, with its library id once it has one.
+#[derive(Debug, Clone)]
+pub struct LocalItem {
+    pub series: LocalSeries,
+    pub id: Option<i64>,
+}
+
+/// What a folder picked in the settings becomes.
+#[derive(Debug, Clone, Copy)]
+pub enum Folder {
+    Library,
+    Downloads,
 }
 
 /// A change on the settings screen.
@@ -231,11 +267,33 @@ pub enum Message {
     Key(keyboard::Event),
     Resized(Size),
     Dismiss,
+    /// A series in the library folders, by its folder or file.
+    OpenLocal(PathBuf),
+    Rescan,
+    Scanned(Vec<LocalSeries>),
+    Watch(watch::Change),
+    /// Changes `config.toml`.
+    Config(Setting),
+    PickFolder(Folder),
+    Picked(Folder, Option<PathBuf>),
+    RemoveFolder(usize),
+    /// The viewer command, as it's typed.
+    ViewerDraft(String),
 }
 
 pub struct App {
     rt: Handle,
     ctx: Result<Rc<Ctx>, String>,
+    paths: Option<Paths>,
+    config: Option<Config>,
+    local: Option<Arc<LocalSource>>,
+    /// The library folders' series, by title.
+    shelf_local: Vec<LocalItem>,
+    /// Folders the watcher can't watch, said once each.
+    unwatched: HashSet<String>,
+    /// Cover keys looked for in the library folders.
+    local_covers: HashSet<String>,
+    viewer_draft: String,
     covers: Option<Covers>,
     /// Covers by key; `None` while one is being fetched.
     cover_cache: HashMap<String, Option<Cover>>,
@@ -445,15 +503,33 @@ pub fn cover_key(title: &str) -> String {
 
 impl App {
     fn boot(started: Result<Started, String>, launch: Launch, rt: Handle) -> (App, Task<Message>) {
-        let (ctx, covers, store) = match started {
-            Ok(s) => (Ok(s.ctx), Some(s.covers), Some(s.settings)),
-            Err(e) => (Err(e), None, None),
+        let (ctx, covers, store, paths, config, local) = match started {
+            Ok(s) => (
+                Ok(s.ctx),
+                Some(s.covers),
+                Some(s.settings),
+                Some(s.paths),
+                Some(s.config),
+                Some(s.local),
+            ),
+            Err(e) => (Err(e), None, None, None, None, None),
         };
+        let viewer_draft = config
+            .as_ref()
+            .and_then(|c| c.viewer.clone())
+            .unwrap_or_default();
         let prefs = store.as_ref().map(|s| s.load()).unwrap_or_default();
         let search = !launch.query.is_empty();
         let mut app = App {
             rt,
             ctx,
+            paths,
+            config,
+            local,
+            shelf_local: Vec::new(),
+            unwatched: HashSet::new(),
+            local_covers: HashSet::new(),
+            viewer_draft,
             covers,
             cover_cache: HashMap::new(),
             settings_store: store,
@@ -476,7 +552,7 @@ impl App {
             read_first: launch.read && search,
             newest_first: true,
         };
-        let mut tasks = vec![app.refresh_library(), app.load_trending()];
+        let mut tasks = vec![app.refresh_library(), app.load_trending(), app.rescan()];
         if search {
             tasks.push(app.update(Message::Search));
         }
@@ -495,6 +571,9 @@ impl App {
         if self.reader.as_ref().is_some_and(Reader::autoscrolling) {
             subs.push(window::frames().map(|at| Message::Reader(reader::Msg::Frame(at))));
         }
+        if let Some(local) = &self.local {
+            subs.push(Subscription::run_with(local.roots(), watch::changes).map(Message::Watch));
+        }
         Subscription::batch(subs)
     }
 
@@ -509,6 +588,11 @@ impl App {
         match ctx.db.library() {
             Ok(library) => self.library = library,
             Err(e) => self.notes.push(format!("{e:#}")),
+        }
+        for item in &mut self.shelf_local {
+            if item.id.is_none() {
+                item.id = ctx.db.find_series(&item.series.keys()).ok().flatten();
+            }
         }
         let wanted: Vec<(String, Option<i64>)> = self
             .library
@@ -656,13 +740,25 @@ impl App {
         self.prefs.favorites.contains(&id)
     }
 
-    /// The library series a shelf shows, in the chosen order.
-    pub fn shelf(&self, shelf: Shelf) -> Vec<&LibraryEntry> {
+    /// The series a shelf shows, in the chosen order. Series on disk that were never opened
+    /// come after the rest, by title.
+    pub fn shelf(&self, shelf: Shelf) -> Vec<Item<'_>> {
+        let entry = |id: Option<i64>| {
+            let id = id?;
+            self.library.iter().find(|e| e.series.id == id)
+        };
+        if shelf == Shelf::Local {
+            return self
+                .shelf_local
+                .iter()
+                .map(|l| entry(l.id).map_or(Item::Local(l), Item::Entry))
+                .collect();
+        }
         let mut entries: Vec<&LibraryEntry> = self
             .library
             .iter()
             .filter(|e| match shelf {
-                Shelf::All => true,
+                Shelf::All | Shelf::Local => true,
                 Shelf::Reading => !e.progress.read && e.progress.last_page.is_some(),
                 Shelf::Favorites => self.is_favorite(e.series.id),
             })
@@ -672,7 +768,36 @@ impl App {
             Sort::Title => entries.sort_by_key(|e| e.series.title.to_lowercase()),
             Sort::Progress => entries.sort_by_key(|e| std::cmp::Reverse(e.read)),
         }
-        entries
+        let mut items: Vec<Item<'_>> = entries.into_iter().map(Item::Entry).collect();
+        if shelf == Shelf::All {
+            items.extend(
+                self.shelf_local
+                    .iter()
+                    .filter(|l| entry(l.id).is_none())
+                    .map(Item::Local),
+            );
+        }
+        items
+    }
+
+    pub fn local_series(&self) -> &[LocalItem] {
+        &self.shelf_local
+    }
+
+    pub fn config(&self) -> Option<&Config> {
+        self.config.as_ref()
+    }
+
+    pub fn viewer_draft(&self) -> &str {
+        &self.viewer_draft
+    }
+
+    /// Installed plugin sources, leaving out Local.
+    pub fn plugin_sources<'a>(&self, ctx: &'a Ctx) -> Vec<&'a Arc<dyn Source>> {
+        ctx.sources
+            .iter()
+            .filter(|s| s.id().slug() != hon_core::local::SLUG)
+            .collect()
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -785,7 +910,7 @@ impl App {
                 else {
                     return Task::none();
                 };
-                match open_series(&ctx.db, group, &ctx.config.download_dir) {
+                match open_series(&ctx.db, group, &self.download_dir()) {
                     Ok(view) => {
                         let title = view.series.title.clone();
                         let id = view.series.id;
@@ -804,7 +929,7 @@ impl App {
                 };
                 let series = entry.series.clone();
                 let title = series.title.clone();
-                let downloads = downloaded(&ctx.config.download_dir, &title);
+                let downloads = downloaded(&self.download_dir(), &title);
                 let progress = ctx.db.progress(id).unwrap_or_default();
                 let view = SeriesView::new(series, progress, downloads);
                 // A downloaded chapter left partway opens now; the sources can follow.
@@ -865,10 +990,17 @@ impl App {
                 Task::none()
             }
             Message::CoverLoaded(key, cover) => {
+                let found = cover.image.is_some();
                 self.cover_cache.insert(key, Some(*cover));
+                // A series on disk that AniList had no cover for has its own.
+                let local = if found {
+                    Task::none()
+                } else {
+                    self.want_local_covers()
+                };
                 match self.featured() {
-                    Some(title) => self.want_banner(&title),
-                    None => Task::none(),
+                    Some(title) => Task::batch([local, self.want_banner(&title)]),
+                    None => local,
                 }
             }
             Message::BannerLoaded(key, banner) => {
@@ -948,7 +1080,202 @@ impl App {
                 self.notes.clear();
                 Task::none()
             }
+            Message::OpenLocal(path) => {
+                let Some(item) = self.shelf_local.iter().find(|l| l.series.path == path) else {
+                    return Task::none();
+                };
+                if let Some(id) = item.id
+                    && self.library.iter().any(|e| e.series.id == id)
+                {
+                    return self.update(Message::OpenEntry { id, read: false });
+                }
+                let series = item.series.clone();
+                self.open_local(&ctx, series, None)
+            }
+            Message::Rescan => self.rescan(),
+            Message::Scanned(found) => {
+                self.shelf_local = found
+                    .into_iter()
+                    .map(|series| LocalItem {
+                        id: ctx.db.find_series(&series.keys()).ok().flatten(),
+                        series,
+                    })
+                    .collect();
+                self.want_local_covers()
+            }
+            Message::Watch(watch::Change::Changed) => self.rescan(),
+            Message::Watch(watch::Change::Unwatched(note)) => {
+                if self.unwatched.insert(note.clone()) {
+                    self.notes.push(note);
+                }
+                Task::none()
+            }
+            Message::Config(setting) => self.set_config(setting),
+            Message::PickFolder(folder) => {
+                let title = match folder {
+                    Folder::Library => "Add a library folder",
+                    Folder::Downloads => "Download chapters to",
+                };
+                let pick = rfd::AsyncFileDialog::new().set_title(title).pick_folder();
+                Task::perform(pick, move |picked| {
+                    Message::Picked(folder, picked.map(|f| f.path().to_path_buf()))
+                })
+            }
+            Message::Picked(_, None) => Task::none(),
+            Message::Picked(Folder::Library, Some(dir)) => {
+                let mut folders = self.library_folders();
+                let dir = collapse_home(&dir);
+                if folders.contains(&dir) {
+                    return Task::none();
+                }
+                folders.push(dir);
+                self.set_config(Setting::Library(folders))
+            }
+            Message::Picked(Folder::Downloads, Some(dir)) => {
+                self.set_config(Setting::DownloadDir(Some(collapse_home(&dir))))
+            }
+            Message::RemoveFolder(i) => {
+                let mut folders = self.library_folders();
+                if i >= folders.len() {
+                    return Task::none();
+                }
+                folders.remove(i);
+                self.set_config(Setting::Library(folders))
+            }
+            Message::ViewerDraft(draft) => {
+                self.viewer_draft = draft;
+                Task::none()
+            }
         }
+    }
+
+    /// The library folders as the config file should list them.
+    fn library_folders(&self) -> Vec<String> {
+        self.config
+            .iter()
+            .flat_map(|c| &c.library)
+            .map(|p| collapse_home(p))
+            .collect()
+    }
+
+    /// Saves a key of `config.toml` and takes in the result: new library folders are read
+    /// and watched right away.
+    fn set_config(&mut self, setting: Setting) -> Task<Message> {
+        let Some(paths) = &self.paths else {
+            return Task::none();
+        };
+        let saved = hon::config::save(paths, &setting).and_then(|()| Config::load(paths));
+        let config = match saved {
+            Ok(config) => config,
+            Err(e) => {
+                self.notes.push(format!("Couldn't save the setting: {e:#}"));
+                return Task::none();
+            }
+        };
+        self.viewer_draft = config.viewer.clone().unwrap_or_default();
+        let roots = config.local_roots();
+        self.config = Some(config);
+        let Some(local) = &self.local else {
+            return Task::none();
+        };
+        if local.roots() == roots {
+            return Task::none();
+        }
+        local.set_roots(roots);
+        self.rescan()
+    }
+
+    fn download_dir(&self) -> PathBuf {
+        self.config
+            .as_ref()
+            .map(|c| c.download_dir.clone())
+            .unwrap_or_default()
+    }
+
+    /// Reads the library folders again, off the UI thread.
+    fn rescan(&self) -> Task<Message> {
+        let Some(local) = &self.local else {
+            return Task::none();
+        };
+        let roots = local.roots();
+        let job = self
+            .rt
+            .spawn_blocking(move || hon_core::local::scan(&roots));
+        Task::perform(job, |found| Message::Scanned(found.unwrap_or_default()))
+    }
+
+    /// Covers for the library folders' series: a cover image in the folder, else AniList's,
+    /// else the first page.
+    fn want_local_covers(&mut self) -> Task<Message> {
+        let Some(covers) = self.covers.clone() else {
+            return Task::none();
+        };
+        let anilist = self.prefs.covers;
+        let mut tasks = Vec::new();
+        for item in &self.shelf_local {
+            let key = cover_key(&item.series.title);
+            let pending_or_found = match self.cover_cache.get(&key) {
+                Some(Some(cover)) => cover.image.is_some(),
+                Some(None) => true,
+                None => false,
+            };
+            if pending_or_found || !self.local_covers.insert(key.clone()) {
+                continue;
+            }
+            self.cover_cache.insert(key.clone(), None);
+            let covers = covers.clone();
+            let series = item.series.clone();
+            let job = self.rt.spawn({
+                let key = key.clone();
+                async move { covers.local(&key, &series, anilist).await }
+            });
+            tasks.push(Task::perform(job, move |cover| {
+                Message::CoverLoaded(key.clone(), Box::new(cover.unwrap_or_default()))
+            }));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Opens a series from the library folders, and the reader at `at` (a chapter of
+    /// `series` and the page) when given.
+    fn open_local(
+        &mut self,
+        ctx: &Ctx,
+        series: LocalSeries,
+        at: Option<(usize, Option<u32>)>,
+    ) -> Task<Message> {
+        let number = at.and_then(|(i, _)| series.chapters.get(i)).map(|c| c.number);
+        let view = match open_series(&ctx.db, local_group(&series), &self.download_dir()) {
+            Ok(view) => view,
+            Err(e) => {
+                self.notes.push(format!("{e:#}"));
+                return Task::none();
+            }
+        };
+        let title = view.series.title.clone();
+        let id = view.series.id;
+        let resume = view.resume();
+        let index = number.and_then(|n| view.chapters().iter().position(|c| c.number == n));
+        let page = match (index, at.and_then(|(_, page)| page)) {
+            (_, Some(page)) => page,
+            (Some(i), None) => resume.filter(|r| r.0 == i).map_or(0, |r| r.1),
+            (None, None) => 0,
+        };
+        self.series = Some(view);
+        self.more = false;
+        for item in &mut self.shelf_local {
+            if item.series.path == series.path {
+                item.id = Some(id);
+            }
+        }
+        let mut tasks = vec![
+            self.want_covers(vec![(title.clone(), Some(id))]),
+            self.want_banner(&title),
+        ];
+        if let Some(index) = index {
+            tasks.push(self.open_reader(ctx, index, page));
+        }
+        Task::batch(tasks)
     }
 
     /// Finds a library series' chapters: from the sources it was found on before when
@@ -1000,6 +1327,11 @@ impl App {
                 settings: self.prefs.reader,
                 cover_color: self.cover(&view.series.title).and_then(|c| c.color),
                 bookmarks: self.bookmarks(view.series.id).to_vec(),
+                saved_pages: hon_core::download::series_dir(
+                    &self.download_dir(),
+                    &view.series.title,
+                )
+                .join(hon_core::download::SAVED_PAGES),
             },
         );
         self.reader = Some(reader);
@@ -1120,7 +1452,10 @@ impl App {
         } else {
             let main = if let Some(view) = &self.series {
                 views::series(self, view)
-            } else if ctx.sources.is_empty() && self.screen != Screen::Settings {
+            } else if self.plugin_sources(ctx).is_empty()
+                && self.shelf_local.is_empty()
+                && self.screen != Screen::Settings
+            {
                 views::no_sources(NO_SOURCES)
             } else {
                 match self.screen {
@@ -1166,6 +1501,16 @@ impl App {
 
     pub fn data_dir(&self) -> Option<&std::path::Path> {
         self.settings_store.as_ref().and_then(|s| s.path().parent())
+    }
+}
+
+/// A series in the library folders as a search result with Local its only source.
+fn local_group(series: &LocalSeries) -> TitleGroup {
+    TitleGroup {
+        keys: series.keys(),
+        title: series.title.clone(),
+        sources: vec![SourceSummary::new(series.manga(), series.chapter_refs())],
+        unavailable: Vec::new(),
     }
 }
 

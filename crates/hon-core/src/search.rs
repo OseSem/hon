@@ -23,7 +23,7 @@ pub struct SourceSummary {
 }
 
 impl SourceSummary {
-    fn new(manga: MangaRef, chapters: Vec<ChapterRef>) -> SourceSummary {
+    pub fn new(manga: MangaRef, chapters: Vec<ChapterRef>) -> SourceSummary {
         SourceSummary {
             latest: chapters.iter().map(|c| c.number).max(),
             gaps: find_gaps(&chapters),

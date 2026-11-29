@@ -81,6 +81,9 @@ pub fn chapter_path(
     series_dir(download_dir, series_title).join(name)
 }
 
+/// The folder in a series' download folder that pages saved from the reader go to.
+pub const SAVED_PAGES: &str = "Saved pages";
+
 /// The folder a series' chapters download into.
 pub fn series_dir(download_dir: &Path, series_title: &str) -> PathBuf {
     download_dir.join(sanitize(series_title))

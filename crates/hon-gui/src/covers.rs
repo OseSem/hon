@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use hon_core::local::LocalSeries;
 use iced::Color;
 use iced::widget::image;
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,43 @@ impl Covers {
         }
         self.store(&base, &media).await;
         load(base).await.unwrap_or_default()
+    }
+
+    /// The cover of a series in the library folders: the cover image in its folder, else
+    /// AniList's when `anilist`, else its first page.
+    pub async fn local(&self, key: &str, series: &LocalSeries, anilist: bool) -> Cover {
+        let mut cover = if anilist {
+            self.get(key, &series.title, None).await
+        } else {
+            Cover::default()
+        };
+        let art = match &series.cover {
+            Some(file) => tokio::fs::read(file).await.ok(),
+            None if cover.image.is_none() => self.first_page(key, series).await,
+            None => None,
+        };
+        if let Some(bytes) = art {
+            cover.backdrop = backdrop(&bytes);
+            cover.image = Some(image::Handle::from_bytes(bytes));
+        }
+        cover
+    }
+
+    /// The top of the series' first page, cut to a cover's shape and kept on disk.
+    async fn first_page(&self, key: &str, series: &LocalSeries) -> Option<Vec<u8>> {
+        let path = self.base(key).with_extension("page");
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            return Some(bytes);
+        }
+        let first = series.chapters.first()?.path.clone();
+        let made = tokio::task::spawn_blocking(move || {
+            let page = hon_core::download::read_chapter(&first).ok()?.into_iter().next()?;
+            cover_from_page(&page)
+        });
+        let bytes = made.await.ok()??;
+        let _ = tokio::fs::create_dir_all(&self.dir).await;
+        let _ = tokio::fs::write(&path, &bytes).await;
+        Some(bytes)
     }
 
     /// The series' banner, fetching it when AniList has one that isn't on disk yet.
@@ -254,6 +292,18 @@ fn clean(description: &str) -> String {
         None => &out,
     };
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A page's top, as tall as a cover is for its width, shrunk and saved as JPEG; a webtoon
+/// strip's first page is far taller than a cover.
+fn cover_from_page(page: &[u8]) -> Option<Vec<u8>> {
+    let img = ::image::load_from_memory(page).ok()?;
+    let (w, h) = (img.width(), img.height());
+    let tall = ((w as f32 * 1.42) as u32).min(h);
+    let top = img.crop_imm(0, 0, w, tall).thumbnail(360, 512).into_rgb8();
+    let mut out = std::io::Cursor::new(Vec::new());
+    top.write_to(&mut out, ::image::ImageFormat::Jpeg).ok()?;
+    Some(out.into_inner())
 }
 
 /// A small, soft version of the cover: drawn large, it reads as the cover's colors only.
