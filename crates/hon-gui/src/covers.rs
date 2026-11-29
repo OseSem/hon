@@ -256,6 +256,12 @@ impl Covers {
         Ok(response.json().await?)
     }
 
+    /// A poster at `url`, as AniList's search links it.
+    pub async fn poster(&self, url: &str) -> Option<image::Handle> {
+        let _turn = self.gate.acquire().await.ok()?;
+        self.download(url).await.ok().map(image::Handle::from_bytes)
+    }
+
     async fn download(&self, url: &str) -> anyhow::Result<Vec<u8>> {
         let response = self.http.get(url).send().await?.error_for_status()?;
         Ok(response.bytes().await?.to_vec())

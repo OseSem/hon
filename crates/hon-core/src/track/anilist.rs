@@ -19,7 +19,7 @@ const MATCHES: u32 = 5;
 const SEARCH: &str = "query ($q: String, $n: Int) {
   Page(perPage: $n) {
     media(search: $q, type: MANGA, format_not_in: [NOVEL]) {
-      id title { english romaji } format startDate { year } chapters
+      id title { english romaji } format startDate { year } chapters coverImage { large }
     }
   }
 }";
@@ -134,6 +134,13 @@ struct Media {
     #[serde(rename = "startDate")]
     start_date: Option<Year>,
     chapters: Option<u32>,
+    #[serde(rename = "coverImage")]
+    cover_image: Option<CoverImage>,
+}
+
+#[derive(Deserialize)]
+struct CoverImage {
+    large: Option<String>,
 }
 
 fn status_of(s: &str) -> Status {
@@ -185,6 +192,7 @@ impl Tracker for AniList {
                     format: m.format,
                     year: m.start_date.and_then(|d| d.year),
                     chapters: m.chapters,
+                    cover: m.cover_image.and_then(|c| c.large),
                 })
             })
             .collect())
@@ -305,7 +313,8 @@ mod tests {
     async fn search_prefers_english_titles() {
         let (_s, al) = anilist(ok(json!({ "Page": { "media": [
             { "id": 105398, "title": { "english": "Solo Leveling", "romaji": "Na Honjaman Level Up" },
-              "format": "MANGA", "startDate": { "year": 2018 }, "chapters": 201 },
+              "format": "MANGA", "startDate": { "year": 2018 }, "chapters": 201,
+              "coverImage": { "large": "https://img/105398.jpg" } },
             { "id": 2, "title": { "english": null, "romaji": "Ore dake" },
               "format": "ONE_SHOT", "startDate": { "year": null }, "chapters": null },
         ] } })))
@@ -319,6 +328,7 @@ mod tests {
                     format: Some("MANGA".into()),
                     year: Some(2018),
                     chapters: Some(201),
+                    cover: Some("https://img/105398.jpg".into()),
                 },
                 Match {
                     id: 2,
@@ -326,6 +336,7 @@ mod tests {
                     format: Some("ONE_SHOT".into()),
                     year: None,
                     chapters: None,
+                    cover: None,
                 },
             ]
         );

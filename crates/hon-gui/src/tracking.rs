@@ -2,6 +2,7 @@
 //! `hon logout` in a terminal, and keeping the library and the AniList list in step. Which
 //! entry a series is gets picked on its page.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use hon::commands::track::check_token;
@@ -38,12 +39,36 @@ pub enum Outcome {
     Sync,
 }
 
-/// A series whose AniList entry is being picked, on its page.
+/// A series whose AniList entry is being picked, in a popup over the reader or its page.
 pub struct Picking {
     pub series: i64,
     pub title: String,
     /// `None` while AniList is searched.
     pub matches: Option<Result<Vec<Match>, String>>,
+    /// The matches' posters by entry id, as they come in.
+    pub posters: HashMap<i64, iced::widget::image::Handle>,
+    /// The match ← and → move to, and Enter picks.
+    pub selected: usize,
+}
+
+impl Picking {
+    pub fn new(series: i64, title: String) -> Picking {
+        Picking {
+            series,
+            title,
+            matches: None,
+            posters: HashMap::new(),
+            selected: 0,
+        }
+    }
+
+    /// The matches found; none while searching or when the search failed.
+    pub fn found(&self) -> &[Match] {
+        match &self.matches {
+            Some(Ok(matches)) => matches,
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Default)]

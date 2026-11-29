@@ -467,6 +467,8 @@ pub enum Message {
     LinkLater(i64),
     /// Asks again which AniList entry a series is, to change it.
     ChangeLink(i64),
+    /// A match's poster: series id, entry id, and the image when it came.
+    Poster(i64, i64, Option<iced::widget::image::Handle>),
     /// The AniList list, to take into the library.
     Listed(Result<Vec<Listed>, String>),
     /// How many library series went on the AniList list.
@@ -589,17 +591,6 @@ pub struct SeriesView {
     pub linking: Option<tracking::Picking>,
     /// Its AniList entry, or that it isn't tracked; `None` while not picked, or logged out.
     pub link: Option<Link>,
-    /// Reading that waits on which AniList entry the series is.
-    pub pending: Option<Reading>,
-}
-
-/// Where reading starts once it may.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Reading {
-    /// Where it was left.
-    Continue,
-    /// A chapter by index, and a page.
-    At(usize, u32),
 }
 
 impl SeriesView {
@@ -618,7 +609,6 @@ impl SeriesView {
             chapters: Vec::new(),
             linking: None,
             link: None,
-            pending: None,
         };
         view.rebuild();
         view
@@ -1649,15 +1639,17 @@ impl App {
                 Task::none()
             }
             Message::Continue => match self.active {
-                Some(i) => self
-                    .ask_first(&ctx, i, Reading::Continue)
-                    .unwrap_or_else(|| self.continue_in(i)),
+                Some(i) => {
+                    let read = self.continue_in(i);
+                    Task::batch([read, self.ask_first(&ctx, i)])
+                }
                 None => Task::none(),
             },
             Message::Read(index, page) => match self.active {
-                Some(i) => self
-                    .ask_first(&ctx, i, Reading::At(index, page))
-                    .unwrap_or_else(|| self.open_reader(index, page)),
+                Some(i) => {
+                    let read = self.open_reader(index, page);
+                    Task::batch([read, self.ask_first(&ctx, i)])
+                }
                 None => Task::none(),
             },
             Message::ToggleRead(n) => {
@@ -1821,11 +1813,37 @@ impl App {
                 Task::batch([task.map(Message::Tracking), next])
             }
             Message::LinkMatches(series, matches) => {
-                if let Some(p) = self
+                let Some(p) = self
                     .tab_of(series)
                     .and_then(|i| self.tabs[i].series.linking.as_mut())
-                {
-                    p.matches = Some(matches);
+                else {
+                    return Task::none();
+                };
+                p.matches = Some(matches);
+                p.selected = 0;
+                let Some(covers) = self.covers.clone() else {
+                    return Task::none();
+                };
+                let wanted: Vec<(i64, String)> = p
+                    .found()
+                    .iter()
+                    .filter_map(|m| Some((m.id, m.cover.clone()?)))
+                    .collect();
+                Task::batch(wanted.into_iter().map(|(entry, url)| {
+                    let covers = covers.clone();
+                    let job = self.rt.spawn(async move { covers.poster(&url).await });
+                    Task::perform(job, move |poster| {
+                        Message::Poster(series, entry, poster.ok().flatten())
+                    })
+                }))
+            }
+            Message::Poster(series, entry, poster) => {
+                if let (Some(p), Some(poster)) = (
+                    self.tab_of(series)
+                        .and_then(|i| self.tabs[i].series.linking.as_mut()),
+                    poster,
+                ) {
+                    p.posters.insert(entry, poster);
                 }
                 Task::none()
             }
@@ -1841,7 +1859,7 @@ impl App {
                 if self.tabs[i].series.link.is_none() {
                     self.not_now.insert(series);
                 }
-                self.read_on(i)
+                Task::none()
             }
             Message::Link(series, choice) => {
                 let (Some(t), Some(i)) = (&ctx.tracking, self.tab_of(series)) else {
@@ -1857,13 +1875,12 @@ impl App {
                 self.tabs[i].series.link =
                     ctx.db.link(series, ANILIST, &t.account()).ok().flatten();
                 if !matches!(choice, LinkChoice::Link(_)) {
-                    return self.read_on(i);
+                    return Task::none();
                 }
                 if let Err(e) = t.read(&ctx.db, series) {
                     self.notes.push(format!("{e:#}"));
                 }
-                let read = self.read_on(i);
-                Task::batch([self.pull(&ctx, i), self.send_to_list(&ctx, series), read])
+                Task::batch([self.pull(&ctx, i), self.send_to_list(&ctx, series)])
             }
             Message::Listed(listed) => self.took_in_list(&ctx, listed),
             Message::ListSent(sent) => {
@@ -1962,7 +1979,6 @@ impl App {
                 let account = ctx.tracking.as_ref().map(Tracking::account);
                 for tab in &mut self.tabs {
                     tab.series.linking = None;
-                    tab.series.pending = None;
                     tab.series.link = account
                         .as_ref()
                         .and_then(|a| ctx.db.link(tab.series.series.id, ANILIST, a).ok().flatten());
@@ -1977,27 +1993,13 @@ impl App {
         }
     }
 
-    /// Before reading the series in tab `i` the first time while logged in, asks which
-    /// AniList entry it is, as the terminal app does, and reads once that's answered.
-    /// `None` when there's nothing to ask: reading goes ahead.
-    fn ask_first(&mut self, ctx: &Ctx, i: usize, reading: Reading) -> Option<Task<Message>> {
-        let t = ctx.tracking.as_ref()?;
-        let view = &self.tabs[i].series;
-        let unpicked = matches!(ctx.db.link(view.series.id, ANILIST, &t.account()), Ok(None));
-        if !unpicked || view.group.is_none() || self.not_now.contains(&view.series.id) {
-            return None;
+    /// When reading the series in tab `i` starts and it was never picked while logged in,
+    /// asks which AniList entry it is over the reader, as the terminal app does.
+    fn ask_first(&mut self, ctx: &Ctx, i: usize) -> Task<Message> {
+        if self.not_now.contains(&self.tabs[i].series.series.id) {
+            return Task::none();
         }
-        self.tabs[i].series.pending = Some(reading);
-        Some(self.ask_link(ctx, i, false))
-    }
-
-    /// Reads what was waiting on the AniList question in tab `i`, if anything.
-    fn read_on(&mut self, i: usize) -> Task<Message> {
-        match self.tabs[i].series.pending.take() {
-            Some(Reading::Continue) => self.continue_in(i),
-            Some(Reading::At(index, page)) => self.open_reader_in(i, index, page),
-            None => Task::none(),
-        }
+        self.ask_link(ctx, i, false)
     }
 
     /// Asks which AniList entry the series in tab `i` is, when logged in: when it was
@@ -2020,11 +2022,7 @@ impl App {
             return Task::none();
         }
         let (series, title) = (view.series.id, group.title.clone());
-        view.linking = Some(tracking::Picking {
-            series,
-            title: title.clone(),
-            matches: None,
-        });
+        view.linking = Some(tracking::Picking::new(series, title.clone()));
         let tracker = t.tracker.clone();
         let job = self.rt.spawn(async move {
             with_timeout(tracker.search(&title))
@@ -2745,6 +2743,27 @@ impl App {
         Task::none()
     }
 
+    /// Keys while the AniList popup is open: ← → move between the matches, Enter picks one,
+    /// Esc closes it. The reader behind gets none of them.
+    fn picking_key(&mut self, key: &Key) -> Option<Task<Message>> {
+        let i = self.active?;
+        let p = self.tabs[i].series.linking.as_mut()?;
+        let series = p.series;
+        let last = p.found().len().saturating_sub(1);
+        match key.as_ref() {
+            Key::Named(Named::ArrowLeft) => p.selected = p.selected.saturating_sub(1),
+            Key::Named(Named::ArrowRight) => p.selected = (p.selected + 1).min(last),
+            Key::Named(Named::Enter) => {
+                if let Some(m) = p.found().get(p.selected).cloned() {
+                    return Some(self.update(Message::Link(series, LinkChoice::Link(m))));
+                }
+            }
+            Key::Named(Named::Escape) => return Some(self.update(Message::LinkLater(series))),
+            _ => {}
+        }
+        Some(Task::none())
+    }
+
     fn key(&mut self, event: keyboard::Event) -> Task<Message> {
         let holding = self
             .reader()
@@ -2767,6 +2786,9 @@ impl App {
                 Key::Named(Named::Escape) => self.update(Message::Welcome(welcome::Msg::Back)),
                 _ => Task::none(),
             };
+        }
+        if let Some(task) = self.picking_key(&key) {
+            return task;
         }
         if let Key::Named(Named::Escape) = key.as_ref() {
             return self.back();
@@ -2939,6 +2961,13 @@ impl App {
             iced::widget::column![views::tab_strip(self), screen].into()
         } else {
             screen
+        };
+        let screen = match self
+            .tab()
+            .and_then(|t| Some((t.series.linking.as_ref()?, &t.series)))
+        {
+            Some((picking, view)) => views::link_popup(screen, picking, view),
+            None => screen,
         };
         let screen = if self.help {
             views::help(screen)
@@ -3229,6 +3258,20 @@ mod tests {
         assert!(not_found("Old Title", &none).contains("Beta didn't answer"));
     }
 
+    fn press(key: Named) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
+            key: Key::Named(key),
+            modified_key: Key::Named(key),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        }
+    }
+
     /// Starting while logged in takes the AniList list into the library and puts the
     /// library on it; opening a series never picked asks which entry it is.
     #[test]
@@ -3259,6 +3302,7 @@ mod tests {
                 format: Some("MANGA".into()),
                 year: Some(2001),
                 chapters: None,
+                cover: None,
             }],
             ..Fake::default()
         });
@@ -3315,38 +3359,31 @@ mod tests {
             "opening the page doesn't ask"
         );
 
-        // Starting to read asks first, and "Not now" reads.
+        // Starting to read opens the reader and asks over it; "Not now" closes the question.
         h.send(Message::Continue);
         let asking = h.app.tabs[0].series.linking.as_ref().unwrap();
-        assert_eq!(asking.matches.as_ref().unwrap().as_ref().unwrap()[0].id, 3);
-        assert!(
-            h.app.tabs[0].reader.is_none(),
-            "reading waits on the answer"
-        );
+        assert_eq!(asking.found()[0].id, 3);
+        assert!(h.app.tabs[0].reader.is_some(), "reading doesn't wait");
         h.send(Message::LinkLater(id));
         assert!(h.app.tabs[0].series.linking.is_none());
-        assert!(h.app.tabs[0].reader.is_some());
         h.app.tabs[0].reader = None;
         h.send(Message::Continue);
         assert!(
-            h.app.tabs[0].series.linking.is_none() && h.app.tabs[0].reader.is_some(),
+            h.app.tabs[0].series.linking.is_none(),
             "not asked again until hon restarts"
         );
 
-        // Picking an entry reads the chapter asked for.
+        // ← → and Enter pick the match the selection is on.
         h.app.tabs[0].reader = None;
         h.app.not_now.clear();
         h.send(Message::Read(1, 4));
-        assert_eq!(h.app.tabs[0].series.pending, Some(Reading::At(1, 4)));
-        let picked = h.app.tabs[0]
-            .series
-            .linking
-            .as_ref()
-            .unwrap()
-            .matches
-            .clone();
-        let picked = picked.unwrap().unwrap()[0].clone();
-        h.send(Message::Link(id, LinkChoice::Link(picked)));
+        h.send(Message::Key(press(Named::ArrowRight)));
+        assert_eq!(
+            h.app.tabs[0].series.linking.as_ref().unwrap().selected,
+            0,
+            "one match"
+        );
+        h.send(Message::Key(press(Named::Enter)));
         assert!(h.app.tabs[0].series.linking.is_none());
         assert!(h.app.tabs[0].reader.is_some());
         let link = ctx.db.link(id, ANILIST, "8").unwrap().unwrap();

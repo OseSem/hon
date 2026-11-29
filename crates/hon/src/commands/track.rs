@@ -450,6 +450,7 @@ mod tests {
             format: Some("ONE_SHOT".into()),
             year: Some(2018),
             chapters: Some(201),
+            cover: None,
         }
     }
 
@@ -477,6 +478,7 @@ mod tests {
             format: None,
             year: None,
             chapters: None,
+            cover: None,
             ..m(1, "Solo")
         };
         assert_eq!(match_line(&bare), "Solo");

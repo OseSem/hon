@@ -1151,6 +1151,7 @@ mod tests {
             format: None,
             year: None,
             chapters: None,
+            cover: None,
         };
         let tracker = Arc::new(FakeTracker {
             matches: vec![m.clone()],

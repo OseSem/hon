@@ -2420,6 +2420,7 @@ mod tests {
             format: Some("MANGA".into()),
             year: Some(2018),
             chapters: Some(201),
+            cover: None,
         }
     }
 

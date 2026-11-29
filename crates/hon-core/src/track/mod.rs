@@ -31,6 +31,8 @@ pub struct Match {
     pub year: Option<i32>,
     /// The series' chapter count, once it's finished.
     pub chapters: Option<u32>,
+    /// The cover image's address.
+    pub cover: Option<String>,
 }
 
 /// Where the account stands on an entry.

@@ -64,9 +64,10 @@ History, by the day it was last read. The library is kept in `hon.db` and starts
 
 ## AniList
 
-Log in to AniList and out in Settings → Tracking. The first time you start reading a series
-while logged in, hon asks which AniList entry it is, then reads; "Not now" asks again after a
-restart. The AniList button on a series' page changes its entry later.
+Log in to AniList and out in Settings → Tracking. The first time you read a series while
+logged in, the reader opens with AniList's matches over it, as posters to pick from with a
+click or ← → and Enter; "Not now" asks again after a restart. The AniList button on a
+series' page changes its entry later.
 
 When hon-gui starts, manga on your AniList list join the library, and library series with an
 entry go on your list as Planning, or Reading once you've read some. An entry joins the

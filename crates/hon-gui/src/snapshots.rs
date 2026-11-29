@@ -579,6 +579,7 @@ fn tracking() {
         format: Some("MANGA".into()),
         year: Some(year),
         chapters: None,
+        cover: None,
     };
     let series = h.app.saved.first().cloned();
     let series = series.or_else(|| h.app.library.first().map(|e| e.series.clone()));
@@ -592,16 +593,32 @@ fn tracking() {
         let matches = vec![
             m(4, &title, 2016),
             m(5, &format!("{title}: Side Story"), 2019),
+            m(6, &format!("{title} (Official Anthology)"), 2023),
         ];
-        let view = &mut h.app.tabs[i].series;
-        view.link = None;
-        view.linking = Some(Picking {
-            series: series.id,
-            title: title.clone(),
-            matches: Some(Ok(matches.clone())),
-        });
-        h.shot("tracking-first-open");
-        // Linked: the AniList button on its page shows it, and opens the picker to change it.
+        // The series' own cover stands in for AniList's posters, but one, still coming.
+        let poster = h.app.cover(&title).and_then(|c| c.image.clone());
+        let picking = |selected| {
+            let mut p = Picking::new(series.id, title.clone());
+            p.matches = Some(Ok(matches.clone()));
+            p.selected = selected;
+            if let Some(poster) = &poster {
+                p.posters.insert(4, poster.clone());
+                p.posters.insert(5, poster.clone());
+            }
+            p
+        };
+        // Reading it the first time: the reader, with the question over it.
+        h.app.tabs[i].series.link = None;
+        h.send(Message::Continue);
+        h.app.tabs[i].series.link = None;
+        h.app.tabs[i].series.linking = Some(picking(0));
+        h.shot("tracking-first-read");
+        let narrow = h.size;
+        h.size = Size::new(940.0, 620.0);
+        h.shot("tracking-first-read-narrow");
+        h.size = narrow;
+        h.app.tabs[i].reader = None;
+        // Linked: the AniList button on its page shows it, and opens the popup to change it.
         let view = &mut h.app.tabs[i].series;
         view.link = Some(Link {
             remote_id: Some(4),
@@ -610,11 +627,7 @@ fn tracking() {
         });
         view.linking = None;
         h.shot("tracking-linked");
-        h.app.tabs[i].series.linking = Some(Picking {
-            series: series.id,
-            title,
-            matches: Some(Ok(matches)),
-        });
+        h.app.tabs[i].series.linking = Some(picking(1));
         h.shot("tracking-change");
     }
     h.send(Message::Nav(Screen::Settings));

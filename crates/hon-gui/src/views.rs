@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use hon::commands::Ctx;
-use hon::commands::track::{Choice, match_line};
+use hon::commands::track::Choice;
 use hon::config::{Reader, Setting};
 use hon_core::db::{LibraryEntry, Series, resume_page};
 use hon_core::download::Format;
@@ -1651,9 +1651,6 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
     .into();
 
     let mut body = Column::new().spacing(34);
-    if let Some(p) = &view.linking {
-        body = body.push(link_card(p, view.link.as_ref()));
-    }
     if let Some(description) = art.and_then(|c| c.info.description.as_deref()) {
         let (short, cut) = synopsis(description);
         let shown = if app.more() {
@@ -2646,53 +2643,6 @@ fn login_rows(page: &crate::tracking::Page) -> Vec<Element<'_, Message>> {
     ]
 }
 
-/// The series page asking which AniList entry the series is: the first time it opens, or
-/// to change it.
-fn link_card<'a>(
-    p: &'a crate::tracking::Picking,
-    link: Option<&'a hon_core::db::Link>,
-) -> Element<'a, Message> {
-    let series = p.series;
-    // Picked before, it's a change to back out of; else a question to come back to.
-    let close = if link.is_some() { "Cancel" } else { "Not now" };
-    let close = button(text(close).font(theme::SEMI).size(13))
-        .on_press(Message::LinkLater(series))
-        .padding([7, 16])
-        .style(theme::secondary);
-    let head = row![
-        icon(icon::LINK, 18.0).color(colors().accent),
-        column![
-            text("Which AniList entry is this?")
-                .font(theme::BOLD)
-                .size(16),
-            text("Reading it then raises your progress there, and it can go on your list.")
-                .size(13)
-                .color(colors().muted),
-        ]
-        .spacing(3)
-        .width(Length::Fill),
-        close,
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center);
-    container(
-        column![
-            head,
-            entry_picker(p, link, move |c| Message::Link(series, c))
-        ]
-        .spacing(12),
-    )
-    .padding(Padding {
-        top: 18.0,
-        right: 20.0,
-        bottom: 6.0,
-        left: 20.0,
-    })
-    .max_width(820)
-    .style(theme::fill(colors().surface, 12.0))
-    .into()
-}
-
 /// The series' AniList entry on its page, while logged in: opens the picker.
 fn anilist_button<'a>(app: &'a App, view: &'a SeriesView) -> Option<Element<'a, Message>> {
     if !app.logged_in() {
@@ -2721,80 +2671,173 @@ fn anilist_button<'a>(app: &'a App, view: &'a SeriesView) -> Option<Element<'a, 
     Some(tip(button, tip_text, tooltip::Position::Top))
 }
 
-/// AniList's matches for the series being picked, and not tracking it; `choose` says what
-/// picking one does.
-fn entry_picker<'a>(
+/// Asks which AniList entry the series is, over the reader or its page: AniList's matches
+/// as posters in a row, picked with a click or ← → and Enter.
+pub fn link_popup<'a>(
+    screen: Element<'a, Message>,
     p: &'a crate::tracking::Picking,
-    link: Option<&'a hon_core::db::Link>,
-    choose: impl Fn(Choice) -> Message + 'a,
+    view: &'a SeriesView,
 ) -> Element<'a, Message> {
-    let choice = |glyph_on: bool, label: String, choice: Choice| -> Element<'a, Message> {
-        button(
-            row![
-                icon(
-                    if glyph_on {
-                        icon::CIRCLE_CHECK
-                    } else {
-                        icon::CIRCLE
-                    },
-                    15.0
-                )
-                .color(if glyph_on {
-                    colors().accent
-                } else {
-                    colors().faint
-                }),
-                text(label)
-                    .size(14)
-                    .width(Length::Fill)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .on_press(choose(choice))
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(theme::ghost)
-        .into()
-    };
-    let body: Element<'a, Message> = match &p.matches {
+    let series = p.series;
+    let current = view.link.as_ref().and_then(|l| l.remote_id);
+    let close = button(icon(icon::CLOSE, 16.0))
+        .on_press(Message::LinkLater(series))
+        .padding(8)
+        .style(theme::round_icon(false));
+    let head = row![
+        column![
+            text("Which AniList entry is this?")
+                .font(theme::HEAVY)
+                .size(26),
+            text(format!(
+                "Your progress in {} goes to the one you pick.",
+                view.series.title
+            ))
+            .size(14)
+            .color(colors().muted),
+        ]
+        .spacing(6)
+        .width(Length::Fill),
+        close,
+    ]
+    .align_y(Alignment::Start);
+    let found: Element<'a, Message> = match &p.matches {
         None => text("Searching AniList…")
-            .size(13)
+            .size(14)
             .color(colors().muted)
             .into(),
-        Some(Err(e)) => text(e.as_str()).size(13).color(colors().danger).into(),
+        Some(Err(e)) => text(e.as_str()).size(14).color(colors().danger).into(),
+        Some(Ok(matches)) if matches.is_empty() => {
+            text(format!("AniList has nothing called \"{}\".", p.title))
+                .size(14)
+                .color(colors().muted)
+                .into()
+        }
         Some(Ok(matches)) => {
-            let current = link.and_then(|l| l.remote_id);
-            let mut list = Column::new().spacing(2);
-            if matches.is_empty() {
-                list = list.push(
-                    text(format!("AniList has nothing called \"{}\".", p.title))
-                        .size(13)
-                        .color(colors().muted),
-                );
-            }
-            for m in matches {
-                list = list.push(choice(
+            let posters = matches.iter().enumerate().map(|(i, m)| {
+                poster_card(
+                    m,
+                    p.posters.get(&m.id),
+                    i == p.selected,
                     current == Some(m.id),
-                    match_line(m),
-                    Choice::Link(m.clone()),
-                ));
-            }
-            let untracked = link.is_some_and(|l| l.remote_id.is_none());
-            list.push(choice(
-                untracked,
-                "Don't track it".into(),
-                Choice::DontTrack,
+                    series,
+                )
+            });
+            scrollable(Row::with_children(posters).spacing(14).padding(Padding {
+                bottom: 14.0,
+                ..Padding::ZERO
+            }))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
             ))
+            .style(theme::scroll)
             .into()
         }
     };
-    container(body)
-        .padding(Padding {
-            bottom: 12.0,
-            ..Padding::ZERO
+    let untracked = view.link.as_ref().is_some_and(|l| l.remote_id.is_none());
+    let dont = button(
+        text(if untracked {
+            "Not tracked"
+        } else {
+            "Don't track it"
         })
+        .font(theme::SEMI)
+        .size(13),
+    )
+    .on_press(Message::Link(series, Choice::DontTrack))
+    .padding([8, 14])
+    .style(theme::ghost);
+    let later = button(
+        text(if view.link.is_some() {
+            "Cancel"
+        } else {
+            "Not now"
+        })
+        .font(theme::SEMI)
+        .size(13),
+    )
+    .on_press(Message::LinkLater(series))
+    .padding([8, 18])
+    .style(theme::secondary);
+    let keys = text("← → to choose, Enter to pick")
+        .size(12)
+        .color(colors().faint);
+    let foot = row![dont, keys, space().width(Length::Fill), later]
+        .spacing(16)
+        .align_y(Alignment::Center);
+    let card = container(column![head, found, foot].spacing(24))
+        .padding(30)
+        .max_width(980)
+        .style(theme::floating);
+    let scrim = container(opaque(card))
+        .center(Length::Fill)
+        .padding(32)
+        .style(theme::fill(theme::alpha(colors().deep, 0.78), 0.0));
+    stack![screen, opaque(scrim)].into()
+}
+
+const POSTER_WIDTH: f32 = 150.0;
+
+/// One AniList match: its poster, title and kind, outlined while it's the one ← → are on.
+fn poster_card<'a>(
+    m: &'a hon_core::track::Match,
+    poster: Option<&'a image::Handle>,
+    selected: bool,
+    current: bool,
+    series: i64,
+) -> Element<'a, Message> {
+    let height = POSTER_WIDTH * COVER_RATIO;
+    let art: Element<'a, Message> = match poster {
+        Some(handle) => image(handle.clone())
+            .width(POSTER_WIDTH)
+            .height(height)
+            .content_fit(ContentFit::Cover)
+            .border_radius(8.0)
+            .into(),
+        None => container(space())
+            .width(POSTER_WIDTH)
+            .height(height)
+            .style(theme::fill(theme::alpha(colors().text, 0.06), 8.0))
+            .into(),
+    };
+    let art: Element<'a, Message> = if current {
+        stack![
+            art,
+            container(
+                container(icon(icon::CIRCLE_CHECK, 16.0).color(colors().on_accent))
+                    .padding(5)
+                    .style(theme::fill(colors().accent, 100.0))
+            )
+            .padding(8)
+            .align_right(Length::Fill)
+        ]
+        .into()
+    } else {
+        art
+    };
+    let mut kind = Vec::new();
+    if let Some(format) = &m.format {
+        kind.push(format.to_lowercase().replace('_', "-"));
+    }
+    if let Some(year) = m.year {
+        kind.push(year.to_string());
+    }
+    if let Some(chapters) = m.chapters {
+        kind.push(format!("{chapters} ch"));
+    }
+    let label = column![
+        text(m.title.as_str())
+            .font(theme::BOLD)
+            .size(14)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        text(kind.join(" · ")).size(12).color(colors().muted),
+    ]
+    .spacing(4)
+    .width(POSTER_WIDTH);
+    button(column![art, label].spacing(10))
+        .on_press(Message::Link(series, Choice::Link(m.clone())))
+        .padding(8)
+        .style(theme::choice(selected))
         .into()
 }
 
