@@ -1,5 +1,6 @@
 //! Preferences, kept in `gui.json` next to hon's database: how the reader shows pages, how
-//! the library is sorted and shown, which series are favorites, and bookmarked pages.
+//! the library is sorted and shown, which series are favorites, bookmarked pages, and how hon
+//! looks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::look::Look;
+use crate::theme::source::Source;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -194,6 +196,25 @@ pub struct Prefs {
     pub active_tab: Option<usize>,
     /// Starting hon-gui again, or opening a file with it, goes to the window already open.
     pub one_window: bool,
+    /// Where hon's colors come from.
+    pub theme: Source,
+    /// Each series brings its cover's color to its page and the reader.
+    pub cover_colors: bool,
+    /// Liquid Glass behind the sidebar, on macOS.
+    pub glass: bool,
+    /// The welcome version last finished; 0 shows it. A `gui.json` from before it existed
+    /// counts as finished, since whoever wrote it has set hon up already.
+    #[serde(default = "welcomed")]
+    pub onboarded: u32,
+    /// The welcome step to come back to, when hon was closed partway through it.
+    pub welcome_step: u8,
+}
+
+/// Bumped when the welcome gains a step everyone should see.
+pub const WELCOME: u32 = 1;
+
+fn welcomed() -> u32 {
+    WELCOME
 }
 
 /// A tab as it's saved: its series, and whether the reader was open in it.
@@ -216,6 +237,11 @@ impl Default for Prefs {
             open_tabs: Vec::new(),
             active_tab: None,
             one_window: true,
+            theme: Source::default(),
+            cover_colors: true,
+            glass: cfg!(target_os = "macos"),
+            onboarded: 0,
+            welcome_step: 0,
         }
     }
 }
@@ -274,6 +300,9 @@ mod tests {
             reading: true,
         }];
         changed.active_tab = Some(0);
+        changed.theme = Source::Base16("/schemes/gruvbox.yaml".into());
+        changed.cover_colors = false;
+        changed.welcome_step = 3;
         changed.bookmarks.insert(
             7,
             vec![Bookmark {
@@ -296,6 +325,15 @@ mod tests {
         assert_eq!(partial.view, View::List);
         assert!(partial.covers);
         assert!(partial.tabs, "tabs are on unless turned off");
+        assert_eq!(
+            partial.onboarded, WELCOME,
+            "a gui.json from before means set up already"
+        );
+        assert_eq!(
+            Prefs::default().onboarded,
+            0,
+            "a first start shows the welcome"
+        );
     }
 
     #[test]

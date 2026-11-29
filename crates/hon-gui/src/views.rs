@@ -17,7 +17,7 @@ use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 
 use crate::covers::Cover;
 use crate::settings::{Backdrop, Fit, Mode, Sort, View};
-use crate::theme::{self, colors, icon};
+use crate::theme::{self, Palette, colors, icon};
 use crate::{App, Folder, Item, LocalItem, Message, Pref, SEARCH_INPUT, Screen, SeriesView, Shelf};
 
 /// A source in the series' source picker.
@@ -141,16 +141,46 @@ pub fn tip<'a>(
     .into()
 }
 
+/// A series about to be read: its cover on the reader's backdrop while the sources say
+/// which chapters there are, in place of the chapter list it would flash past.
+pub fn opening<'a>(app: &'a App, tab: &'a crate::Tab) -> Element<'a, Message> {
+    let c = colors();
+    let title = &tab.series.series.title;
+    let back = button(text("Show chapters").font(theme::SEMI).size(13))
+        .on_press(Message::ShowChapters)
+        .padding([7, 14])
+        .style(theme::ghost);
+    container(
+        column![
+            container(cover(app, title, 132.0.into(), 188.0.into(), 40.0, 10.0))
+                .style(theme::shadow(10.0)),
+            text(title.as_str())
+                .font(theme::HEAVY)
+                .size(22)
+                .align_x(Alignment::Center),
+            text("Finding the chapter on your sources…")
+                .size(14)
+                .color(c.muted),
+            back,
+        ]
+        .spacing(14)
+        .max_width(520)
+        .align_x(Alignment::Center),
+    )
+    .center(Length::Fill)
+    .style(theme::opaque)
+    .into()
+}
+
 /// The sidebar and top bar around a screen.
 pub fn shell<'a>(app: &'a App, main: Element<'a, Message>) -> Element<'a, Message> {
-    if theme::glass().is_some() {
-        let main = container(main)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(theme::opaque);
-        return row![sidebar(app), column![topbar(app), main]].into();
-    }
-    row![sidebar(app), column![topbar(app), main]].into()
+    // Over glass only the sidebar shows it: the top bar sits on the page, as in Finder, so
+    // the page doesn't start below a band of another color.
+    let page = container(column![topbar(app), main])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::opaque);
+    row![sidebar(app), page].into()
 }
 
 /// The tabs along the window's top: the library, then each open series.
@@ -191,12 +221,16 @@ pub fn tab_strip(app: &App) -> Element<'_, Message> {
         let body = button(
             row![
                 cover(app, title, 14.0.into(), 20.0.into(), 8.0, 3.0),
-                text(label)
-                    .font(theme::SEMI)
-                    .size(13)
-                    .color(if on { colors().text } else { colors().muted })
-                    .wrapping(text::Wrapping::None)
-                    .width(Length::Fill),
+                // Clipped, so a long title stops short of the close button.
+                container(
+                    text(label)
+                        .font(theme::SEMI)
+                        .size(13)
+                        .color(if on { colors().text } else { colors().muted })
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
                 close,
             ]
             .spacing(8)
@@ -1753,6 +1787,7 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
 pub enum Pane {
     #[default]
     Reading,
+    Appearance,
     Library,
     Window,
     Terminal,
@@ -1761,8 +1796,9 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 6] = [
+    pub const ALL: [Pane; 7] = [
         Pane::Reading,
+        Pane::Appearance,
         Pane::Library,
         Pane::Window,
         Pane::Terminal,
@@ -1773,6 +1809,7 @@ impl Pane {
     fn name(self) -> &'static str {
         match self {
             Pane::Reading => "Reading",
+            Pane::Appearance => "Appearance",
             Pane::Library => "Library",
             Pane::Window => "Window",
             Pane::Terminal => "Terminal app",
@@ -1784,6 +1821,7 @@ impl Pane {
     fn glyph(self) -> char {
         match self {
             Pane::Reading => icon::BOOK,
+            Pane::Appearance => icon::PALETTE,
             Pane::Library => icon::LIBRARY,
             Pane::Window => icon::APP_WINDOW,
             Pane::Terminal => icon::TERMINAL,
@@ -1795,6 +1833,7 @@ impl Pane {
     fn summary(self) -> &'static str {
         match self {
             Pane::Reading => "How chapters show when you open them.",
+            Pane::Appearance => "hon's colours, or your desktop's theme.",
             Pane::Library => "Where comics are read from, and where downloads go.",
             Pane::Window => "Tabs, and what happens when hon is opened again.",
             Pane::Terminal => "Saved to config.toml, which hon in the terminal reads.",
@@ -1830,6 +1869,7 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
     }
     let body = match current {
         Pane::Reading => reading_settings(app),
+        Pane::Appearance => appearance_settings(app),
         Pane::Library => library_settings(app),
         Pane::Window => window_settings(app),
         Pane::Terminal => terminal_settings(app),
@@ -1856,7 +1896,7 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
 }
 
 /// A setting: its name, and a line of help when there's one, with `control` at the end.
-fn setting<'a>(
+pub(crate) fn setting<'a>(
     name: &'a str,
     help: impl text::IntoFragment<'a>,
     control: impl Into<Element<'a, Message>>,
@@ -1907,7 +1947,7 @@ fn group<'a>(title: Option<&'a str>, rows: Vec<Element<'a, Message>>) -> Element
     }
 }
 
-fn switch<'a>(on: bool, change: impl Fn(bool) -> Message + 'a) -> Element<'a, Message> {
+pub(crate) fn switch<'a>(on: bool, change: impl Fn(bool) -> Message + 'a) -> Element<'a, Message> {
     toggler(on)
         .on_toggle(change)
         .size(22)
@@ -1998,6 +2038,180 @@ fn reading_settings(app: &App) -> Vec<Element<'_, Message>> {
         .padding([0, 4])
         .into(),
     ]
+}
+
+fn appearance_settings(app: &App) -> Vec<Element<'_, Message>> {
+    let c = colors();
+    let mut out = vec![
+        look_cards(app, true),
+        crate::welcome::preview(),
+        look_switches(app),
+    ];
+    if let Err(e) = &app.theme_status {
+        out.push(
+            row![
+                icon(icon::ALERT, 14.0).color(c.danger),
+                text(format!("Showing hon's own colours: {e}"))
+                    .size(13)
+                    .color(c.muted)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .padding([0, 4])
+            .into(),
+        );
+    }
+    if let Some(places) = &app.places {
+        out.push(
+            row![
+                icon(icon::INFO, 14.0).color(c.faint),
+                text(format!(
+                    "Your own colours go in {}. matugen, wallust, tinty and Stylix can write it \
+                     from the templates in hon's contrib/themes.",
+                    hon::config::collapse_home(&places.hon_config.join("theme.toml"))
+                ))
+                .size(13)
+                .color(c.faint)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(10)
+            .padding([0, 4])
+            .into(),
+        );
+    }
+    out
+}
+
+/// A look's colors in small: its sidebar, two lines of text, the accent and a card.
+fn swatch<'a>(p: Palette) -> Element<'a, Message> {
+    let block = |c: Color, w: Length, h: Length, r: f32| {
+        container(space())
+            .width(w)
+            .height(h)
+            .style(theme::fill(c, r))
+    };
+    container(row![
+        block(p.deep, Length::Fixed(20.0), Length::Fill, 0.0),
+        column![
+            block(p.text, Length::Fixed(52.0), Length::Fixed(6.0), 3.0),
+            block(p.muted, Length::Fixed(74.0), Length::Fixed(5.0), 2.5),
+            space().height(Length::Fill),
+            row![
+                block(p.accent, Length::Fixed(34.0), Length::Fixed(13.0), 6.5),
+                block(p.surface, Length::Fixed(24.0), Length::Fixed(13.0), 6.5),
+            ]
+            .spacing(5),
+        ]
+        .spacing(6)
+        .padding(10),
+    ])
+    .height(74)
+    .width(Length::Fill)
+    .clip(true)
+    .style(move |_: &iced::Theme| container::Style {
+        background: Some(p.bg.into()),
+        border: iced::Border {
+            color: p.line,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// The looks to pick from, three to a row. `marked` outlines the one in use; the welcome
+/// leaves it off until one's been picked.
+pub(crate) fn look_cards(app: &App, marked: bool) -> Element<'_, Message> {
+    let c = colors();
+    let mut cards: Vec<Element<'_, Message>> = Vec::new();
+    for choice in &app.themes {
+        let (swatch, label, label_color) = match &choice.read {
+            Ok(loaded) => (
+                swatch(loaded.palette),
+                choice
+                    .source
+                    .blurb()
+                    .map_or_else(|| loaded.label.clone(), str::to_string),
+                c.faint,
+            ),
+            Err(e) => (swatch(Palette::DARK), e.clone(), c.danger),
+        };
+        let on = marked && app.prefs.theme == choice.source;
+        cards.push(
+            button(
+                column![
+                    swatch,
+                    text(choice.source.name()).font(theme::BOLD).size(14),
+                    text(label)
+                        .size(12)
+                        .color(label_color)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(6),
+            )
+            .on_press_maybe(
+                choice
+                    .read
+                    .is_ok()
+                    .then(|| Message::Theme(choice.source.clone())),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::choice(on))
+            .into(),
+        );
+    }
+    cards.push(
+        button(
+            column![
+                container(icon(icon::FOLDER, 20.0).color(c.muted))
+                    .center_x(Length::Fill)
+                    .center_y(74),
+                text("base16 scheme").font(theme::BOLD).size(14),
+                text("Pick a .yaml file").size(12).color(c.faint),
+            ]
+            .spacing(6),
+        )
+        .on_press(Message::PickScheme)
+        .padding(10)
+        .width(Length::Fill)
+        .style(theme::choice(false))
+        .into(),
+    );
+    let mut grid = Column::new().spacing(12);
+    let mut cards = cards.into_iter().peekable();
+    while cards.peek().is_some() {
+        let mut line = Row::new().spacing(12);
+        for _ in 0..3 {
+            line = line.push(match cards.next() {
+                Some(card) => card,
+                None => space().width(Length::Fill).into(),
+            });
+        }
+        grid = grid.push(line);
+    }
+    grid.into()
+}
+
+/// Series colours, and glass on macOS.
+pub(crate) fn look_switches(app: &App) -> Element<'_, Message> {
+    let mut rows = vec![setting(
+        "Series colours from covers",
+        "Each series brings its cover's colour to its page and the reader.",
+        switch(app.prefs.cover_colors, |on| {
+            Message::Pref(Pref::CoverColors(on))
+        }),
+    )];
+    if cfg!(target_os = "macos") {
+        rows.push(setting(
+            "Glass behind the sidebar",
+            "The desktop shows through the sidebar and the top bar, blurred.",
+            switch(app.prefs.glass, |on| Message::Pref(Pref::Glass(on))),
+        ));
+    }
+    group(None, rows)
 }
 
 /// Where comics are read from and downloads go: `library` and the download keys of
@@ -2243,6 +2457,14 @@ fn about_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>> {
                 setting("Sources", installed, manage),
                 setting("AniList", tracking, space()),
                 setting("Your data", data, space()),
+                setting(
+                    "Setup",
+                    "Go through the welcome again: look, reading, folders and sources.",
+                    button(text("Run setup").font(theme::SEMI).size(13))
+                        .on_press(Message::RunWelcome)
+                        .padding([8, 16])
+                        .style(theme::secondary),
+                ),
             ],
         ),
         row![

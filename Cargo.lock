@@ -2422,6 +2422,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "dirs",
  "futures",
  "hon",
  "hon-core",
@@ -2430,6 +2431,7 @@ dependencies = [
  "image",
  "jiff",
  "minisign",
+ "mundy",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2441,6 +2443,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]

@@ -17,6 +17,7 @@ mod strip;
 mod theme;
 mod views;
 mod watch;
+mod welcome;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -41,6 +42,10 @@ use tokio::runtime::Handle;
 use crate::covers::{Cover, Covers, Trend};
 use crate::reader::{Opening, Reader};
 use crate::settings::{Backdrop, Fit, Mode, OpenTab, Prefs, Sort, View};
+use crate::theme::source::{Choice, Loaded, Places, Source as Look};
+use crate::theme::watch::Desktop;
+use crate::welcome::Welcome;
+use crate::welcome::gate::{self, Decision, Evidence};
 
 const WINDOW: Size = Size::new(1180.0, 900.0);
 const SEARCH_INPUT: &str = "search";
@@ -89,7 +94,9 @@ fn main() -> iced::Result {
     .default_font(theme::BODY)
     .theme(App::theme)
     .style(|_, _| iced::theme::Style {
-        background_color: if theme::glass().is_some() {
+        // See-through where glass shows; the window always is on macOS, so glass can be
+        // turned on and off while hon runs.
+        background_color: if theme::glass() {
             iced::Color::TRANSPARENT
         } else {
             theme::colors().bg
@@ -107,21 +114,24 @@ fn main() -> iced::Result {
     result
 }
 
-/// Puts Liquid Glass (or the older frosted view) behind the window's see-through parts.
-fn glass() -> Task<Message> {
+/// Puts Liquid Glass (or the older frosted view) behind the window's see-through parts, or
+/// takes it out, and matches the window's own light or dark look to the palette.
+fn glass(on: bool, light: bool) -> Task<Message> {
     #[cfg(target_os = "macos")]
-    if let Some(kind) = theme::glass() {
-        return window::oldest()
-            .and_then(move |id| {
-                window::run(id, move |w| {
-                    if let Err(e) = glass::apply(w, kind) {
-                        eprintln!("warning: no glass: {e}");
-                    }
-                })
+    return window::oldest()
+        .and_then(move |id| {
+            window::run(id, move |w| {
+                if let Err(e) = glass::apply(w, on, light) {
+                    eprintln!("warning: no glass: {e}");
+                }
             })
-            .discard();
+        })
+        .discard();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (on, light);
+        Task::none()
     }
-    Task::none()
 }
 
 /// The window: content runs under a hidden title bar on macOS, as media apps do.
@@ -142,7 +152,7 @@ fn window_settings() -> window::Settings {
             application_id: "hon-gui".into(),
             ..Default::default()
         },
-        transparent: theme::glass().is_some(),
+        transparent: cfg!(target_os = "macos"),
         ..window::Settings::default()
     }
 }
@@ -164,6 +174,9 @@ pub struct Launch {
     paths: Vec<PathBuf>,
     /// Counted from 0; `--page` counts from 1.
     page: Option<u32>,
+    /// `--welcome`: show the welcome, even when hon is set up.
+    #[serde(default)]
+    welcome: bool,
 }
 
 impl Launch {
@@ -174,6 +187,7 @@ impl Launch {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--read" => launch.read = true,
+                "--welcome" => launch.welcome = true,
                 "--chapter" => launch.chapter = args.next(),
                 "--page" => {
                     launch.page = args
@@ -336,12 +350,30 @@ pub enum Pref {
     View(View),
     Tabs(bool),
     OneWindow(bool),
+    CoverColors(bool),
+    Glass(bool),
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Nav(Screen),
     Pref(Pref),
+    /// A look picked in the settings or the welcome.
+    Theme(Look),
+    /// The look's files changed and were read again.
+    ThemeRead(Result<Loaded, String>),
+    /// The desktop's light or dark mode, or its accent, changed.
+    Desktop(Desktop),
+    PickScheme,
+    PickedScheme(Option<PathBuf>),
+    Welcome(welcome::Msg),
+    WelcomeDone,
+    /// For controls that only show what they'd look like, as in the welcome's preview.
+    Ignore,
+    /// Stops waiting to read the series shown, and shows its chapters.
+    ShowChapters,
+    /// Goes through the welcome again, from Settings.
+    RunWelcome,
     ToggleFavorite(i64),
     UnreadOnly(bool),
     Help,
@@ -426,6 +458,15 @@ pub struct App {
     cover_cache: HashMap<String, Option<Cover>>,
     settings_store: Option<settings::Store>,
     prefs: Prefs,
+    /// Where themes are looked for; `None` when hon's paths couldn't be found.
+    places: Option<Places>,
+    /// The looks to pick from, each as it reads now.
+    themes: Vec<Choice>,
+    /// What the look in use came from, or why it couldn't be read.
+    theme_status: Result<String, String>,
+    desktop: Desktop,
+    /// Showing the welcome, at this step.
+    welcome: Option<Welcome>,
     screen: Screen,
     settings_pane: views::Pane,
     /// Showing the keyboard shortcuts.
@@ -467,6 +508,9 @@ pub struct Tab {
     resume: bool,
     /// The chapter to read once the chapters are known, instead of where reading left off.
     open_at: Option<ChapterNo>,
+    /// Asked to read, and waiting for the sources to say which chapters there are: shows
+    /// the reader coming instead of the chapter list it would flash past.
+    pub opening: bool,
 }
 
 pub struct SeriesView {
@@ -679,6 +723,25 @@ impl App {
             .and_then(|c| c.viewer.clone())
             .unwrap_or_default();
         let prefs = store.as_ref().map(|s| s.load()).unwrap_or_default();
+        let places = paths
+            .as_ref()
+            .and_then(|p| p.config_file.parent())
+            .map(|dir| Places::detect(dir.to_path_buf()));
+        let evidence = Evidence {
+            onboarded: prefs.onboarded,
+            library: ctx
+                .as_ref()
+                .is_ok_and(|c| c.db.library().is_ok_and(|l| !l.is_empty())),
+            folders: config.as_ref().is_some_and(|c| !c.library.is_empty()),
+            sources: sources
+                .iter()
+                .any(|s| s.id().slug() != hon_core::local::SLUG),
+            opening: !launch.is_empty(),
+            asked: launch.welcome,
+        };
+        let decision = gate::decide(evidence, settings::WELCOME);
+        let welcome = (decision == Decision::Welcome)
+            .then(|| Welcome::at(welcome::Step::from_index(prefs.welcome_step)));
         let mut app = App {
             rt,
             ctx,
@@ -695,6 +758,11 @@ impl App {
             cover_cache: HashMap::new(),
             settings_store: store,
             prefs,
+            places,
+            themes: Vec::new(),
+            theme_status: Ok(String::new()),
+            desktop: Desktop::default(),
+            welcome,
             screen: Screen::Home,
             settings_pane: views::Pane::default(),
             help: false,
@@ -715,8 +783,18 @@ impl App {
             read_at: None,
             newest_first: true,
         };
+        if app.welcome.is_some()
+            && let (Some(page), Ok(ctx)) = (&mut app.sources_page, &app.ctx)
+        {
+            page.refresh(&ctx.db);
+        }
+        if decision == Decision::SetUp {
+            app.prefs.onboarded = settings::WELCOME;
+            app.save_prefs();
+        }
+        app.desktop = theme::watch::desktop_now();
         let mut tasks = vec![
-            glass(),
+            app.apply_theme(),
             app.refresh_library(),
             app.load_trending(),
             app.rescan(),
@@ -732,6 +810,57 @@ impl App {
 
     fn theme(&self) -> Theme {
         theme::theme()
+    }
+
+    /// Whether the look in use is the desktop's light or dark mode and accent.
+    fn uses_desktop(&self) -> bool {
+        self.places
+            .as_ref()
+            .is_some_and(|p| self.prefs.theme.resolve(p) == Look::Desktop)
+    }
+
+    /// Reads the look chosen and draws with it; when it can't be read, hon's own colours
+    /// stay and the settings say why.
+    fn apply_theme(&mut self) -> Task<Message> {
+        let read = match &self.places {
+            Some(places) => self.prefs.theme.read(places, &self.desktop),
+            None => Look::default().read(&Places::detect(PathBuf::new()), &self.desktop),
+        };
+        self.show_theme(read)
+    }
+
+    fn show_theme(&mut self, read: Result<Loaded, String>) -> Task<Message> {
+        let palette = match read {
+            Ok(loaded) => {
+                self.theme_status = Ok(loaded.label);
+                loaded.palette
+            }
+            Err(e) => {
+                self.theme_status = Err(e);
+                Look::default()
+                    .load(&Places::detect(PathBuf::new()))
+                    .map(|l| l.palette)
+                    .unwrap_or(theme::Palette::DARK)
+            }
+        };
+        theme::set(palette, self.prefs.cover_colors);
+        let glass_on = cfg!(target_os = "macos") && self.prefs.glass;
+        theme::set_glass(glass_on);
+        self.refresh_themes();
+        // A reader open keeps the series' color it opened with; give it the new one.
+        for tab in &mut self.tabs {
+            if let Some(reader) = tab.reader.as_mut() {
+                reader.recolor();
+            }
+        }
+        glass(glass_on, palette.light)
+    }
+
+    /// Reads every look offered again, for the cards' swatches.
+    fn refresh_themes(&mut self) {
+        if let Some(places) = &self.places {
+            self.themes = Choice::all(places, &self.prefs.theme, &self.desktop);
+        }
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -752,6 +881,19 @@ impl App {
             subs.push(Subscription::run_with(local.roots(), watch::changes).map(Message::Watch));
         }
         subs.push(Subscription::run(instance::launches).map(Message::Launched));
+        // Always, so the desktop's card shows its accent even when it isn't the look in use.
+        subs.push(Subscription::run(theme::watch::desktop).map(Message::Desktop));
+        if let Some(places) = &self.places
+            && !self.prefs.theme.watches(places).is_empty()
+        {
+            subs.push(
+                Subscription::run_with(
+                    (self.prefs.theme.clone(), places.clone()),
+                    theme::watch::changes,
+                )
+                .map(Message::ThemeRead),
+            );
+        }
         subs.push(iced::event::listen_with(|event, _, _| match event {
             iced::Event::Window(window::Event::FileDropped(path)) => {
                 Some(Message::OpenPath(path, None))
@@ -982,6 +1124,10 @@ impl App {
         self.settings_pane
     }
 
+    fn welcome_step(&self) -> Option<welcome::Step> {
+        self.welcome.as_ref().map(|w| w.step)
+    }
+
     /// Installed plugin sources, leaving out Local.
     pub fn plugin_sources(&self) -> Vec<&Arc<dyn Source>> {
         self.sources
@@ -1022,6 +1168,8 @@ impl App {
                     Pref::Sort(sort) => self.prefs.sort = sort,
                     Pref::View(view) => self.prefs.view = view,
                     Pref::OneWindow(on) => self.prefs.one_window = on,
+                    Pref::CoverColors(on) => self.prefs.cover_colors = on,
+                    Pref::Glass(on) => self.prefs.glass = on,
                     Pref::Tabs(on) => {
                         self.prefs.tabs = on;
                         // Without tabs only the one shown stays open.
@@ -1033,9 +1181,97 @@ impl App {
                         }
                     }
                 }
+                if let Some(w) = &mut self.welcome {
+                    match change {
+                        Pref::Mode(_) => w.picked_mode = true,
+                        Pref::RightToLeft(_) => w.picked_order = true,
+                        _ => {}
+                    }
+                }
                 self.save_prefs();
+                if matches!(change, Pref::CoverColors(_) | Pref::Glass(_)) {
+                    return self.apply_theme();
+                }
                 if matches!(change, Pref::Covers(true)) {
                     return Task::batch([self.refresh_library(), self.load_trending()]);
+                }
+                Task::none()
+            }
+            Message::Theme(look) => {
+                self.prefs.theme = look;
+                if let Some(w) = &mut self.welcome {
+                    w.looked = true;
+                }
+                self.save_prefs();
+                self.apply_theme()
+            }
+            Message::ThemeRead(read) => self.show_theme(read),
+            Message::Desktop(desktop) => {
+                if desktop == self.desktop {
+                    return Task::none();
+                }
+                self.desktop = desktop;
+                if self.uses_desktop() {
+                    return self.apply_theme();
+                }
+                self.refresh_themes();
+                Task::none()
+            }
+            Message::PickScheme => {
+                let pick = rfd::AsyncFileDialog::new()
+                    .set_title("Pick a base16 scheme")
+                    .add_filter("base16 scheme", &["yaml", "yml"])
+                    .pick_file();
+                Task::perform(pick, |picked| {
+                    Message::PickedScheme(picked.map(|f| f.path().to_path_buf()))
+                })
+            }
+            Message::PickedScheme(None) => Task::none(),
+            Message::PickedScheme(Some(path)) => self.update(Message::Theme(Look::Base16(path))),
+            Message::Welcome(msg) => {
+                let Some(w) = &mut self.welcome else {
+                    return Task::none();
+                };
+                w.update(msg);
+                if w.step == welcome::Step::Sources
+                    && let Some(page) = &mut self.sources_page
+                {
+                    page.refresh(&ctx.db);
+                }
+                self.prefs.welcome_step = self.welcome.as_ref().map_or(0, |w| w.step.index());
+                self.save_prefs();
+                Task::none()
+            }
+            Message::WelcomeDone => {
+                self.prefs.onboarded = settings::WELCOME;
+                self.prefs.welcome_step = 0;
+                let saved = match &self.settings_store {
+                    Some(store) => store.save(&self.prefs),
+                    None => Ok(()),
+                };
+                if let Err(e) = saved {
+                    self.notes
+                        .push(format!("Couldn't save that hon is set up: {e:#}"));
+                    return Task::none();
+                }
+                self.welcome = None;
+                self.screen = if self.library_folders().is_empty() {
+                    Screen::Home
+                } else {
+                    Screen::Library(Shelf::All)
+                };
+                Task::none()
+            }
+            Message::Ignore => Task::none(),
+            Message::RunWelcome => {
+                self.help = false;
+                self.welcome = Some(Welcome::at(welcome::Step::Hello));
+                Task::none()
+            }
+            Message::ShowChapters => {
+                if let Some(tab) = self.tab_mut() {
+                    tab.opening = false;
+                    tab.resume = false;
                 }
                 Task::none()
             }
@@ -1176,7 +1412,10 @@ impl App {
                             return self.continue_in(i);
                         }
                     }
-                    Err(e) => view.failed = Some(e),
+                    Err(e) => {
+                        view.failed = Some(e);
+                        self.tabs[i].opening = false;
+                    }
                 }
                 Task::none()
             }
@@ -1548,6 +1787,7 @@ impl App {
             return Task::none();
         };
         t.resume = false;
+        t.opening = false;
         let at = match t.open_at.take() {
             Some(n) => match t.series.chapters().iter().position(|c| c.number == n) {
                 Some(index) => Some((index, t.series.page_in(n))),
@@ -1632,6 +1872,7 @@ impl App {
             if tab.series.group.is_none() && at.is_some_and(|n| !tab.series.downloaded(n)) {
                 // The chapters aren't known yet; the look-up underway opens it.
                 tab.resume = true;
+                tab.opening = true;
                 return shown;
             }
             return Task::batch([shown, self.continue_in(i)]);
@@ -1656,6 +1897,7 @@ impl App {
         let i = self.show(view);
         if now.is_none() {
             self.tabs[i].open_at = at;
+            self.tabs[i].opening = read;
         }
         let mut tasks = vec![
             self.want_covers(vec![(title.clone(), Some(id))]),
@@ -1764,6 +2006,7 @@ impl App {
             more: false,
             resume: false,
             open_at: None,
+            opening: false,
         });
         let i = self.tabs.len() - 1;
         self.active = Some(i);
@@ -1860,6 +2103,7 @@ impl App {
                 more: false,
                 resume: open.reading,
                 open_at: None,
+                opening: false,
             });
             if active == Some(i) {
                 self.active = Some(self.tabs.len() - 1);
@@ -1877,6 +2121,11 @@ impl App {
         }
         if let Some(tab) = self.tab_mut() {
             let id = tab.id;
+            if tab.reader.is_none() && (tab.opening || tab.resume) {
+                tab.opening = false;
+                tab.resume = false;
+                return Task::none();
+            }
             if let Some(task) = tab.reader.as_mut().and_then(Reader::escape) {
                 return task.map(move |m| Message::Reader(id, m));
             }
@@ -1904,6 +2153,15 @@ impl App {
         let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
             return Task::none();
         };
+        if self.welcome.is_some() {
+            return match key.as_ref() {
+                Key::Named(Named::Enter) if self.welcome_step() != Some(welcome::Step::Done) => {
+                    self.update(Message::Welcome(welcome::Msg::Next))
+                }
+                Key::Named(Named::Escape) => self.update(Message::Welcome(welcome::Msg::Back)),
+                _ => Task::none(),
+            };
+        }
         if let Key::Named(Named::Escape) = key.as_ref() {
             return self.back(ctx);
         }
@@ -2022,10 +2280,18 @@ impl App {
             Ok(ctx) => ctx,
             Err(e) => return views::failed_to_start(e),
         };
+        if let Some(w) = &self.welcome {
+            return views::with_notes(welcome::view(self, w), &self.notes);
+        }
         let reading = self.tab().and_then(|t| Some((t.id, t.reader.as_ref()?)));
-        let screen = if let Some((id, reader)) = reading {
+        let opening = self
+            .tab()
+            .filter(|t| t.reader.is_none() && (t.opening || t.resume) && t.series.failed.is_none());
+        let screen = if let Some(tab) = opening {
+            views::opening(self, tab)
+        } else if let Some((id, reader)) = reading {
             let view = reader.view().map(move |m| Message::Reader(id, m));
-            if theme::glass().is_some() {
+            if theme::glass() {
                 iced::widget::container(view).style(theme::opaque).into()
             } else {
                 view

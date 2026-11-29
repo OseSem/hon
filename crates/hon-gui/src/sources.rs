@@ -381,7 +381,39 @@ impl Page {
         )
     }
 
+    pub fn repo_count(&self) -> usize {
+        self.repos.len()
+    }
+
+    /// Adding a repo, with what came of it and the repos added: for the welcome.
+    pub fn add_form(&self) -> Element<'_, Msg> {
+        let mut col = column![self.repo_form()].spacing(14);
+        if let Some(status) = self.status() {
+            col = col.push(status);
+        }
+        let mut list = Column::new().spacing(2);
+        for repo in &self.repos {
+            list = list.push(self.repo_row(repo));
+        }
+        col.push(list).into()
+    }
+
     fn repos_section(&self) -> Element<'_, Msg> {
+        let form = self.repo_form();
+        let mut list = Column::new().spacing(2);
+        for repo in &self.repos {
+            list = list.push(self.repo_row(repo));
+        }
+        let mut body = column![form].spacing(16);
+        if self.repos.is_empty() {
+            body = body.push(text("No repos yet.").size(13).color(colors().muted));
+        } else {
+            body = body.push(list);
+        }
+        section("Repos", body.into())
+    }
+
+    fn repo_form(&self) -> Element<'_, Msg> {
         let input = text_input(
             "Repo address: an https URL, a folder, or a git URL",
             &self.location,
@@ -441,18 +473,7 @@ impl Page {
             .color(colors().faint),
         ]
         .spacing(10);
-
-        let mut list = Column::new().spacing(2);
-        for repo in &self.repos {
-            list = list.push(self.repo_row(repo));
-        }
-        let mut body = column![form].spacing(16);
-        if self.repos.is_empty() {
-            body = body.push(text("No repos yet.").size(13).color(colors().muted));
-        } else {
-            body = body.push(list);
-        }
-        section("Repos", body.into())
+        form.into()
     }
 
     fn repo_row<'a>(&'a self, repo: &'a RepoInfo) -> Element<'a, Msg> {

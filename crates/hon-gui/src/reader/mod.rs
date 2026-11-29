@@ -184,6 +184,8 @@ pub struct Reader {
     page: usize,
     window: (f32, f32),
     settings: Settings,
+    /// The series' cover color, which `accent` is made from.
+    cover_color: Option<Color>,
     accent: Color,
     resume_page: u32,
     current: Option<usize>,
@@ -220,6 +222,11 @@ pub struct Opening {
 }
 
 impl Reader {
+    /// Takes the series' color again, for a palette just switched to.
+    pub fn recolor(&mut self) {
+        self.accent = theme::vivid(self.cover_color);
+    }
+
     pub fn open(rt: &Handle, o: Opening) -> (Reader, Task<Msg>) {
         let choices = o
             .chapters
@@ -245,6 +252,7 @@ impl Reader {
             page: 0,
             window: o.window,
             settings: o.settings,
+            cover_color: o.cover_color,
             accent: theme::vivid(o.cover_color),
             resume_page: o.page,
             current: None,

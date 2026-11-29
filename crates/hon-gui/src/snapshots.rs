@@ -200,3 +200,40 @@ fn snapshots() {
     h.send(Message::SettingsPane(crate::views::Pane::Reading));
     h.shot("settings-narrow");
 }
+
+/// Settings → Appearance and the welcome, in hon's looks. Picks looks in the copy's
+/// `gui.json`, and leaves it on Graphite.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn looks() {
+    use crate::theme::source::Source;
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::SettingsPane(crate::views::Pane::Appearance));
+    for (look, name) in [
+        (Source::Graphite, "graphite"),
+        (Source::Dark, "dark"),
+        (Source::Light, "light"),
+    ] {
+        h.send(Message::Theme(look));
+        h.shot(&format!("appearance-{name}"));
+    }
+    h.send(Message::Nav(Screen::Home));
+    h.shot("home-light");
+    h.send(Message::RunWelcome);
+    for step in ["hello", "look", "reading", "library", "sources", "done"] {
+        h.shot(&format!("welcome-{step}-light"));
+        h.app.welcome.as_mut().unwrap().looked = true;
+        h.app.welcome.as_mut().unwrap().picked_mode = true;
+        h.app.welcome.as_mut().unwrap().picked_order = true;
+        h.send(Message::Welcome(crate::welcome::Msg::Next));
+    }
+    h.size = Size::new(940.0, 620.0);
+    h.send(Message::Welcome(crate::welcome::Msg::Back));
+    h.shot("welcome-sources-small");
+    h.send(Message::Theme(Source::Graphite));
+    h.send(Message::WelcomeDone);
+}

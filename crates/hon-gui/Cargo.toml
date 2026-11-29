@@ -15,25 +15,25 @@ publish = false
 [package.metadata.dist]
 dist = false
 
-[features]
-# Spike: Finder's graphite shades instead of hon's near-black.
-finder = []
-
 [dependencies]
 hon.workspace = true
 hon-core.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+dirs.workspace = true
 futures.workspace = true
 iced.workspace = true
 image.workspace = true
 jiff.workspace = true
+# The desktop's light or dark mode and accent color; iced already builds it on Linux.
+mundy = { version = "0.2.3", default-features = false, features = ["async-io", "color-scheme", "accent-color"] }
 notify.workspace = true
 reqwest.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 hon-core = { workspace = true, features = ["test-util"] }
@@ -44,6 +44,6 @@ tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSView", "NSGlassEffectView", "NSVisualEffectView", "NSResponder", "NSWindow"] }
+objc2-app-kit = { version = "0.3", features = ["NSAppearance", "NSView", "NSGlassEffectView", "NSVisualEffectView", "NSResponder", "NSWindow"] }
 objc2-foundation = { version = "0.3", features = ["NSGeometry"] }
 raw-window-handle = "0.6"

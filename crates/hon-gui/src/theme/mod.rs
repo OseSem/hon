@@ -12,7 +12,9 @@ use iced::widget::{
 };
 use iced::{Background, Border, Color, Font, Gradient, Shadow, Theme, Vector, gradient};
 
-mod palette;
+pub(crate) mod palette;
+pub mod source;
+pub mod watch;
 
 pub use palette::{Base, Palette, alpha, derive, hex, mix, on};
 use palette::{from_hsl, hsl};
@@ -107,6 +109,9 @@ pub mod icon {
     pub const TERMINAL: char = '\u{e184}';
     pub const INFO: char = '\u{e0fe}';
     pub const APP_WINDOW: char = '\u{e42a}';
+    pub const PALETTE: char = '\u{e1dc}';
+    pub const ARROW_LEFT: char = '\u{e04c}';
+    pub const ARROW_RIGHT: char = '\u{e04d}';
 }
 
 pub fn icon<'a>(glyph: char, size: f32) -> Text<'a> {
@@ -375,6 +380,27 @@ pub fn card(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A choice shown as a card: outlined in the accent when it's the one picked.
+pub fn choice(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let c = colors();
+        let background = match status {
+            button::Status::Hovered | button::Status::Pressed => mix(c.surface, c.text, 0.05),
+            _ => c.surface,
+        };
+        let border = if on {
+            Border {
+                color: c.accent,
+                width: 2.0,
+                radius: Radius::from(14.0),
+            }
+        } else {
+            outline(c.line, 14.0)
+        };
+        plain(Some(background), c.text, border)
+    }
+}
+
 /// A wide card on a surface, as the continue-reading cards are.
 pub fn tile(_: &Theme, status: button::Status) -> button::Style {
     match status {
@@ -435,7 +461,7 @@ pub fn search(_: &Theme, status: text_input::Status) -> text_input::Style {
             (alpha(colors().text, 0.12), alpha(colors().text, 0.5))
         }
         text_input::Status::Hovered => (alpha(colors().text, 0.12), Color::TRANSPARENT),
-        _ if glass().is_some() => (alpha(colors().text, 0.08), alpha(colors().text, 0.1)),
+        _ if glass() => (alpha(colors().text, 0.08), alpha(colors().text, 0.1)),
         _ => (alpha(colors().text, 0.08), Color::TRANSPARENT),
     };
     text_input::Style {
@@ -518,32 +544,24 @@ pub fn fill(c: Color, r: f32) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Spike: `HON_GLASS` = regular | clear | vibrancy | off (default regular on macOS).
-/// `HON_GLASS_TINT` is how much of the dark sidebar colour sits over the glass, 0 to 1.
-pub fn glass() -> Option<&'static str> {
-    static GLASS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    GLASS
-        .get_or_init(|| {
-            if !cfg!(target_os = "macos") {
-                return None;
-            }
-            let v = std::env::var("HON_GLASS").unwrap_or_else(|_| "regular".into());
-            (v != "off").then_some(v)
-        })
-        .as_deref()
+static GLASS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the window shows Liquid Glass where hon paints see-through.
+pub fn glass() -> bool {
+    GLASS.load(Ordering::Relaxed)
 }
 
-pub fn glass_tint() -> f32 {
-    std::env::var("HON_GLASS_TINT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.2)
+pub fn set_glass(on: bool) {
+    GLASS.store(on, Ordering::Relaxed);
 }
+
+/// How much of the sidebar's color sits over the glass.
+const GLASS_TINT: f32 = 0.2;
 
 /// The top bar's buttons: on glass, a faint pill like Finder's toolbar items.
 pub fn bar_icon(theme: &Theme, status: button::Status) -> button::Style {
     let style = round_icon(false)(theme, status);
-    if glass().is_none() || status != button::Status::Active {
+    if !glass() || status != button::Status::Active {
         return style;
     }
     button::Style {
@@ -562,9 +580,10 @@ pub fn opaque(_: &Theme) -> container::Style {
 
 pub fn sidebar(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(match glass() {
-            Some(_) => alpha(colors().deep, glass_tint()).into(),
-            None => colors().deep.into(),
+        background: Some(if glass() {
+            alpha(colors().deep, GLASS_TINT).into()
+        } else {
+            colors().deep.into()
         }),
         ..container::Style::default()
     }
@@ -572,6 +591,11 @@ pub fn sidebar(_: &Theme) -> container::Style {
 
 /// A series' color as a backdrop, for when there's no artwork to show.
 pub fn wash(cover: Option<Color>) -> impl Fn(&Theme) -> container::Style {
+    rounded_wash(cover, 0.0)
+}
+
+/// [`wash`], with rounded corners.
+pub fn rounded_wash(cover: Option<Color>, r: f32) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let c = deep(cover);
         let gradient = gradient::Linear::new(std::f32::consts::FRAC_PI_2 * 0.6)
@@ -579,6 +603,7 @@ pub fn wash(cover: Option<Color>) -> impl Fn(&Theme) -> container::Style {
             .add_stop(1.0, mix(c, Color::WHITE, 0.12));
         container::Style {
             background: Some(Background::Gradient(Gradient::Linear(gradient))),
+            border: round(r),
             ..container::Style::default()
         }
     }

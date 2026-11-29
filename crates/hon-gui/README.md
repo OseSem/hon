@@ -41,6 +41,21 @@ that's already open and exits. The open window listens on a local port. The port
 random token are in `gui.instance` next to `hon.db`, and only your user can read that file.
 The window ignores a handover without the right token.
 
+## First start
+
+The first time hon-gui starts it walks through a look, how you read, library folders and a
+source repo, a step at a time. It's skipped when hon is set up already: series in the
+library, library folders or installed sources. `hon-gui --welcome` shows it again, and so
+does Settings → About → Run setup.
+
+## Looks
+
+Settings → Appearance has hon's own looks (near-black, Finder's graphite, light) and your
+desktop's theme: Omarchy, KDE Plasma, pywal, a base16 scheme, the system's accent colour, or
+a `theme.toml` that matugen, wallust or Stylix write. See
+[contrib/themes](../../contrib/themes/README.md). A theme that changes on disk changes in hon
+at once. On macOS the sidebar can show Liquid Glass (frosted on macOS before 26).
+
 ## Tabs
 
 Each series opens in a tab of its own, and the library is the first tab. Tabs close with
