@@ -688,7 +688,7 @@ fn hero<'a>(app: &'a App, e: &'a LibraryEntry) -> Element<'a, Message> {
 fn library_button(app: &App, id: i64) -> Element<'_, Message> {
     let on = app.in_library(id);
     let label = row![
-        icon(icon::HEART, 16.0),
+        icon(icon::LIBRARY, 16.0),
         text(if on { "In library" } else { "Add to library" })
             .font(theme::BOLD)
             .size(15),

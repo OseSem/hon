@@ -64,7 +64,6 @@ pub mod icon {
     pub const HOME: char = '\u{e0f8}';
     pub const COMPASS: char = '\u{e09f}';
     pub const LIBRARY: char = '\u{e105}';
-    pub const HEART: char = '\u{e0f5}';
     pub const SEARCH: char = '\u{e154}';
     pub const SETTINGS: char = '\u{e157}';
     pub const LEFT: char = '\u{e072}';
