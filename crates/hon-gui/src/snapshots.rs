@@ -214,6 +214,7 @@ fn looks() {
     h.send(Message::Nav(Screen::Settings));
     h.send(Message::SettingsPane(crate::views::Pane::Appearance));
     for (look, name) in [
+        (Source::System, "system"),
         (Source::Graphite, "graphite"),
         (Source::Dark, "dark"),
         (Source::Light, "light"),
@@ -223,6 +224,9 @@ fn looks() {
     }
     h.send(Message::Nav(Screen::Home));
     h.shot("home-light");
+    h.send(Message::Theme(Source::System));
+    h.shot("home-system");
+    h.send(Message::Theme(Source::Light));
     h.send(Message::RunWelcome);
     for step in ["hello", "look", "reading", "library", "sources", "done"] {
         h.shot(&format!("welcome-{step}-light"));
