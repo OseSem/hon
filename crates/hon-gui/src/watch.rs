@@ -105,16 +105,22 @@ mod tests {
         let (tx, rx) = mpsc::unbounded();
         let roots = vec![root.clone()];
         std::thread::spawn(move || watch(roots, tx));
-        std::thread::sleep(Duration::from_millis(300));
         let (done, got) = channel();
         std::thread::spawn(move || {
             let mut rx = rx;
             let _ = done.send(format!("{:?}", futures::executor::block_on(rx.next())));
         });
-        std::fs::write(root.join("Ch 1.cbz"), b"x").unwrap();
-        let got = got
-            .recv_timeout(Duration::from_secs(10))
-            .expect("no change reported in 10s");
+        // The OS may take a moment to start reporting, so keep adding files until it does.
+        let mut reported = None;
+        // Further apart than `QUIET`, or each write would push the report back.
+        for n in 0..6 {
+            std::fs::write(root.join(format!("Ch {n}.cbz")), b"x").unwrap();
+            if let Ok(got) = got.recv_timeout(QUIET * 2) {
+                reported = Some(got);
+                break;
+            }
+        }
+        let got = reported.expect("no change reported");
         assert_eq!(got, "Some(Changed)");
     }
 }
