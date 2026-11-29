@@ -14,6 +14,7 @@ use iced::{
     color,
 };
 
+use super::zones::{Action, action};
 use super::{
     BAR_H, BOTTOM_H, ChapterRef, Edge, LENS, LENS_ZOOM, Load, Msg, PAGE_ID, PANEL_W, Reader,
     STRIP_ID, Setting, Side, THUMB_W, THUMBS_W,
@@ -1009,20 +1010,7 @@ impl Reader {
             .push(heading("Clicking the page"))
             .push(labeled(
                 "Layout",
-                segments(vec![
-                    choice(
-                        "Sides",
-                        s.zones == Zones::Edges,
-                        Setting::Zones(Zones::Edges),
-                    ),
-                    choice("L", s.zones == Zones::LShape, Setting::Zones(Zones::LShape)),
-                    choice(
-                        "Kindle",
-                        s.zones == Zones::Kindle,
-                        Setting::Zones(Zones::Kindle),
-                    ),
-                    choice("Off", s.zones == Zones::Off, Setting::Zones(Zones::Off)),
-                ]),
+                zone_choices(s.zones, self.zones_mirrored(), self.accent),
             ))
             .push(labeled(
                 "Swap sides",
@@ -1149,6 +1137,82 @@ fn heading<'a>(label: &'a str) -> Element<'a, Msg> {
         .size(14)
         .color(colors().muted)
         .into()
+}
+
+/// The click layouts as small pages, each part in the color of what a click there does,
+/// so they show what they are instead of only naming it. Drawn as the reader would act
+/// now, so right-to-left and Swap sides show swapped.
+fn zone_choices<'a>(current: Zones, mirror: bool, accent: Color) -> Element<'a, Msg> {
+    let c = colors();
+    let paint = move |action: Action| match action {
+        Action::Forward => accent,
+        Action::Back => theme::alpha(accent, 0.38),
+        Action::Bars => theme::alpha(c.text, 0.1),
+    };
+    let mut cards = Row::new().spacing(8);
+    for (zones, name) in [
+        (Zones::Edges, "Sides"),
+        (Zones::LShape, "L"),
+        (Zones::Kindle, "Kindle"),
+        (Zones::Off, "Off"),
+    ] {
+        // Three across by twelve down: the layouts split across in thirds, and down in
+        // thirds or quarters.
+        let mut page = Column::new();
+        for r in 0..12 {
+            let y = (r as f32 + 0.5) / 12.0;
+            let mut line = Row::new().height(Length::Fill);
+            for col in 0..3 {
+                let x = (col as f32 + 0.5) / 3.0;
+                let tone = paint(action(zones, x, y, mirror));
+                line = line.push(
+                    container(space())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(theme::fill(tone, 0.0)),
+                );
+            }
+            page = page.push(line);
+        }
+        let page = container(page)
+            .width(44)
+            .height(60)
+            .clip(true)
+            .style(theme::fill(c.surface, 0.0));
+        cards = cards.push(
+            button(
+                column![page, text(name).font(theme::SEMI).size(12)]
+                    .spacing(6)
+                    .align_x(Alignment::Center),
+            )
+            .on_press(Msg::Set(Setting::Zones(zones)))
+            .padding([8, 4])
+            .width(Length::Fill)
+            .style(theme::choice(current == zones)),
+        );
+    }
+    let key = |tone: Color, what: &'a str| {
+        row![
+            container(space())
+                .width(10)
+                .height(10)
+                .style(theme::fill(tone, 3.0)),
+            text(what).size(12).color(c.muted),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+    };
+    column![
+        cards,
+        row![
+            key(paint(Action::Forward), "Next"),
+            key(paint(Action::Back), "Previous"),
+            key(paint(Action::Bars), "Shows the bars"),
+        ]
+        .spacing(14),
+    ]
+    .spacing(10)
+    .into()
 }
 
 fn labeled<'a>(label: &'a str, control: Element<'a, Msg>) -> Element<'a, Msg> {

@@ -222,6 +222,11 @@ pub struct Opening {
 }
 
 impl Reader {
+    /// Back and forward swap sides when pages turn right to left, and again with Swap sides.
+    fn zones_mirrored(&self) -> bool {
+        (self.mode() == Mode::Pages && self.right_to_left()) ^ self.settings.invert_zones
+    }
+
     /// Takes the series' color again, for a palette just switched to.
     pub fn recolor(&mut self) {
         self.accent = theme::vivid(self.cover_color);
@@ -649,9 +654,12 @@ impl Reader {
     fn click_action(&self) -> Option<Action> {
         let p = self.pointer?;
         let (w, h) = self.body();
-        let mirror =
-            (self.mode() == Mode::Pages && self.right_to_left()) ^ self.settings.invert_zones;
-        Some(zones::action(self.settings.zones, p.x / w, p.y / h, mirror))
+        Some(zones::action(
+            self.settings.zones,
+            p.x / w,
+            p.y / h,
+            self.zones_mirrored(),
+        ))
     }
 
     fn click(&mut self, ctx: &Ctx, rt: &Handle) -> (Task<Msg>, Option<String>) {

@@ -262,3 +262,19 @@ fn sources() {
     h.send(Message::Sources(Msg::Search("nothing like this".into())));
     h.shot("sources-search-none");
 }
+
+/// The reader's settings panel, with the click layouts drawn. Opens the first library series
+/// from its source, so it needs the network.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn reader_panel() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let id = h.app.library_entries()[0].series.id;
+    h.send(Message::OpenEntry { id, read: true });
+    let tab = h.app.tabs()[0].id;
+    h.send(Message::Reader(tab, crate::reader::Msg::TogglePanel));
+    h.shot("reader-panel");
+}
