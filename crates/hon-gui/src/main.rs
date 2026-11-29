@@ -729,13 +729,6 @@ impl App {
             .map(|dir| Places::detect(dir.to_path_buf()));
         let evidence = Evidence {
             onboarded: prefs.onboarded,
-            library: ctx
-                .as_ref()
-                .is_ok_and(|c| c.db.library().is_ok_and(|l| !l.is_empty())),
-            folders: config.as_ref().is_some_and(|c| !c.library.is_empty()),
-            sources: sources
-                .iter()
-                .any(|s| s.id().slug() != hon_core::local::SLUG),
             opening: !launch.is_empty(),
             asked: launch.welcome,
         };
@@ -787,10 +780,6 @@ impl App {
             && let (Some(page), Ok(ctx)) = (&mut app.sources_page, &app.ctx)
         {
             page.refresh(&ctx.db);
-        }
-        if decision == Decision::SetUp {
-            app.prefs.onboarded = settings::WELCOME;
-            app.save_prefs();
         }
         app.desktop = theme::watch::desktop_now();
         let mut tasks = vec![

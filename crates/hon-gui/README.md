@@ -44,9 +44,9 @@ The window ignores a handover without the right token.
 ## First start
 
 The first time hon-gui starts it walks through a look, how you read, library folders and a
-source repo, a step at a time. It's skipped when hon is set up already: series in the
-library, library folders or installed sources. `hon-gui --welcome` shows it again, and so
-does Settings → About → Run setup.
+source repo, a step at a time, until it's been finished once. A library set up in the
+terminal app shows in its folder and source steps. It waits when hon-gui starts to open a
+file. `hon-gui --welcome` shows it again, and so does Settings → About → Run setup.
 
 ## Looks
 
