@@ -43,6 +43,7 @@ pub enum Msg {
     Git(bool),
     Nsfw(bool),
     Filter(Filter),
+    Search(String),
     AddRepo,
     /// Asks once more before removing the repo at this location.
     AskRemoveRepo(String),
@@ -98,6 +99,7 @@ pub struct Page {
     git: bool,
     nsfw: bool,
     filter: Filter,
+    search: String,
     busy: Option<Busy>,
     confirm: Option<String>,
     /// What the last change did.
@@ -117,6 +119,7 @@ impl Page {
             git: false,
             nsfw: false,
             filter: Filter::All,
+            search: String::new(),
             busy: None,
             confirm: None,
             notice: None,
@@ -145,7 +148,12 @@ impl Page {
 
     /// Handles `msg`; the `bool` says the installed sources changed and need loading again.
     pub fn update(&mut self, msg: Msg, db: &Db, rt: &Handle) -> (Task<Msg>, bool) {
-        if self.busy.is_some() && !matches!(msg, Msg::Done(_) | Msg::Location(_) | Msg::Key(_)) {
+        if self.busy.is_some()
+            && !matches!(
+                msg,
+                Msg::Done(_) | Msg::Location(_) | Msg::Key(_) | Msg::Search(_)
+            )
+        {
             return (Task::none(), false);
         }
         match msg {
@@ -157,6 +165,7 @@ impl Page {
                 self.refresh(db);
             }
             Msg::Filter(f) => self.filter = f,
+            Msg::Search(s) => self.search = s,
             Msg::AddRepo => {
                 let location = self.location.trim().to_string();
                 if location.is_empty() {
@@ -304,6 +313,26 @@ impl Page {
             .iter()
             .find(|r| r.location == location)
             .map_or_else(|| location.to_string(), |r| r.name.clone())
+    }
+
+    /// The sources the tab and the search leave. The search matches the name, id, repo or
+    /// language, ignoring case.
+    fn shown(&self) -> Vec<&SourceRow> {
+        let query = self.search.trim().to_lowercase();
+        self.rows
+            .iter()
+            .filter(|r| match self.filter {
+                Filter::All => true,
+                Filter::Installed => r.installed.is_some(),
+                Filter::Updates => r.status == Status::UpdateAvailable,
+            })
+            .filter(|r| {
+                query.is_empty()
+                    || [&r.name, &r.id, &r.repo, &r.lang]
+                        .iter()
+                        .any(|f| f.to_lowercase().contains(&query))
+            })
+            .collect()
     }
 
     fn idle(&self) -> bool {
@@ -580,31 +609,42 @@ impl Page {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let shown: Vec<&SourceRow> = self
-            .rows
-            .iter()
-            .filter(|r| match self.filter {
-                Filter::All => true,
-                Filter::Installed => r.installed.is_some(),
-                Filter::Updates => r.status == Status::UpdateAvailable,
+        let search = text_input("Search sources", &self.search)
+            .on_input(Msg::Search)
+            .icon(text_input::Icon {
+                font: theme::ICONS,
+                code_point: icon::SEARCH,
+                size: Some(15.0.into()),
+                spacing: 10.0,
+                side: text_input::Side::Left,
             })
-            .collect();
+            .padding([9, 16])
+            .size(14)
+            .style(theme::search);
+
+        let shown = self.shown();
         let mut list = Column::new().spacing(2);
         for r in &shown {
             list = list.push(self.source_row(r));
         }
-        let empty = match (self.repos.is_empty(), self.filter) {
-            (true, _) => Some("Add a repo above to see the sources it offers."),
-            (false, Filter::All) => Some("Your repos offer no sources."),
-            (false, Filter::Installed) => Some("Nothing installed yet."),
-            (false, Filter::Updates) => Some("Everything is up to date."),
-        }
-        .filter(|_| shown.is_empty());
-        let body: Element<'_, Msg> = match empty {
-            Some(note) => text(note).size(13).color(colors().muted).into(),
-            None => list.into(),
+        let query = self.search.trim();
+        let body: Element<'_, Msg> = if shown.is_empty() {
+            let note = match (self.repos.is_empty(), self.filter) {
+                (true, _) => "Add a repo above to see the sources it offers.".to_string(),
+                _ if !query.is_empty() => format!("No sources match \u{201c}{query}\u{201d}."),
+                (false, Filter::All) => "Your repos offer no sources.".to_string(),
+                (false, Filter::Installed) => "Nothing installed yet.".to_string(),
+                (false, Filter::Updates) => "Everything is up to date.".to_string(),
+            };
+            text(note).size(13).color(colors().muted).into()
+        } else {
+            list.into()
         };
-        section("Sources", column![tabs, body].spacing(14).into())
+        let mut col = Column::new().spacing(14);
+        if !self.rows.is_empty() {
+            col = col.push(search);
+        }
+        section("Sources", col.push(tabs).push(body).into())
     }
 
     fn source_row<'a>(&'a self, r: &'a SourceRow) -> Element<'a, Msg> {
@@ -896,6 +936,58 @@ mod tests {
         step(&mut p, Msg::AddRepo);
         assert!(p.error.is_some(), "a bad address says why");
         assert_eq!(p.location, "/no/such/repo", "and keeps what was typed");
+    }
+
+    #[test]
+    fn the_search_narrows_the_list_by_name_id_repo_or_language() {
+        let row = |id: &str, name: &str, lang: &str, repo: &str, installed| SourceRow {
+            id: id.into(),
+            name: name.into(),
+            lang: lang.into(),
+            repo: repo.into(),
+            installed,
+            available: Some(1),
+            status: if installed.is_some() {
+                Status::Installed
+            } else {
+                Status::Available
+            },
+        };
+        let mut p = page();
+        p.rows = vec![
+            row("mangadex", "MangaDex", "en", "rustyoushi", Some(1)),
+            row("weebcentral", "WeebCentral", "en", "rustyoushi", None),
+            row("lelscan", "Lel Scan", "fr", "other", None),
+        ];
+        let ids = |p: &Page| p.shown().iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&p).len(), 3, "an empty search shows everything");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let search = |p: &mut Page, q: &str| {
+            let _ = p.update(Msg::Search(q.into()), &db, rt.handle());
+        };
+        search(&mut p, "  DEX ");
+        assert_eq!(ids(&p), ["mangadex"], "name, any case, trimmed");
+        search(&mut p, "weebc");
+        assert_eq!(ids(&p), ["weebcentral"]);
+        search(&mut p, "fr");
+        assert_eq!(ids(&p), ["lelscan"], "language");
+        search(&mut p, "other");
+        assert_eq!(ids(&p), ["lelscan"], "repo");
+        search(&mut p, "lel scan");
+        assert_eq!(ids(&p), ["lelscan"]);
+
+        search(&mut p, "rusty");
+        p.filter = Filter::Installed;
+        assert_eq!(ids(&p), ["mangadex"], "with the tab, not instead of it");
+
+        p.busy = Some(Busy::Adding);
+        search(&mut p, "zzz");
+        assert_eq!(p.search, "zzz", "typing works during a change");
+        assert!(p.shown().is_empty());
     }
 
     #[test]

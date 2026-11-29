@@ -241,3 +241,24 @@ fn looks() {
     h.send(Message::Theme(Source::Graphite));
     h.send(Message::WelcomeDone);
 }
+
+/// The Sources page, whole and searched. Use a copy of hon's files with a repo added.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn sources() {
+    use crate::sources::Msg;
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    if h.app.welcome.is_some() {
+        h.send(Message::WelcomeDone);
+    }
+    h.size = Size::new(h.size.width, 1400.0);
+    h.send(Message::Nav(Screen::Sources));
+    h.shot("sources");
+    h.send(Message::Sources(Msg::Search("manga".into())));
+    h.shot("sources-search");
+    h.send(Message::Sources(Msg::Search("nothing like this".into())));
+    h.shot("sources-search-none");
+}
