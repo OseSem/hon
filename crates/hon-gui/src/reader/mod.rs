@@ -564,12 +564,23 @@ impl Reader {
         }
     }
 
-    /// Esc inside the reader: leaves zoom, the magnifier, the settings panel, then
-    /// fullscreen. `None` when there's nothing to leave and the reader itself should close.
+    pub fn fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    /// The window left full screen, however it got there.
+    pub fn windowed(&mut self) {
+        self.fullscreen = false;
+    }
+
     /// Bars hidden or full screen: nothing but the pages should show.
     pub fn immersive(&self) -> bool {
         !self.bars || self.fullscreen
     }
+
+    /// Esc inside the reader: leaves zoom, the magnifier, then the settings panel. `None`
+    /// when there's none of those to leave; the app then leaves full screen, or closes the
+    /// reader when the window isn't full screen.
 
     pub fn escape(&mut self) -> Option<Task<Msg>> {
         if self.zoomed {
@@ -579,11 +590,6 @@ impl Reader {
         } else if self.panel {
             self.panel = false;
             return Some(self.relayout());
-        } else if self.fullscreen {
-            self.fullscreen = false;
-            return Some(
-                window::latest().and_then(|id| window::set_mode(id, window::Mode::Windowed)),
-            );
         } else {
             return None;
         }

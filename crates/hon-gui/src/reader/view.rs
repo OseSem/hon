@@ -1067,7 +1067,7 @@ impl Reader {
                 "Background",
                 segments(vec![
                     choice(
-                        "Dark",
+                        "Look",
                         s.backdrop == Backdrop::Ink,
                         Setting::Backdrop(Backdrop::Ink),
                     ),

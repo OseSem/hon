@@ -274,7 +274,14 @@ fn reader_panel() {
     let mut h = Harness::boot(&out, Launch::default());
     let id = h.app.library_entries()[0].series.id;
     h.send(Message::OpenEntry { id, read: true });
-    let tab = h.app.tabs()[0].id;
+    let tab = h.app.tab().unwrap().id;
     h.send(Message::Reader(tab, crate::reader::Msg::TogglePanel));
     h.shot("reader-panel");
+    // Esc in full screen only leaves full screen; out of it, Esc closes the reader.
+    let reading = |h: &Harness| h.app.tab().is_some_and(|t| t.reader.is_some());
+    assert!(reading(&h), "reading before Esc");
+    h.send(Message::ReaderEscape(iced::window::Mode::Fullscreen));
+    assert!(reading(&h), "still reading");
+    h.send(Message::ReaderEscape(iced::window::Mode::Windowed));
+    assert!(!reading(&h), "back to the chapters");
 }

@@ -372,6 +372,9 @@ pub enum Message {
     Ignore,
     /// Stops waiting to read the series shown, and shows its chapters.
     ShowChapters,
+    /// Esc in the reader with nothing of its own to leave, and whether the window is full
+    /// screen.
+    ReaderEscape(window::Mode),
     /// Goes through the welcome again, from Settings.
     RunWelcome,
     ToggleFavorite(i64),
@@ -1252,6 +1255,16 @@ impl App {
                 Task::none()
             }
             Message::Ignore => Task::none(),
+            Message::ReaderEscape(window::Mode::Fullscreen) => {
+                if let Some(reader) = self.tab_mut().and_then(|t| t.reader.as_mut()) {
+                    reader.windowed();
+                }
+                window::latest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
+            }
+            Message::ReaderEscape(_) => {
+                self.close_reader(&ctx);
+                Task::none()
+            }
             Message::RunWelcome => {
                 self.help = false;
                 self.welcome = Some(Welcome::at(welcome::Step::Hello));
@@ -1476,8 +1489,19 @@ impl App {
                 self.newest_first = !self.newest_first;
                 Task::none()
             }
-            Message::Back => self.back(&ctx),
-            Message::Reader(_, reader::Msg::Close) => self.back(&ctx),
+            Message::Back => self.back(),
+            // The reader's back arrow closes it, full screen or not.
+            Message::Reader(_, reader::Msg::Close) => {
+                let full = self
+                    .tab()
+                    .and_then(|t| t.reader.as_ref())
+                    .is_some_and(|r| r.fullscreen());
+                self.close_reader(&ctx);
+                if !full {
+                    return Task::none();
+                }
+                window::latest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
+            }
             Message::Reader(_, reader::Msg::Drag) => self.update(Message::Drag),
             Message::Reader(id, msg) => {
                 let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
@@ -1503,7 +1527,7 @@ impl App {
                 }
                 task.map(Message::Sources)
             }
-            Message::Key(event) => self.key(event, &ctx),
+            Message::Key(event) => self.key(event),
             Message::Resized(size) => {
                 self.window = size;
                 let viewport = self.window_size();
@@ -2104,7 +2128,23 @@ impl App {
         Task::batch(tasks)
     }
 
-    fn back(&mut self, ctx: &Ctx) -> Task<Message> {
+    /// Closes the reader in the tab shown, back to its chapters.
+    fn close_reader(&mut self, ctx: &Ctx) {
+        let Some(tab) = self.tab_mut() else {
+            return;
+        };
+        if tab.reader.take().is_none() {
+            return;
+        }
+        let view = &mut tab.series;
+        match ctx.db.progress(view.series.id) {
+            Ok(progress) => view.progress = progress,
+            Err(e) => self.notes.push(format!("{e:#}")),
+        }
+        self.save_tabs();
+    }
+
+    fn back(&mut self) -> Task<Message> {
         if std::mem::take(&mut self.help) {
             return Task::none();
         }
@@ -2118,14 +2158,12 @@ impl App {
             if let Some(task) = tab.reader.as_mut().and_then(Reader::escape) {
                 return task.map(move |m| Message::Reader(id, m));
             }
-            if tab.reader.take().is_some() {
-                let view = &mut tab.series;
-                match ctx.db.progress(view.series.id) {
-                    Ok(progress) => view.progress = progress,
-                    Err(e) => self.notes.push(format!("{e:#}")),
-                }
-                self.save_tabs();
-                return Task::none();
+            if tab.reader.is_some() {
+                // Full screen however it was entered (F, the window's button, the window
+                // manager) is left first; the next Esc closes the reader.
+                return window::latest()
+                    .and_then(window::mode)
+                    .map(Message::ReaderEscape);
             }
         }
         if self.active.is_some() {
@@ -2138,7 +2176,7 @@ impl App {
         Task::none()
     }
 
-    fn key(&mut self, event: keyboard::Event, ctx: &Ctx) -> Task<Message> {
+    fn key(&mut self, event: keyboard::Event) -> Task<Message> {
         let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
             return Task::none();
         };
@@ -2152,7 +2190,7 @@ impl App {
             };
         }
         if let Key::Named(Named::Escape) = key.as_ref() {
-            return self.back(ctx);
+            return self.back();
         }
         if key.as_ref() == Key::Character("?") {
             return self.update(Message::Help);

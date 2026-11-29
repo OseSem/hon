@@ -24,6 +24,7 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backdrop {
+    /// The background of the look in use; "Look" in the settings.
     #[default]
     Ink,
     Black,

@@ -2010,9 +2010,10 @@ fn reading_settings(app: &App) -> Vec<Element<'_, Message>> {
             Some("Look"),
             vec![setting(
                 "Behind the pages",
-                "Black hides the window's edges; white suits pages with white margins.",
+                "Look is the background of the look you picked. Black hides the window's \
+                 edges; white suits pages with white margins.",
                 segmented(vec![
-                    choice("Dark", r.backdrop == Backdrop::Ink, Pref::Backdrop(Backdrop::Ink)),
+                    choice("Look", r.backdrop == Backdrop::Ink, Pref::Backdrop(Backdrop::Ink)),
                     choice(
                         "Black",
                         r.backdrop == Backdrop::Black,
