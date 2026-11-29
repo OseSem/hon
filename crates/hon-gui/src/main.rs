@@ -1156,7 +1156,8 @@ impl App {
     }
 
     /// The series a shelf shows, in the chosen order and narrowed by the library's search.
-    /// All and Reading hold what was added to the library; On disk, the library folders.
+    /// All and Reading hold what was added to the library; Downloaded, the library folders
+    /// and downloads.
     pub fn shelf(&self, shelf: Shelf) -> Vec<Item<'_>> {
         let entry = |id: Option<i64>| {
             let id = id?;

@@ -949,7 +949,7 @@ pub fn library(app: &App, shelf: Shelf) -> Element<'_, Message> {
     let mut toolbar = row![
         tab("All", Shelf::All),
         tab("Reading", Shelf::Reading),
-        tab("On disk", Shelf::Local),
+        tab("Downloaded", Shelf::Local),
         space().width(Length::Fill),
     ]
     .spacing(8)
