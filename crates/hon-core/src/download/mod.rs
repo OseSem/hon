@@ -118,20 +118,74 @@ pub fn downloaded(download_dir: &Path, series_title: &str) -> Vec<(ChapterNo, Pa
     found
 }
 
-/// The pages of a downloaded chapter, in order, from a PDF, a CBZ or a folder of images.
+/// Archives read through bsdtar (libarchive): RAR, 7-Zip and tar comics.
+const BSDTAR_EXTENSIONS: [&str; 6] = ["cbr", "rar", "cb7", "7z", "cbt", "tar"];
+
+/// Whether `read_chapter` reads files with this name: PDFs, zip, RAR, 7-Zip and tar comics.
+pub fn is_chapter_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    ["pdf", "cbz", "zip"].contains(&ext.as_str()) || BSDTAR_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// Whether the file is an image, going by its name.
+pub fn is_image_file(path: &Path) -> bool {
+    image::ImageFormat::from_path(path).is_ok()
+}
+
+/// The pages of a chapter, in order, from a PDF, a comic archive or a folder of images.
 pub fn read_chapter(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
     let pages = if path.is_dir() {
         read_images(path)
     } else {
-        match path.extension().and_then(|e| e.to_str()) {
+        match ext.as_deref() {
             Some("pdf") => pdf::read_pdf(path),
-            Some("cbz") => cbz::read_cbz(path),
+            Some("cbz" | "zip") => cbz::read_cbz(path),
+            Some(ext) if BSDTAR_EXTENSIONS.contains(&ext) => read_with_bsdtar(path),
             _ => anyhow::bail!("not a chapter hon can read"),
         }
     }
     .with_context(|| format!("reading {}", path.display()))?;
     ensure!(!pages.is_empty(), "{} has no pages", path.display());
     Ok(pages)
+}
+
+/// Has bsdtar repack the archive as an uncompressed zip on stdout, and reads that.
+fn read_with_bsdtar(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    // macOS and Windows ship bsdtar as `tar`; on Linux `tar` is GNU tar, which can't.
+    let programs: &[&str] = if cfg!(target_os = "linux") {
+        &["bsdtar"]
+    } else {
+        &["bsdtar", "tar"]
+    };
+    let mut input = OsString::from("@");
+    input.push(path.as_os_str());
+    for program in programs {
+        let output = std::process::Command::new(program)
+            .args(["-c", "-f", "-", "--format", "zip"])
+            .args(["--options", "zip:compression=store"])
+            .arg(&input)
+            .stdin(std::process::Stdio::null())
+            .output();
+        match output {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("running {program}")),
+            Ok(out) if !out.status.success() => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                anyhow::bail!("{program} couldn't open it: {}", stderr.trim());
+            }
+            Ok(out) => return cbz::read_zip(std::io::Cursor::new(out.stdout)),
+        }
+    }
+    anyhow::bail!(
+        "reading .cbr, .cb7 and .cbt files needs bsdtar; install libarchive-tools (or bsdtar)"
+    )
 }
 
 fn read_images(dir: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
@@ -320,6 +374,40 @@ mod tests {
 
     fn ch(s: &str) -> ChapterNo {
         ChapterNo::parse(s).unwrap()
+    }
+
+    #[test]
+    fn tar_and_upper_case_archives_read_through_bsdtar() {
+        let has_bsdtar = std::process::Command::new("bsdtar")
+            .arg("--version")
+            .output()
+            .is_ok();
+        if !has_bsdtar {
+            eprintln!("skipped: no bsdtar");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join("pages");
+        fs::create_dir(&pages).unwrap();
+        let images = [test_images::png(), test_images::jpeg_rgb()];
+        fs::write(pages.join("p10.png"), &images[1]).unwrap();
+        fs::write(pages.join("p2.png"), &images[0]).unwrap();
+        let cbt = dir.path().join("c.CBT");
+        let made = std::process::Command::new("bsdtar")
+            .arg("-cf")
+            .arg(&cbt)
+            .arg("-C")
+            .arg(&pages)
+            .args(["p10.png", "p2.png"])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(is_chapter_file(&cbt));
+        assert_eq!(read_chapter(&cbt).unwrap(), images, "in natural order");
+
+        let cbz = dir.path().join("c.CBZ");
+        write_chapter(&images, Format::Cbz, &cbz).unwrap();
+        assert_eq!(read_chapter(&cbz).unwrap(), images);
     }
 
     #[test]

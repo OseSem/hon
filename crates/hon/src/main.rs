@@ -106,7 +106,10 @@ fn context() -> anyhow::Result<Ctx> {
     let paths = Paths::detect()?;
     let config = Config::load(&paths)?;
     let db = Db::open(&paths.db_file)?;
-    let sources = Store::new(&db, &paths.plugins_dir).load_installed()?;
+    let sources = commands::with_local(
+        Store::new(&db, &paths.plugins_dir).load_installed()?,
+        &config,
+    );
     let tracking = track::Tracking::start(&paths).unwrap_or_else(|e| {
         eprintln!("warning: {e:#}");
         None

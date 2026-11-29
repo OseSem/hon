@@ -36,6 +36,16 @@ pub struct Ctx {
     pub tracking: Option<track::Tracking>,
 }
 
+/// The installed sources, plus the Local source when a library folder or the download
+/// folder exists, so hon without plugins still reads what's on disk.
+pub fn with_local(mut sources: Vec<Arc<dyn Source>>, config: &Config) -> Vec<Arc<dyn Source>> {
+    let roots = config.local_roots();
+    if roots.iter().any(|r| r.is_dir()) {
+        sources.push(Arc::new(hon_core::local::LocalSource::new(roots)));
+    }
+    sources
+}
+
 type Ask<'a> = &'a mut dyn FnMut(&str) -> anyhow::Result<bool>;
 
 /// What `hon download` does for a person at a terminal.
@@ -209,7 +219,14 @@ async fn download_to(
     mut term: Interaction<'_>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let outcome = search_all(&ctx.sources, title).await;
+    // What's on disk already needn't download again.
+    let online: Vec<Arc<dyn Source>> = ctx
+        .sources
+        .iter()
+        .filter(|s| s.id().slug() != hon_core::local::SLUG)
+        .cloned()
+        .collect();
+    let outcome = search_all(&online, title).await;
     let (group, on) = resolve_title(ctx, title, source.as_ref(), &outcome)?;
     let summary = group.source(&on).expect("resolve_title checks the source");
     let in_range = |c: &&ChapterRef| range.contains(c.number);

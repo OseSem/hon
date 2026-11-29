@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use zip::write::SimpleFileOptions;
@@ -20,7 +20,12 @@ pub fn write_cbz(pages: &[Vec<u8>], dest: &Path) -> anyhow::Result<()> {
 /// The pages of a CBZ: its image entries, in name order with numbers compared as numbers
 /// (`page2` before `page10`), so other tools' archives read in order too.
 pub fn read_cbz(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
-    let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
+    read_zip(BufReader::new(File::open(path)?))
+}
+
+/// `read_cbz`, from any zip archive.
+pub fn read_zip(archive: impl Read + Seek) -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut zip = ZipArchive::new(archive)?;
     let mut pages = Vec::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;

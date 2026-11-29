@@ -79,6 +79,8 @@ pub struct Config {
     pub viewer: Option<String>,
     pub reader: Reader,
     pub download_dir: PathBuf,
+    /// Folders of comics and manga to read as the Local source, besides the downloads.
+    pub library: Vec<PathBuf>,
     /// OpenComic's storage folder, when `viewer` is OpenComic and the folder exists.
     pub opencomic: Option<PathBuf>,
     /// Suggest titles from AniList and MangaDex while typing a search.
@@ -94,6 +96,8 @@ struct ConfigFile {
     #[serde(default)]
     reader: Reader,
     download_dir: Option<String>,
+    #[serde(default)]
+    library: Vec<String>,
     #[serde(default = "yes")]
     suggestions: bool,
 }
@@ -137,9 +141,103 @@ impl Config {
             viewer: file.viewer,
             reader: file.reader,
             download_dir,
+            library: file
+                .library
+                .iter()
+                .map(|dir| expand_home(dir))
+                .collect::<anyhow::Result<_>>()?,
             suggestions: file.suggestions,
         })
     }
+
+    /// The folders the Local source reads: the library folders, then the downloads.
+    pub fn local_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.library.clone();
+        if !roots.contains(&self.download_dir) {
+            roots.push(self.download_dir.clone());
+        }
+        roots
+    }
+}
+
+/// One key of `config.toml`, as the settings screen changes it. `None` removes the key, so
+/// the default applies again.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setting {
+    Format(Format),
+    Viewer(Option<String>),
+    Reader(Reader),
+    DownloadDir(Option<String>),
+    Library(Vec<String>),
+    Suggestions(bool),
+}
+
+impl Setting {
+    fn key(&self) -> &'static str {
+        match self {
+            Setting::Format(_) => "format",
+            Setting::Viewer(_) => "viewer",
+            Setting::Reader(_) => "reader",
+            Setting::DownloadDir(_) => "download_dir",
+            Setting::Library(_) => "library",
+            Setting::Suggestions(_) => "suggestions",
+        }
+    }
+
+    fn value(&self) -> Option<toml_edit::Value> {
+        let text = |s: &str| Some(toml_edit::Value::from(s));
+        match self {
+            Setting::Format(Format::Pdf) => text("pdf"),
+            Setting::Format(Format::Cbz) => text("cbz"),
+            Setting::Format(Format::Images) => text("images"),
+            Setting::Viewer(viewer) => viewer.as_deref().and_then(text),
+            Setting::Reader(Reader::Terminal) => text("terminal"),
+            Setting::Reader(Reader::Viewer) => text("viewer"),
+            Setting::DownloadDir(dir) => dir.as_deref().and_then(text),
+            Setting::Library(dirs) => Some(toml_edit::Value::Array(dirs.iter().collect())),
+            Setting::Suggestions(on) => Some((*on).into()),
+        }
+    }
+}
+
+/// Writes `setting` into the config file, keeping its comments and the other keys as they
+/// are. Refuses to write a file `Config::load` would reject.
+pub fn save(paths: &Paths, setting: &Setting) -> anyhow::Result<()> {
+    let path = &paths.config_file;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", path.display()))?;
+    match setting.value() {
+        Some(value) => doc[setting.key()] = toml_edit::value(value),
+        None => {
+            doc.remove(setting.key());
+        }
+    }
+    let text = doc.to_string();
+    toml::from_str::<ConfigFile>(&text)
+        .with_context(|| format!("{} would no longer load", path.display()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let part = path.with_extension("toml.part");
+    std::fs::write(&part, text).with_context(|| format!("writing {}", part.display()))?;
+    std::fs::rename(&part, path).with_context(|| format!("writing {}", path.display()))
+}
+
+/// `path` with the home directory as `~/`, as people write paths in the config file.
+pub fn collapse_home(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rest) = path.strip_prefix(&home)
+        && !rest.as_os_str().is_empty()
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
 }
 
 fn expand_home(path: &str) -> anyhow::Result<PathBuf> {
@@ -243,6 +341,50 @@ mod tests {
         );
         std::fs::write(&paths.config_file, "viewer = \"YACReader\"\n").unwrap();
         assert_eq!(Config::load(&paths).unwrap().opencomic, None);
+    }
+
+    #[test]
+    fn library_folders_expand_and_the_downloads_come_last() {
+        let (_dir, paths) = write_config("library = [\"~/Comics\", \"/srv/manga\"]\n");
+        let config = Config::load(&paths).unwrap();
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(
+            config.local_roots(),
+            [
+                home.join("Comics"),
+                PathBuf::from("/srv/manga"),
+                paths.default_download_dir.clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn saving_a_setting_keeps_comments_and_other_keys() {
+        let (_dir, paths) = write_config("# mine\nviewer = \"open -a YACReader\" # app\n");
+        save(&paths, &Setting::Format(Format::Cbz)).unwrap();
+        save(&paths, &Setting::Library(vec!["~/Comics".into()])).unwrap();
+        save(&paths, &Setting::Suggestions(false)).unwrap();
+        let text = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert!(text.starts_with("# mine\nviewer = \"open -a YACReader\" # app\n"), "{text}");
+        let config = Config::load(&paths).unwrap();
+        assert_eq!(config.format, Format::Cbz);
+        assert_eq!(config.library, [dirs::home_dir().unwrap().join("Comics")]);
+        assert!(!config.suggestions);
+
+        save(&paths, &Setting::Viewer(None)).unwrap();
+        save(&paths, &Setting::Reader(Reader::Viewer)).unwrap();
+        let config = Config::load(&paths).unwrap();
+        assert_eq!(config.viewer, None);
+        assert_eq!(config.reader, Reader::Viewer);
+    }
+
+    #[test]
+    fn saving_creates_the_file_and_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("new"));
+        save(&paths, &Setting::DownloadDir(Some("~/manga".into()))).unwrap();
+        let config = Config::load(&paths).unwrap();
+        assert_eq!(config.download_dir, dirs::home_dir().unwrap().join("manga"));
     }
 
     #[test]
