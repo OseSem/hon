@@ -1892,14 +1892,24 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
             library_section,
             section(
                 "Window",
-                vec![setting(
-                    "Tabs",
-                    "Open each series in a tab of its own, and keep the tabs for next time. Off, opening a series closes the one open.",
-                    segmented(vec![
-                        choice("On", app.prefs.tabs, Pref::Tabs(true)),
-                        choice("Off", !app.prefs.tabs, Pref::Tabs(false)),
-                    ]),
-                )],
+                vec![
+                    setting(
+                        "Tabs",
+                        "Open each series in a tab of its own, and keep the tabs for next time. Off, opening a series closes the one open.",
+                        segmented(vec![
+                            choice("On", app.prefs.tabs, Pref::Tabs(true)),
+                            choice("Off", !app.prefs.tabs, Pref::Tabs(false)),
+                        ]),
+                    ),
+                    setting(
+                        "One window",
+                        "Opening hon again, or a comic with it from another app, uses the window that's open. Takes effect the next time hon starts.",
+                        segmented(vec![
+                            choice("On", app.prefs.one_window, Pref::OneWindow(true)),
+                            choice("Off", !app.prefs.one_window, Pref::OneWindow(false)),
+                        ]),
+                    ),
+                ],
             ),
             section("Terminal app", terminal),
             keys,

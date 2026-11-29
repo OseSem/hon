@@ -3,6 +3,7 @@
 //! as the terminal app, so either one picks up where the other left off.
 
 mod covers;
+mod instance;
 mod local;
 mod look;
 mod reader;
@@ -44,6 +45,24 @@ const SEARCH_INPUT: &str = "search";
 
 fn main() -> iced::Result {
     abort_on_panic();
+    let launch = Launch::parse(std::env::args().skip(1));
+    let data = Paths::detect()
+        .ok()
+        .and_then(|p| p.db_file.parent().map(Path::to_path_buf));
+    let one_window = data
+        .as_deref()
+        .is_some_and(|d| settings::Store::new(d).load().one_window);
+    if one_window
+        && let Some(dir) = &data
+        && instance::hand_over(dir, &launch)
+    {
+        return Ok(());
+    }
+    let _listening = data.as_deref().filter(|_| one_window).and_then(|dir| {
+        instance::listen(dir)
+            .map_err(|e| eprintln!("warning: other hon-guis can't hand over to this one: {e:#}"))
+            .ok()
+    });
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -53,7 +72,7 @@ fn main() -> iced::Result {
         start().map_err(|e| format!("{e:#}"))
     };
     let ctx = started.as_ref().ok().map(|s| s.ctx.clone());
-    let boot = Cell::new(Some((started, Launch::parse(std::env::args().skip(1)))));
+    let boot = Cell::new(Some((started, launch)));
     let handle = rt.handle().clone();
     let result = iced::application(
         move || {
@@ -93,26 +112,59 @@ fn window_settings() -> window::Settings {
     }
 }
 
-/// `hon-gui [TITLE] [--read]`: search for TITLE on launch; with `--read`, open its first
-/// result where reading left off.
-#[derive(Debug, Default, PartialEq)]
-struct Launch {
+/// What hon-gui was started with, which is how other apps hand it something to read:
+///
+/// - `hon-gui PATH [--page N]` reads a comic file or folder; its neighbours are the other
+///   chapters.
+/// - `hon-gui TITLE` searches for TITLE.
+/// - `hon-gui --read TITLE [--chapter N]` opens the series where reading left off, or at
+///   chapter N.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Launch {
     query: String,
     read: bool,
+    chapter: Option<String>,
+    /// A file or folder, made absolute so another instance finds it too.
+    path: Option<PathBuf>,
+    /// Counted from 0; `--page` counts from 1.
+    page: Option<u32>,
 }
 
 impl Launch {
-    fn parse(args: impl Iterator<Item = String>) -> Launch {
+    pub fn parse(args: impl Iterator<Item = String>) -> Launch {
         let mut launch = Launch::default();
         let mut words = Vec::new();
-        for arg in args {
+        let mut args = args.peekable();
+        while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--read" => launch.read = true,
+                "--chapter" => launch.chapter = args.next(),
+                "--page" => {
+                    launch.page = args
+                        .next()
+                        .and_then(|p| p.parse::<u32>().ok())
+                        .map(|p| p.saturating_sub(1));
+                }
                 _ => words.push(arg),
             }
         }
-        launch.query = words.join(" ");
+        // A path with spaces may come unquoted, as several words.
+        let joined = words.join(" ");
+        let path = [words.first().cloned().filter(|_| words.len() == 1), Some(joined.clone())]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::from)
+            .find(|p| !joined.is_empty() && p.exists());
+        match path {
+            Some(path) => launch.path = std::path::absolute(&path).ok().or(Some(path)),
+            None => launch.query = joined,
+        }
         launch
+    }
+
+    /// Nothing to open: hon-gui started on its own.
+    pub fn is_empty(&self) -> bool {
+        self.query.is_empty() && self.path.is_none()
     }
 }
 
@@ -236,6 +288,7 @@ pub enum Pref {
     Sort(Sort),
     View(View),
     Tabs(bool),
+    OneWindow(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +341,10 @@ pub enum Message {
     Dismiss,
     /// A series in the library folders, by its folder or file.
     OpenLocal(PathBuf),
+    /// A comic file or folder from outside, dropped on the window; and the page to open at.
+    OpenPath(PathBuf, Option<u32>),
+    /// Another `hon-gui` started, and handed its arguments over to this one.
+    Launched(Launch),
     Rescan,
     Scanned(Vec<LocalSeries>),
     Watch(watch::Change),
@@ -344,6 +401,8 @@ pub struct App {
     banners: HashSet<String>,
     /// Open the first result of the next search and resume reading it.
     read_first: bool,
+    /// The chapter `read_first` opens, instead of where reading left off.
+    read_at: Option<ChapterNo>,
     newest_first: bool,
 }
 
@@ -357,6 +416,8 @@ pub struct Tab {
     pub more: bool,
     /// Was reading when hon last closed; the reader opens again when the tab is shown.
     resume: bool,
+    /// The chapter to read once the chapters are known, instead of where reading left off.
+    open_at: Option<ChapterNo>,
 }
 
 pub struct SeriesView {
@@ -446,6 +507,14 @@ impl SeriesView {
             _ => resume_page(progress, &self.progress_source()),
         };
         Some((index, page))
+    }
+
+    /// The page chapter `n` opens at: where it was left, unless it was read to the end.
+    pub fn page_in(&self, n: ChapterNo) -> u32 {
+        match self.progress.get(&n) {
+            Some(p) if !p.read => p.last_page.unwrap_or(0),
+            _ => 0,
+        }
     }
 
     /// Where reading picks up when that's a downloaded chapter left partway: readable
@@ -561,7 +630,6 @@ impl App {
             .and_then(|c| c.viewer.clone())
             .unwrap_or_default();
         let prefs = store.as_ref().map(|s| s.load()).unwrap_or_default();
-        let search = !launch.query.is_empty();
         let mut app = App {
             rt,
             ctx,
@@ -582,7 +650,7 @@ impl App {
             help: false,
             unread_only: false,
             library: Vec::new(),
-            query: launch.query,
+            query: String::new(),
             searching: false,
             generation: 0,
             outcome: None,
@@ -593,15 +661,16 @@ impl App {
             notes: Vec::new(),
             trending: Vec::new(),
             banners: HashSet::new(),
-            read_first: launch.read && search,
+            read_first: false,
+            read_at: None,
             newest_first: true,
         };
         let mut tasks = vec![app.refresh_library(), app.load_trending(), app.rescan()];
         if let Ok(ctx) = app.ctx.clone() {
             tasks.push(app.restore_tabs(&ctx));
         }
-        if search {
-            tasks.push(app.update(Message::Search));
+        if let Ok(ctx) = app.ctx.clone() {
+            tasks.push(app.launch(&ctx, launch));
         }
         (app, Task::batch(tasks))
     }
@@ -627,6 +696,13 @@ impl App {
         if let Some(local) = &self.local {
             subs.push(Subscription::run_with(local.roots(), watch::changes).map(Message::Watch));
         }
+        subs.push(Subscription::run(instance::launches).map(Message::Launched));
+        subs.push(iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Window(window::Event::FileDropped(path)) => {
+                Some(Message::OpenPath(path, None))
+            }
+            _ => None,
+        }));
         Subscription::batch(subs)
     }
 
@@ -886,6 +962,7 @@ impl App {
                     Pref::Covers(on) => self.prefs.covers = on,
                     Pref::Sort(sort) => self.prefs.sort = sort,
                     Pref::View(view) => self.prefs.view = view,
+                    Pref::OneWindow(on) => self.prefs.one_window = on,
                     Pref::Tabs(on) => {
                         self.prefs.tabs = on;
                         // Without tabs only the one shown stays open.
@@ -967,6 +1044,10 @@ impl App {
                     return covers;
                 }
                 let _ = self.update(Message::OpenResult(0));
+                let at = self.read_at.take();
+                if let Some(tab) = self.tab_mut() {
+                    tab.open_at = at;
+                }
                 Task::batch([covers, self.update(Message::Continue)])
             }
             Message::ClearSearch => {
@@ -991,34 +1072,11 @@ impl App {
                 }
                 Task::none()
             }
-            Message::OpenEntry { id, read } => {
-                if let Some(i) = self.tab_of(id) {
-                    let shown = self.select_tab(Some(i));
-                    let reading = self.tabs[i].reader.is_some();
-                    if read && !reading {
-                        return Task::batch([shown, self.continue_in(i)]);
-                    }
-                    return shown;
-                }
-                let Some(entry) = self.library.iter().find(|e| e.series.id == id) else {
-                    return Task::none();
-                };
-                let series = entry.series.clone();
-                let title = series.title.clone();
-                let downloads = downloaded(&self.download_dir(), &title);
-                let progress = ctx.db.progress(id).unwrap_or_default();
-                let view = SeriesView::new(series, progress, downloads);
-                // A downloaded chapter left partway opens now; the sources can follow.
-                let at = view.resume_downloaded().filter(|_| read);
-                self.show(view);
-                let mut tasks = vec![
-                    self.want_banner(&title),
-                    self.look_up(&ctx, id, read && at.is_none(), title),
-                ];
-                if let Some((index, page)) = at {
-                    tasks.push(self.open_reader(index, page));
-                }
-                Task::batch(tasks)
+            Message::OpenEntry { id, read } => self.open_by_id(&ctx, id, read, None),
+            Message::OpenPath(path, page) => self.open_path(&ctx, &path, page),
+            Message::Launched(launch) => {
+                let focus = window::latest().and_then(window::gain_focus);
+                Task::batch([focus, self.launch(&ctx, launch)])
             }
             Message::Known(id, read, group) => {
                 let Some(i) = self.tab_of(id) else {
@@ -1351,11 +1409,10 @@ impl App {
         };
         let title = view.series.title.clone();
         let id = view.series.id;
-        let resume = view.resume();
         let index = number.and_then(|n| view.chapters().iter().position(|c| c.number == n));
-        let page = match (index, at.and_then(|(_, page)| page)) {
+        let page = match (number, at.and_then(|(_, page)| page)) {
             (_, Some(page)) => page,
-            (Some(i), None) => resume.filter(|r| r.0 == i).map_or(0, |r| r.1),
+            (Some(n), None) => view.page_in(n),
             (None, None) => 0,
         };
         self.show(view);
@@ -1426,10 +1483,118 @@ impl App {
             return Task::none();
         };
         t.resume = false;
-        match t.series.resume() {
+        let at = match t.open_at.take() {
+            Some(n) => match t.series.chapters().iter().position(|c| c.number == n) {
+                Some(index) => Some((index, t.series.page_in(n))),
+                None => {
+                    let note = format!("{} has no chapter {n} here.", t.series.series.title);
+                    self.notes.push(note);
+                    return Task::none();
+                }
+            },
+            None => t.series.resume(),
+        };
+        match at {
             Some((index, page)) => self.open_reader_in(tab, index, page),
             None => Task::none(),
         }
+    }
+
+    /// Opens what hon-gui was started with, or another hon-gui handed over.
+    fn launch(&mut self, ctx: &Ctx, launch: Launch) -> Task<Message> {
+        if let Some(path) = &launch.path {
+            return self.open_path(ctx, path, launch.page);
+        }
+        if launch.query.is_empty() {
+            return Task::none();
+        }
+        let chapter = launch.chapter.as_deref().and_then(ChapterNo::parse);
+        let known = ctx
+            .db
+            .find_series(&[normalize_title(&launch.query)])
+            .ok()
+            .flatten();
+        if launch.read
+            && let Some(id) = known
+        {
+            return self.open_by_id(ctx, id, true, chapter);
+        }
+        self.query = launch.query;
+        self.read_first = launch.read;
+        self.read_at = chapter;
+        self.update(Message::Search)
+    }
+
+    /// Opens a comic file or folder: as part of its series when it's in a library folder,
+    /// else with the files next to it as the other chapters.
+    fn open_path(&mut self, ctx: &Ctx, path: &Path, page: Option<u32>) -> Task<Message> {
+        let roots = self.local.as_ref().map(|l| l.roots()).unwrap_or_default();
+        match hon_core::local::locate(path, &roots) {
+            Some((series, at)) => self.open_local(ctx, series, at.map(|i| (i, page))),
+            None => {
+                self.notes
+                    .push(format!("There's nothing hon can read at {}.", path.display()));
+                Task::none()
+            }
+        }
+    }
+
+    /// Opens series `id` in a tab; with `read`, reads it at chapter `at`, or where reading
+    /// left off.
+    fn open_by_id(
+        &mut self,
+        ctx: &Ctx,
+        id: i64,
+        read: bool,
+        at: Option<ChapterNo>,
+    ) -> Task<Message> {
+        if let Some(i) = self.tab_of(id) {
+            let shown = self.select_tab(Some(i));
+            if !read {
+                return shown;
+            }
+            let tab = &mut self.tabs[i];
+            if at.is_none() && tab.reader.is_some() {
+                return shown;
+            }
+            tab.open_at = at;
+            if tab.series.group.is_none() && at.is_some_and(|n| !tab.series.downloaded(n)) {
+                // The chapters aren't known yet; the look-up underway opens it.
+                tab.resume = true;
+                return shown;
+            }
+            return Task::batch([shown, self.continue_in(i)]);
+        }
+        let Ok(Some(series)) = ctx.db.series_by_id(id) else {
+            return Task::none();
+        };
+        let title = series.title.clone();
+        let downloads = downloaded(&self.download_dir(), &title);
+        let progress = ctx.db.progress(id).unwrap_or_default();
+        let view = SeriesView::new(series, progress, downloads);
+        // A downloaded chapter opens now; the sources can follow.
+        let now = match at {
+            Some(n) => view
+                .chapters()
+                .iter()
+                .position(|c| c.number == n)
+                .map(|index| (index, view.page_in(n))),
+            None => view.resume_downloaded(),
+        }
+        .filter(|_| read);
+        let i = self.show(view);
+        if now.is_none() {
+            self.tabs[i].open_at = at;
+        }
+        let mut tasks = vec![
+            self.want_covers(vec![(title.clone(), Some(id))]),
+            self.want_banner(&title),
+            self.look_up(ctx, id, read && now.is_none(), title),
+        ];
+        if let Some((index, page)) = now {
+            tasks.push(self.open_reader(index, page));
+        }
+        Task::batch(tasks)
     }
 
     /// Whether tab `tab` is shown and was reading when hon last closed.
@@ -1527,6 +1692,7 @@ impl App {
             reader: None,
             more: false,
             resume: false,
+            open_at: None,
         });
         let i = self.tabs.len() - 1;
         self.active = Some(i);
@@ -1622,6 +1788,7 @@ impl App {
                 reader: None,
                 more: false,
                 resume: open.reading,
+                open_at: None,
             });
             if active == Some(i) {
                 self.active = Some(self.tabs.len() - 1);
@@ -1947,9 +2114,28 @@ mod tests {
     fn launch_takes_a_title_and_read() {
         let args = |a: &[&str]| Launch::parse(a.iter().map(|s| s.to_string()));
         assert_eq!(args(&[]), Launch::default());
-        let launch = args(&["solo", "--read", "leveling"]);
+        assert!(args(&[]).is_empty());
+        let launch = args(&["solo", "--read", "leveling", "--chapter", "12.5"]);
         assert_eq!(launch.query, "solo leveling");
         assert!(launch.read);
+        assert_eq!(launch.chapter.as_deref(), Some("12.5"));
+        assert_eq!(launch.path, None);
+    }
+
+    #[test]
+    fn launch_takes_a_path_made_absolute_and_a_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("My Comic 01.cbz");
+        std::fs::write(&file, b"x").unwrap();
+        let args = |a: &[&str]| Launch::parse(a.iter().map(|s| s.to_string()));
+        let launch = args(&[file.to_str().unwrap(), "--page", "5"]);
+        assert_eq!(launch.path.as_deref(), Some(file.as_path()));
+        assert_eq!(launch.page, Some(4), "counted from 0");
+        assert!(launch.query.is_empty());
+        // Unquoted, a path with spaces arrives as words.
+        let words: Vec<&str> = file.to_str().unwrap().split(' ').collect();
+        assert_eq!(args(&words).path.as_deref(), Some(file.as_path()));
+        assert_eq!(args(&["missing.cbz"]).query, "missing.cbz");
     }
 
     #[test]

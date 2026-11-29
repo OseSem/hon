@@ -134,6 +134,31 @@ fn snapshots() {
         h.send(Message::CloseTab(0));
         assert!(h.app.tabs().is_empty());
     }
+    // Another app hands over a file: it reads, at the page asked for, with its neighbours.
+    let harbor = h
+        .app
+        .local_series()
+        .iter()
+        .find(|l| l.series.chapters.len() > 1 && l.series.title != "Field Notes")
+        .map(|l| l.series.chapters[1].path.clone());
+    if let Some(file) = harbor {
+        let args = [file.to_string_lossy().into_owned(), "--page".into(), "2".into()];
+        h.send(Message::Launched(Launch::parse(args.into_iter())));
+        let tab = h.app.tab().expect("a tab for the file");
+        let reader = tab.reader.as_ref().expect("reading the file");
+        assert_eq!(reader.chapter().id, file.to_string_lossy());
+        assert_eq!(tab.series.chapters().len(), 2, "the other volume is there too");
+        h.shot("opened-file");
+        h.send(Message::CloseTab(h.app.active().unwrap()));
+    }
+    // hon in the terminal hands over a series and chapter.
+    let args = ["--read", "Field Notes", "--chapter", "2"].map(String::from);
+    h.send(Message::Launched(Launch::parse(args.into_iter())));
+    let tab = h.app.tab().expect("a tab for Field Notes");
+    let reader = tab.reader.as_ref().expect("reading chapter 2");
+    assert_eq!(reader.chapter().number.to_string(), "2");
+    h.send(Message::CloseTab(h.app.active().unwrap()));
+
     // Library folders changed in the settings are read right away, and saved.
     let folders = h.app.config().unwrap().library.clone();
     if let Some(first) = folders.first().cloned() {

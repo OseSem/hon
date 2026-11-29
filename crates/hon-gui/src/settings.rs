@@ -192,6 +192,8 @@ pub struct Prefs {
     pub open_tabs: Vec<OpenTab>,
     /// The tab shown then; `None` for the library.
     pub active_tab: Option<usize>,
+    /// Starting hon-gui again, or opening a file with it, goes to the window already open.
+    pub one_window: bool,
 }
 
 /// A tab as it's saved: its series, and whether the reader was open in it.
@@ -213,6 +215,7 @@ impl Default for Prefs {
             tabs: true,
             open_tabs: Vec::new(),
             active_tab: None,
+            one_window: true,
         }
     }
 }
