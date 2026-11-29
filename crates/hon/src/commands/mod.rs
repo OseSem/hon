@@ -807,7 +807,7 @@ fn start_chapter(group: &TitleGroup, progress: &HashMap<ChapterNo, Progress>) ->
 }
 
 /// Every source's chapter numbers, ascending and distinct.
-pub(crate) fn all_chapters(group: &TitleGroup) -> Vec<ChapterNo> {
+pub fn all_chapters(group: &TitleGroup) -> Vec<ChapterNo> {
     let mut numbers: Vec<ChapterNo> = group
         .sources
         .iter()

@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use hon::commands::Ctx;
+use hon::commands::track::{Choice, match_line};
 use hon::config::{Reader, Setting};
 use hon_core::db::{LibraryEntry, Series, resume_page};
 use hon_core::download::Format;
@@ -15,6 +16,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 
+use crate::anilist::Msg as AniListMsg;
 use crate::covers::Cover;
 use crate::settings::{Backdrop, Fit, Mode, Sort, View};
 use crate::theme::{self, Palette, colors, icon};
@@ -1886,6 +1888,7 @@ pub enum Pane {
     Reading,
     Appearance,
     Library,
+    Tracking,
     Window,
     Terminal,
     Keyboard,
@@ -1893,10 +1896,11 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 7] = [
+    pub const ALL: [Pane; 8] = [
         Pane::Reading,
         Pane::Appearance,
         Pane::Library,
+        Pane::Tracking,
         Pane::Window,
         Pane::Terminal,
         Pane::Keyboard,
@@ -1908,6 +1912,7 @@ impl Pane {
             Pane::Reading => "Reading",
             Pane::Appearance => "Appearance",
             Pane::Library => "Library",
+            Pane::Tracking => "Tracking",
             Pane::Window => "Window",
             Pane::Terminal => "Terminal app",
             Pane::Keyboard => "Keyboard",
@@ -1920,6 +1925,7 @@ impl Pane {
             Pane::Reading => icon::BOOK,
             Pane::Appearance => icon::PALETTE,
             Pane::Library => icon::LIBRARY,
+            Pane::Tracking => icon::LINK,
             Pane::Window => icon::APP_WINDOW,
             Pane::Terminal => icon::TERMINAL,
             Pane::Keyboard => icon::KEYBOARD,
@@ -1932,10 +1938,13 @@ impl Pane {
             Pane::Reading => "How chapters show when you open them.",
             Pane::Appearance => "hon's colours, or your desktop's theme.",
             Pane::Library => "Where comics are read from, and where downloads go.",
+            Pane::Tracking => {
+                "Reading progress kept on a tracker, where apps like Mihon see it too."
+            }
             Pane::Window => "Tabs, and what happens when hon is opened again.",
             Pane::Terminal => "Saved to config.toml, which hon in the terminal reads.",
             Pane::Keyboard => "Keys that work while reading and around the app.",
-            Pane::About => "Your sources, AniList account and data.",
+            Pane::About => "Your sources, tracking and data.",
         }
     }
 }
@@ -1968,6 +1977,7 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
         Pane::Reading => reading_settings(app),
         Pane::Appearance => appearance_settings(app),
         Pane::Library => library_settings(app),
+        Pane::Tracking => tracking_settings(app, ctx),
         Pane::Window => window_settings(app),
         Pane::Terminal => terminal_settings(app),
         Pane::Keyboard => vec![group(None, keyboard_rows())],
@@ -2460,6 +2470,264 @@ fn window_settings(app: &App) -> Vec<Element<'_, Message>> {
     )]
 }
 
+/// Logging in to AniList and out, and which entry each library series is: what `hon login`,
+/// `hon logout` and `hon track` do.
+fn tracking_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>> {
+    let page = app.anilist();
+    let mut out = Vec::new();
+    if let Some(status) = anilist_status(page) {
+        out.push(status);
+    }
+    let Some(t) = &ctx.tracking else {
+        out.push(group(Some("AniList"), login_rows(page)));
+        return out;
+    };
+    let log_out = button(
+        row![
+            icon(icon::LOG_OUT, 14.0),
+            text("Log out").font(theme::SEMI).size(13)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::AniList(AniListMsg::LogOut))
+    .padding([7, 16])
+    .style(theme::secondary);
+    out.push(group(
+        Some("AniList"),
+        vec![setting(
+            "Logged in",
+            format!(
+                "As {}. Chapters you finish raise your progress there, and hon never lowers it.",
+                t.login.name
+            ),
+            log_out,
+        )],
+    ));
+    let series = app.anilist_series();
+    let rows = if series.is_empty() {
+        vec![
+            text("Series you read or add to the library show here.")
+                .size(13)
+                .color(colors().muted)
+                .into(),
+        ]
+    } else {
+        series.into_iter().map(|s| link_row(page, s)).collect()
+    };
+    out.push(
+        column![
+            group(Some("Series on AniList"), rows),
+            text(
+                "Pick which AniList entry each series is. Opening a series takes in \
+                 AniList's progress when it's ahead of hon's."
+            )
+            .size(12)
+            .color(colors().faint),
+        ]
+        .spacing(10)
+        .into(),
+    );
+    out
+}
+
+/// What came of the last thing done on the Tracking pane.
+fn anilist_status(page: &crate::anilist::Page) -> Option<Element<'_, Message>> {
+    let (glyph, color, message) = match (&page.error, &page.notice) {
+        (Some(e), _) => (icon::ALERT, colors().danger, e.as_str()),
+        (None, Some(n)) => (icon::CIRCLE_CHECK, colors().accent, n.as_str()),
+        (None, None) => return None,
+    };
+    Some(
+        container(
+            row![
+                icon(glyph, 16.0).color(color),
+                text(message).size(13).width(Length::Fill)
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(theme::fill(theme::alpha(color, 0.1), 10.0))
+        .into(),
+    )
+}
+
+/// Logging in: a button, then where to paste the token AniList shows.
+fn login_rows(page: &crate::anilist::Page) -> Vec<Element<'_, Message>> {
+    if !page.pasting {
+        let log_in = button(
+            row![
+                icon(icon::LOG_IN, 14.0),
+                text("Log in").font(theme::BOLD).size(13)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::AniList(AniListMsg::LogIn))
+        .padding([7, 16])
+        .style(theme::primary);
+        return vec![setting(
+            "Not logged in",
+            "Log in and the chapters you read go to your AniList list, where Mihon and \
+             other apps see them.",
+            log_in,
+        )];
+    }
+    let open_again = button(
+        row![
+            icon(icon::EXTERNAL, 14.0),
+            text("Open again").font(theme::SEMI).size(13)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::AniList(AniListMsg::OpenPage))
+    .padding([7, 16])
+    .style(theme::secondary);
+    let input = text_input("Token", &page.token)
+        .id(crate::anilist::TOKEN_INPUT)
+        .secure(true)
+        .on_input(|t| Message::AniList(AniListMsg::Token(t)))
+        .on_submit(Message::AniList(AniListMsg::Check))
+        .padding([8, 12])
+        .size(13)
+        .width(Length::Fill)
+        .style(theme::search);
+    let ready = !page.checking && !page.token.trim().is_empty();
+    let save = button(
+        text(if page.checking {
+            "Checking…"
+        } else {
+            "Log in"
+        })
+        .font(theme::BOLD)
+        .size(13),
+    )
+    .on_press_maybe(ready.then_some(Message::AniList(AniListMsg::Check)))
+    .padding([8, 16])
+    .style(theme::primary);
+    let cancel = button(text("Cancel").font(theme::SEMI).size(13))
+        .on_press(Message::AniList(AniListMsg::CancelLogIn))
+        .padding([8, 12])
+        .style(theme::ghost);
+    vec![
+        setting(
+            "Approve hon on AniList",
+            "AniList opened in your browser. Approve hon there, then paste the token it \
+             shows here.",
+            open_again,
+        ),
+        row![input, save, cancel]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .padding([15, 0])
+            .into(),
+    ]
+}
+
+/// A library series, what it's linked to, and the AniList entries to pick from while
+/// picking.
+fn link_row<'a>(page: &'a crate::anilist::Page, s: &'a Series) -> Element<'a, Message> {
+    let link = page.links.get(&s.id);
+    let picking = page.picking.as_ref().filter(|p| p.series == s.id);
+    let control = match picking {
+        Some(_) => button(text("Cancel").font(theme::SEMI).size(13))
+            .on_press(Message::AniList(AniListMsg::CancelPick))
+            .padding([7, 16])
+            .style(theme::ghost),
+        None => button(
+            text(if link.is_some() { "Change" } else { "Pick" })
+                .font(theme::SEMI)
+                .size(13),
+        )
+        .on_press(Message::AniList(AniListMsg::Pick(s.id, s.title.clone())))
+        .padding([7, 16])
+        .style(theme::secondary),
+    };
+    let head = setting(&s.title, crate::anilist::status(link), control);
+    match picking {
+        Some(p) => column![head, entry_picker(p, link)].into(),
+        None => head,
+    }
+}
+
+/// AniList's matches for the series being picked, and not tracking it.
+fn entry_picker<'a>(
+    p: &'a crate::anilist::Picking,
+    link: Option<&'a hon_core::db::Link>,
+) -> Element<'a, Message> {
+    let choice = |glyph_on: bool, label: String, choice: Choice| -> Element<'a, Message> {
+        button(
+            row![
+                icon(
+                    if glyph_on {
+                        icon::CIRCLE_CHECK
+                    } else {
+                        icon::CIRCLE
+                    },
+                    15.0
+                )
+                .color(if glyph_on {
+                    colors().accent
+                } else {
+                    colors().faint
+                }),
+                text(label)
+                    .size(14)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::AniList(AniListMsg::Choose(choice)))
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(theme::ghost)
+        .into()
+    };
+    let body: Element<'a, Message> = match &p.matches {
+        None => text("Searching AniList…")
+            .size(13)
+            .color(colors().muted)
+            .into(),
+        Some(Err(e)) => text(e.as_str()).size(13).color(colors().danger).into(),
+        Some(Ok(matches)) => {
+            let current = link.and_then(|l| l.remote_id);
+            let mut list = Column::new().spacing(2);
+            if matches.is_empty() {
+                list = list.push(
+                    text(format!("AniList has nothing called \"{}\".", p.title))
+                        .size(13)
+                        .color(colors().muted),
+                );
+            }
+            for m in matches {
+                list = list.push(choice(
+                    current == Some(m.id),
+                    match_line(m),
+                    Choice::Link(m.clone()),
+                ));
+            }
+            let untracked = link.is_some_and(|l| l.remote_id.is_none());
+            list.push(choice(
+                untracked,
+                "Don't track it".into(),
+                Choice::DontTrack,
+            ))
+            .into()
+        }
+    };
+    container(body)
+        .padding(Padding {
+            bottom: 12.0,
+            ..Padding::ZERO
+        })
+        .into()
+}
+
 /// The keys of `config.toml` only the terminal app uses.
 fn terminal_settings(app: &App) -> Vec<Element<'_, Message>> {
     let Some(config) = app.config() else {
@@ -2562,12 +2830,13 @@ fn about_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>> {
         .padding([7, 16])
         .style(theme::secondary);
     let tracking = match &ctx.tracking {
-        Some(t) => format!(
-            "Signed in as {}. Chapters you finish go to your list.",
-            t.login.name
-        ),
-        None => "Not signed in. Run hon login in a terminal to sync progress.".to_string(),
+        Some(t) => format!("Logged in to AniList as {}.", t.login.name),
+        None => "Not logged in to AniList.".to_string(),
     };
+    let account = button(text("Manage").font(theme::SEMI).size(13))
+        .on_press(Message::SettingsPane(Pane::Tracking))
+        .padding([7, 16])
+        .style(theme::secondary);
     let data = app
         .data_dir()
         .map(hon::config::collapse_home)
@@ -2577,7 +2846,7 @@ fn about_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>> {
             None,
             vec![
                 setting("Sources", installed, manage),
-                setting("AniList", tracking, space()),
+                setting("Tracking", tracking, account),
                 setting("Your data", data, space()),
                 setting(
                     "Setup",

@@ -513,3 +513,81 @@ fn settings_short() {
     h.send(Message::SettingsPane(crate::views::Pane::Appearance));
     h.shot("settings-short");
 }
+
+/// Settings → Tracking logged out, pasting a token, then logged in with a made-up login (in
+/// the copy's `anilist.json`) and picking an entry. Asks AniList nothing.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn anilist() {
+    use hon::commands::track::Choice;
+    use hon_core::track::Match;
+    use hon_core::track::login::Login;
+
+    use crate::anilist::{Msg, Picking};
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    assert!(
+        h.app.ctx.as_ref().unwrap().tracking.is_none(),
+        "use a copy without anilist.json"
+    );
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::SettingsPane(crate::views::Pane::Tracking));
+    h.shot("anilist-logged-out");
+    // As LogIn leaves it, without opening a browser.
+    h.app.anilist.pasting = true;
+    h.send(Message::AniList(Msg::Token("not a real token".into())));
+    h.shot("anilist-pasting");
+    h.send(Message::AniList(Msg::Checked(Err(
+        "AniList didn't accept that token".into(),
+    ))));
+    h.shot("anilist-refused");
+    let login = Login {
+        token: "not a real token".into(),
+        user_id: 1,
+        name: "snapshot".into(),
+    };
+    h.send(Message::AniList(Msg::Checked(Ok(login))));
+    assert!(
+        h.app.ctx.as_ref().unwrap().tracking.is_some(),
+        "logging in starts tracking"
+    );
+    h.shot("anilist-logged-in");
+    let Some(first) = h
+        .app
+        .anilist_series()
+        .first()
+        .map(|s| (s.id, s.title.clone()))
+    else {
+        return;
+    };
+    let m = |id, title: &str, year| Match {
+        id,
+        title: title.into(),
+        format: Some("MANGA".into()),
+        year: Some(year),
+        chapters: None,
+    };
+    let matches = vec![
+        m(1, &first.1, 2014),
+        m(2, &format!("{} (Novel)", first.1), 2016),
+    ];
+    h.app.anilist.picking = Some(Picking {
+        series: first.0,
+        title: first.1.clone(),
+        matches: Some(Ok(matches.clone())),
+    });
+    h.shot("anilist-picking");
+    h.send(Message::AniList(Msg::Choose(Choice::Link(
+        matches[0].clone(),
+    ))));
+    h.shot("anilist-linked");
+    let size = h.size;
+    h.size = Size::new(940.0, 620.0);
+    h.shot("anilist-narrow");
+    h.size = size;
+    h.send(Message::AniList(Msg::LogOut));
+    assert!(h.app.ctx.as_ref().unwrap().tracking.is_none());
+    h.shot("anilist-logged-out-again");
+}

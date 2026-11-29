@@ -28,6 +28,7 @@ jiff.workspace = true
 # The desktop's light or dark mode and accent color; iced already builds it on Linux.
 mundy = { version = "0.2.3", default-features = false, features = ["async-io", "color-scheme", "accent-color"] }
 notify.workspace = true
+open.workspace = true
 reqwest.workspace = true
 rfd.workspace = true
 serde.workspace = true

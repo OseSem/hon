@@ -315,7 +315,14 @@ pub async fn login(
     open(AUTHORIZE_URL);
     write!(out, "Token (hidden): ")?;
     out.flush()?;
-    let token = read_token()?;
+    let login = check_token(endpoint, &read_token()?).await?;
+    login::save(&paths.tracking_file, &login)?;
+    writeln!(out, "Logged in to AniList as {}", login.name)?;
+    Ok(())
+}
+
+/// Asks AniList whose `token` (as pasted) is; the login to save when it's accepted.
+pub async fn check_token(endpoint: &str, token: &str) -> anyhow::Result<Login> {
     let token = token.trim();
     if token.is_empty() {
         bail!("no token pasted; nothing changed");
@@ -325,14 +332,11 @@ pub async fn login(
         Some(TrackError::LoggedOut) => anyhow::anyhow!("AniList didn't accept that token"),
         _ => e,
     })?;
-    let login = Login {
+    Ok(Login {
         token: token.to_string(),
         user_id,
-        name: name.clone(),
-    };
-    login::save(&paths.tracking_file, &login)?;
-    writeln!(out, "Logged in to AniList as {name}")?;
-    Ok(())
+        name,
+    })
 }
 
 /// Reads the pasted token from stdin. At a terminal it's read key by key with echo off:

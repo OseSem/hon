@@ -2,6 +2,7 @@
 //! that shows chapters as a long strip or page by page. Progress goes to the same database
 //! as the terminal app, so either one picks up where the other left off.
 
+mod anilist;
 mod covers;
 #[cfg(target_os = "macos")]
 mod glass;
@@ -19,14 +20,15 @@ mod views;
 mod watch;
 mod welcome;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use hon::commands::Ctx;
-use hon::commands::track::Tracking;
+use hon::commands::all_chapters;
+use hon::commands::track::{Tracking, take_in, with_timeout};
 use hon::config::{Config, Paths, Setting, collapse_home};
 use hon_core::db::{Db, LibraryEntry, Progress, Series, resume_chapter, resume_page};
 use hon_core::download::downloaded;
@@ -78,7 +80,7 @@ fn main() -> iced::Result {
         let _inside = rt.enter();
         start().map_err(|e| format!("{e:#}"))
     };
-    let ctx = started.as_ref().ok().map(|s| s.ctx.clone());
+    let latest = started.as_ref().ok().map(|s| s.latest.clone());
     let boot = Cell::new(Some((started, launch)));
     let handle = rt.handle().clone();
     let result = iced::application(
@@ -108,7 +110,8 @@ fn main() -> iced::Result {
         .into_iter()
         .fold(result, |app, font| app.font(font))
         .run();
-    if let Some(ctx) = ctx {
+    if let Some(latest) = latest {
+        let ctx = latest.borrow().clone();
         rt.block_on(ctx.finish_tracking());
     }
     result
@@ -231,6 +234,8 @@ impl Launch {
 
 struct Started {
     ctx: Rc<Ctx>,
+    /// The context in use, which logging in or out of AniList swaps: sent from at exit.
+    latest: Rc<RefCell<Rc<Ctx>>>,
     /// Kept outside `ctx`, which can't change, so installing a source shows up at once.
     sources: Vec<Arc<dyn Source>>,
     sources_page: sources::Page,
@@ -262,13 +267,15 @@ fn start() -> anyhow::Result<Started> {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
+    let ctx = Rc::new(Ctx {
+        sources: Vec::new(),
+        db,
+        config: config.clone(),
+        tracking,
+    });
     Ok(Started {
-        ctx: Rc::new(Ctx {
-            sources: Vec::new(),
-            db,
-            config: config.clone(),
-            tracking,
-        }),
+        latest: Rc::new(RefCell::new(ctx.clone())),
+        ctx,
         sources,
         sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
         covers: Covers::new(data.join("covers")),
@@ -447,11 +454,18 @@ pub enum Message {
     SettingsPane(views::Pane),
     /// The viewer command, as it's typed.
     ViewerDraft(String),
+    AniList(anilist::Msg),
+    /// AniList's number for a series opened (series id, entry id), or the note to show
+    /// when it couldn't be asked and that's worth saying.
+    Pulled(i64, i64, Result<u32, Option<String>>),
 }
 
 pub struct App {
     rt: Handle,
     ctx: Result<Rc<Ctx>, String>,
+    /// Shared with `main`, which sends queued progress from it at exit.
+    latest: Option<Rc<RefCell<Rc<Ctx>>>>,
+    anilist: anilist::Page,
     /// The installed sources. `ctx.sources` stays empty in the GUI.
     pub sources: Vec<Arc<dyn Source>>,
     sources_page: Option<sources::Page>,
@@ -731,9 +745,10 @@ pub fn cover_key(title: &str) -> String {
 
 impl App {
     fn boot(started: Result<Started, String>, launch: Launch, rt: Handle) -> (App, Task<Message>) {
-        let (ctx, sources, page, covers, store, paths, config, local) = match started {
+        let (ctx, latest, sources, page, covers, store, paths, config, local) = match started {
             Ok(s) => (
                 Ok(s.ctx),
+                Some(s.latest),
                 s.sources,
                 Some(s.sources_page),
                 Some(s.covers),
@@ -742,7 +757,7 @@ impl App {
                 Some(s.config),
                 Some(s.local),
             ),
-            Err(e) => (Err(e), Vec::new(), None, None, None, None, None, None),
+            Err(e) => (Err(e), None, Vec::new(), None, None, None, None, None, None),
         };
         let viewer_draft = config
             .as_ref()
@@ -764,6 +779,8 @@ impl App {
         let mut app = App {
             rt,
             ctx,
+            latest,
+            anilist: anilist::Page::default(),
             sources,
             sources_page: page,
             paths,
@@ -1251,6 +1268,11 @@ impl App {
                         }
                         Task::none()
                     }
+                    Screen::Settings => {
+                        let task = self.refresh_library();
+                        self.refresh_anilist(&ctx);
+                        task
+                    }
                     _ => self.refresh_library(),
                 }
             }
@@ -1499,10 +1521,11 @@ impl App {
                 match group {
                     Some(group) => {
                         view.set_group(*group);
+                        let pull = self.pull(&ctx, i);
                         if read || self.resumes(i) {
-                            return self.continue_in(i);
+                            return Task::batch([pull, self.continue_in(i)]);
                         }
-                        Task::none()
+                        pull
                     }
                     None => {
                         let title = view.series.title.clone();
@@ -1526,16 +1549,18 @@ impl App {
                             self.notes.push(format!("{e:#}"));
                         }
                         self.tabs[i].series.set_group(group);
+                        let pull = self.pull(&ctx, i);
                         if read || self.resumes(i) {
-                            return self.continue_in(i);
+                            return Task::batch([pull, self.continue_in(i)]);
                         }
+                        pull
                     }
                     Err(e) => {
                         view.failed = Some(e);
                         self.tabs[i].opening = false;
+                        Task::none()
                     }
                 }
-                Task::none()
             }
             Message::CoverLoaded(key, cover) => {
                 let found = cover.image.is_some();
@@ -1731,13 +1756,123 @@ impl App {
             }
             Message::SettingsPane(pane) => {
                 self.settings_pane = pane;
+                if pane == views::Pane::Tracking {
+                    self.refresh_anilist(&ctx);
+                }
                 Task::none()
             }
             Message::ViewerDraft(draft) => {
                 self.viewer_draft = draft;
                 Task::none()
             }
+            Message::AniList(msg) => {
+                let Some(file) = self.paths.as_ref().map(|p| p.tracking_file.clone()) else {
+                    return Task::none();
+                };
+                let (task, changed) = self.anilist.update(msg, &ctx, &file, &self.rt);
+                if changed {
+                    self.restart_tracking();
+                }
+                task.map(Message::AniList)
+            }
+            Message::Pulled(series, entry, pulled) => {
+                let remote = match pulled {
+                    Ok(remote) => remote,
+                    Err(note) => {
+                        self.notes.extend(note);
+                        return Task::none();
+                    }
+                };
+                let (Some(t), Some(i)) = (&ctx.tracking, self.tab_of(series)) else {
+                    return Task::none();
+                };
+                let Some(group) = &self.tabs[i].series.group else {
+                    return Task::none();
+                };
+                let chapters = all_chapters(group);
+                let taken = take_in(&ctx.db, t, series, &chapters, entry, remote)
+                    .and_then(|()| ctx.db.progress(series));
+                match taken {
+                    Ok(progress) => self.tabs[i].series.progress = progress,
+                    Err(e) => self
+                        .notes
+                        .push(format!("couldn't take in AniList's progress: {e:#}")),
+                }
+                Task::none()
+            }
         }
+    }
+
+    /// Asks AniList for its number for the series in tab `i`, once its chapters are known,
+    /// when it's linked to an entry.
+    fn pull(&self, ctx: &Ctx, i: usize) -> Task<Message> {
+        let series = self.tabs[i].series.series.id;
+        let (Some(t), Some(entry)) = (&ctx.tracking, linked_anilist(ctx, series)) else {
+            return Task::none();
+        };
+        let tracker = t.tracker.clone();
+        let job = self.rt.spawn(async move {
+            with_timeout(tracker.entry(entry))
+                .await
+                .map(|e| e.progress.unwrap_or(0))
+                // Only an expired login or a rate limit is worth a note: offline, reading
+                // goes on and the queue catches up later.
+                .map_err(|e| {
+                    e.downcast_ref::<hon_core::track::TrackError>()
+                        .map(ToString::to_string)
+                })
+        });
+        Task::perform(job, move |r| {
+            Message::Pulled(series, entry, r.unwrap_or(Err(None)))
+        })
+    }
+
+    /// Starts tracking again with the login saved now, or none, after logging in or out.
+    fn restart_tracking(&mut self) {
+        let (Ok(old), Some(paths)) = (&self.ctx, &self.paths) else {
+            return;
+        };
+        let tracking = {
+            let _inside = self.rt.enter();
+            Tracking::start(paths)
+        };
+        let built = tracking.and_then(|tracking| {
+            Ok(Ctx {
+                sources: Vec::new(),
+                db: Db::open(&paths.db_file)?,
+                config: old.config.clone(),
+                tracking,
+            })
+        });
+        match built {
+            Ok(ctx) => {
+                let ctx = Rc::new(ctx);
+                if let Some(latest) = &self.latest {
+                    *latest.borrow_mut() = ctx.clone();
+                }
+                self.refresh_anilist(&ctx);
+                self.ctx = Ok(ctx);
+            }
+            Err(e) => self.anilist.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// The library's series for Settings → Tracking, by title.
+    pub fn anilist_series(&self) -> Vec<&Series> {
+        let mut series: Vec<&Series> = self.library.iter().map(|e| &e.series).collect();
+        series.extend(&self.saved);
+        series.sort_by_cached_key(|s| (s.title.to_lowercase(), s.id));
+        series.dedup_by_key(|s| s.id);
+        series
+    }
+
+    fn refresh_anilist(&mut self, ctx: &Ctx) {
+        let ids: Vec<i64> = self.anilist_series().iter().map(|s| s.id).collect();
+        self.anilist.refresh(ctx, ids);
+    }
+
+    pub fn anilist(&self) -> &anilist::Page {
+        &self.anilist
     }
 
     /// The library folders as the config file should list them.
