@@ -245,7 +245,7 @@ impl Reader {
         match self.settings.fit {
             // Facing pages share one height and meet at the spine, the pair centered. Sized
             // from the space actually there, which the window's size alone doesn't tell.
-            Fit::Page if shown.len() > 1 && self.rotation % 2 == 0 => {
+            Fit::Page if shown.len() > 1 && self.rotation.is_multiple_of(2) => {
                 let aspects: Vec<f32> = shown
                     .iter()
                     .map(|&i| {

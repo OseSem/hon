@@ -6,6 +6,7 @@
 //! hon's files without `anilist.json`: reading to a chapter's end marks it read.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use futures::StreamExt;
 use iced::{Size, Task};
@@ -13,16 +14,25 @@ use iced_test::runtime::Action;
 
 use crate::{App, Launch, Message, Screen, Shelf, start};
 
+/// The palette is one global, so two harnesses at once would draw in each other's colours.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct Harness {
     pub app: App,
     rt: tokio::runtime::Runtime,
     out: PathBuf,
     pub size: Size,
+    _turn: MutexGuard<'static, ()>,
 }
 
 impl Harness {
     pub fn boot(out: &Path, launch: Launch) -> Harness {
         crate::abort_on_panic();
+        let turn = one_at_a_time();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -37,6 +47,7 @@ impl Harness {
             rt,
             out: out.to_path_buf(),
             size: crate::WINDOW,
+            _turn: turn,
         };
         harness.run(task);
         harness
@@ -44,12 +55,14 @@ impl Harness {
 
     /// The app booted from `started`, with nothing rendered: for tests that drive it.
     pub fn from(started: crate::Started, rt: tokio::runtime::Runtime) -> Harness {
+        let turn = one_at_a_time();
         let (app, task) = App::boot(Ok(started), Launch::default(), rt.handle().clone());
         let mut harness = Harness {
             app,
             rt,
             out: PathBuf::new(),
             size: crate::WINDOW,
+            _turn: turn,
         };
         harness.run(task);
         harness
@@ -88,12 +101,13 @@ impl Harness {
         std::thread::sleep(std::time::Duration::from_millis(400));
         let snapshot = ui.snapshot(&self.app.theme()).unwrap();
         let path = self.out.join(format!("{name}.png"));
+        // Only `<name>-<renderer>.png`: `home` mustn't take `home-light-<renderer>.png` with it.
         for old in std::fs::read_dir(&self.out).into_iter().flatten().flatten() {
-            if old
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&format!("{name}-"))
-            {
+            let file = old.file_name().to_string_lossy().into_owned();
+            let renderer = file
+                .strip_prefix(&format!("{name}-"))
+                .and_then(|rest| rest.strip_suffix(".png"));
+            if renderer.is_some_and(|r| !r.contains('-')) {
                 let _ = std::fs::remove_file(old.path());
             }
         }
