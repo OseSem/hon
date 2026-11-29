@@ -357,6 +357,7 @@ pub enum Message {
     PickFolder(Folder),
     Picked(Folder, Option<PathBuf>),
     RemoveFolder(usize),
+    SettingsPane(views::Pane),
     /// The viewer command, as it's typed.
     ViewerDraft(String),
 }
@@ -383,6 +384,7 @@ pub struct App {
     settings_store: Option<settings::Store>,
     prefs: Prefs,
     screen: Screen,
+    settings_pane: views::Pane,
     /// Showing the keyboard shortcuts.
     help: bool,
     /// The series page lists unread chapters only.
@@ -651,6 +653,7 @@ impl App {
             settings_store: store,
             prefs,
             screen: Screen::Home,
+            settings_pane: views::Pane::default(),
             help: false,
             unread_only: false,
             library: Vec::new(),
@@ -925,6 +928,10 @@ impl App {
 
     pub fn viewer_draft(&self) -> &str {
         &self.viewer_draft
+    }
+
+    pub fn settings_pane(&self) -> views::Pane {
+        self.settings_pane
     }
 
     /// Installed plugin sources, leaving out Local.
@@ -1300,6 +1307,10 @@ impl App {
                 }
                 folders.remove(i);
                 self.set_config(Setting::Library(folders))
+            }
+            Message::SettingsPane(pane) => {
+                self.settings_pane = pane;
+                Task::none()
             }
             Message::ViewerDraft(draft) => {
                 self.viewer_draft = draft;

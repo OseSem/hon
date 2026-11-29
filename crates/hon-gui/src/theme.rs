@@ -5,7 +5,7 @@
 use iced::border::Radius;
 use iced::font::{Family, Weight};
 use iced::widget::{
-    Text, button, container, overlay, pick_list, scrollable, slider, text, text_input,
+    Text, button, container, overlay, pick_list, scrollable, slider, text, text_input, toggler,
 };
 use iced::{Background, Border, Color, Font, Gradient, Shadow, Theme, Vector, color, gradient};
 
@@ -96,6 +96,9 @@ pub mod icon {
     pub const KEY: char = '\u{e4a7}';
     pub const ALERT: char = '\u{e07b}';
     pub const FOLDER_PLUS: char = '\u{e0de}';
+    pub const TERMINAL: char = '\u{e184}';
+    pub const INFO: char = '\u{e0fe}';
+    pub const APP_WINDOW: char = '\u{e42a}';
 }
 
 pub fn icon<'a>(glyph: char, size: f32) -> Text<'a> {
@@ -266,6 +269,45 @@ pub fn segment(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
             plain(Some(alpha(TEXT, 0.06)), TEXT, round(7.0))
         }
         _ => plain(None, MUTED, round(7.0)),
+    }
+}
+
+/// An on/off switch: yellow when on.
+pub fn switch(_: &Theme, status: toggler::Status) -> toggler::Style {
+    let (on, hovered) = match status {
+        toggler::Status::Active { is_toggled } => (is_toggled, false),
+        toggler::Status::Hovered { is_toggled } => (is_toggled, true),
+        toggler::Status::Disabled { is_toggled } => (is_toggled, false),
+    };
+    let track = match (on, hovered) {
+        (true, false) => ACCENT,
+        (true, true) => color!(0xffdf6e),
+        (false, false) => alpha(TEXT, 0.16),
+        (false, true) => alpha(TEXT, 0.24),
+    };
+    toggler::Style {
+        background: track.into(),
+        background_border_width: 0.0,
+        background_border_color: Color::TRANSPARENT,
+        foreground: if on { ON_ACCENT } else { TEXT }.into(),
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+        text_color: None,
+        border_radius: None,
+        padding_ratio: 0.14,
+    }
+}
+
+/// A key, as the keyboard settings show it.
+pub fn keycap(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(RAISED.into()),
+        border: Border {
+            color: LINE,
+            width: 1.0,
+            radius: Radius::from(6.0),
+        },
+        ..container::Style::default()
     }
 }
 

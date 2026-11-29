@@ -191,6 +191,12 @@ fn snapshots() {
         assert_eq!(h.app.config().unwrap().library.len(), folders.len());
     }
     h.send(Message::Nav(Screen::Settings));
-    h.size.height = 3000.0;
-    h.shot("settings");
+    for pane in crate::views::Pane::ALL {
+        h.send(Message::SettingsPane(pane));
+        h.shot(&format!("settings-{pane:?}").to_lowercase());
+    }
+    // At the smallest window the settings list and the widest rows still fit.
+    h.size = Size::new(940.0, 620.0);
+    h.send(Message::SettingsPane(crate::views::Pane::Reading));
+    h.shot("settings-narrow");
 }

@@ -11,7 +11,7 @@ use hon_core::model::SourceId;
 use hon_core::search::TitleGroup;
 use iced::widget::{
     Column, Row, button, center, column, container, grid, image, mouse_area, opaque, pick_list,
-    row, scrollable, space, stack, text, text_input, tooltip,
+    row, scrollable, space, stack, text, text_input, toggler, tooltip,
 };
 use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 
@@ -1730,286 +1730,377 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
     .into()
 }
 
+/// A part of the settings screen, picked in its list on the left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pane {
+    #[default]
+    Reading,
+    Library,
+    Window,
+    Terminal,
+    Keyboard,
+    About,
+}
+
+impl Pane {
+    pub const ALL: [Pane; 6] = [
+        Pane::Reading,
+        Pane::Library,
+        Pane::Window,
+        Pane::Terminal,
+        Pane::Keyboard,
+        Pane::About,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Pane::Reading => "Reading",
+            Pane::Library => "Library",
+            Pane::Window => "Window",
+            Pane::Terminal => "Terminal app",
+            Pane::Keyboard => "Keyboard",
+            Pane::About => "About",
+        }
+    }
+
+    fn glyph(self) -> char {
+        match self {
+            Pane::Reading => icon::BOOK,
+            Pane::Library => icon::LIBRARY,
+            Pane::Window => icon::APP_WINDOW,
+            Pane::Terminal => icon::TERMINAL,
+            Pane::Keyboard => icon::KEYBOARD,
+            Pane::About => icon::INFO,
+        }
+    }
+
+    fn summary(self) -> &'static str {
+        match self {
+            Pane::Reading => "How chapters show when you open them.",
+            Pane::Library => "Where comics are read from, and where downloads go.",
+            Pane::Window => "Tabs, and what happens when hon is opened again.",
+            Pane::Terminal => "Saved to config.toml, which hon in the terminal reads.",
+            Pane::Keyboard => "Keys that work while reading and around the app.",
+            Pane::About => "Your sources, AniList account and data.",
+        }
+    }
+}
+
 pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
+    let current = app.settings_pane();
+    let mut nav = Column::new().spacing(2).width(176);
+    for pane in Pane::ALL {
+        let on = pane == current;
+        nav = nav.push(
+            button(
+                row![
+                    icon(pane.glyph(), 16.0).color(if on { ACCENT } else { MUTED }),
+                    text(pane.name()).font(theme::SEMI).size(14),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::SettingsPane(pane))
+            .padding([9, 12])
+            .width(Length::Fill)
+            .style(theme::nav(on)),
+        );
+    }
+    let body = match current {
+        Pane::Reading => reading_settings(app),
+        Pane::Library => library_settings(app),
+        Pane::Window => window_settings(app),
+        Pane::Terminal => terminal_settings(app),
+        Pane::Keyboard => vec![group(None, keyboard_rows())],
+        Pane::About => about_settings(app, ctx),
+    };
+    let body = column![
+        column![
+            text(current.name()).font(theme::HEAVY).size(26),
+            text(current.summary()).size(14).color(MUTED),
+        ]
+        .spacing(6),
+        Column::with_children(body).spacing(28),
+    ]
+    .spacing(28)
+    .max_width(720);
+    scroll_page(
+        column![
+            text("Settings").font(theme::BLACK).size(38),
+            row![nav, body].spacing(36),
+        ]
+        .spacing(28),
+    )
+}
+
+/// A setting: its name, and a line of help when there's one, with `control` at the end.
+fn setting<'a>(
+    name: &'a str,
+    help: impl text::IntoFragment<'a>,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let help = help.into_fragment();
+    let mut label = column![text(name).font(theme::SEMI).size(15)].spacing(3);
+    if !help.is_empty() {
+        label = label.push(
+            text(help)
+                .size(13)
+                .color(MUTED)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    row![label.width(Length::Fill), control.into()]
+        .spacing(24)
+        .align_y(Alignment::Center)
+        .padding([15, 0])
+        .into()
+}
+
+/// Rows in a card, a hairline between each, under an optional heading.
+fn group<'a>(title: Option<&'a str>, rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut card = Column::new();
+    for (i, row) in rows.into_iter().enumerate() {
+        if i > 0 {
+            card = card.push(
+                container(space())
+                    .width(Length::Fill)
+                    .height(1)
+                    .style(theme::fill(theme::alpha(TEXT, 0.07), 0.0)),
+            );
+        }
+        card = card.push(row);
+    }
+    let card = container(card)
+        .padding([2, 20])
+        .width(Length::Fill)
+        .style(theme::fill(theme::SURFACE, 12.0));
+    match title {
+        Some(title) => column![
+            container(text(title).font(theme::BOLD).size(14).color(MUTED)).padding([0, 4]),
+            card
+        ]
+        .spacing(10)
+        .into(),
+        None => card.into(),
+    }
+}
+
+fn switch<'a>(on: bool, change: impl Fn(bool) -> Message + 'a) -> Element<'a, Message> {
+    toggler(on)
+        .on_toggle(change)
+        .size(22)
+        .style(theme::switch)
+        .into()
+}
+
+fn reading_settings(app: &App) -> Vec<Element<'_, Message>> {
     let r = &app.prefs.reader;
     let choice =
-        |label: &'a str, on: bool, change: Pref| seg_text(label, on, Message::Pref(change));
-    let setting =
-        |name: &'a str, help: &'a str, control: Element<'a, Message>| -> Element<'a, Message> {
-            row![
-                column![
-                    text(name).font(theme::SEMI).size(15),
-                    text(help).size(12).color(MUTED)
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-                control
-            ]
-            .spacing(24)
-            .align_y(Alignment::Center)
-            .padding([14, 0])
-            .into()
-        };
-    let section = |title: &'a str, rows: Vec<Element<'a, Message>>| -> Element<'a, Message> {
-        container(
-            column![
-                text(title).font(theme::HEAVY).size(20),
-                Column::with_children(rows)
-            ]
-            .spacing(6),
-        )
-        .padding([22, 26])
-        .width(Length::Fill)
-        .style(theme::fill(theme::SURFACE, 14.0))
-        .into()
+        |label: &'static str, on: bool, change: Pref| seg_text(label, on, Message::Pref(change));
+    let pages = r.mode == Mode::Pages;
+    let in_pages = if pages {
+        ""
+    } else {
+        "Used when showing pages."
     };
-    let reading = section(
-        "Reading",
-        vec![
-            setting(
-                "Show chapters as",
-                "A long strip you scroll, or pages you turn.",
-                segmented(vec![
-                    choice("Strip", r.mode == Mode::Strip, Pref::Mode(Mode::Strip)),
-                    choice("Pages", r.mode == Mode::Pages, Pref::Mode(Mode::Pages)),
-                ]),
-            ),
-            setting(
-                "Page order",
-                "Manga reads right to left; most webtoons and comics left to right.",
-                segmented(vec![
-                    choice("Right to left", r.right_to_left, Pref::RightToLeft(true)),
-                    choice("Left to right", !r.right_to_left, Pref::RightToLeft(false)),
-                ]),
-            ),
-            setting(
-                "Two pages side by side",
-                "In pages, show facing pages like an open book. The first page stays alone.",
-                segmented(vec![
-                    choice("On", r.two_pages, Pref::TwoPages(true)),
-                    choice("Off", !r.two_pages, Pref::TwoPages(false)),
-                ]),
-            ),
-            setting(
-                "Page size",
-                "In pages, fit the whole page in the window, or its width and scroll the rest.",
-                segmented(vec![
-                    choice("Whole page", r.fit == Fit::Page, Pref::Fit(Fit::Page)),
-                    choice("Width", r.fit == Fit::Width, Pref::Fit(Fit::Width)),
-                ]),
-            ),
-            setting(
+    vec![
+        group(
+            Some("Layout"),
+            vec![
+                setting(
+                    "Show chapters as",
+                    "A long strip you scroll, or pages you turn.",
+                    segmented(vec![
+                        choice("Strip", !pages, Pref::Mode(Mode::Strip)),
+                        choice("Pages", pages, Pref::Mode(Mode::Pages)),
+                    ]),
+                ),
+                setting(
+                    "Page order",
+                    "Manga reads right to left.",
+                    segmented(vec![
+                        choice("Right to left", r.right_to_left, Pref::RightToLeft(true)),
+                        choice("Left to right", !r.right_to_left, Pref::RightToLeft(false)),
+                    ]),
+                ),
+                setting(
+                    "Two pages side by side",
+                    if pages {
+                        "Like an open book. The first page stays alone."
+                    } else {
+                        "Used when showing pages. The first page stays alone."
+                    },
+                    switch(r.two_pages, |on| Message::Pref(Pref::TwoPages(on))),
+                ),
+                setting(
+                    "Page size",
+                    in_pages,
+                    segmented(vec![
+                        choice("Fit", r.fit == Fit::Page, Pref::Fit(Fit::Page)),
+                        choice("Width", r.fit == Fit::Width, Pref::Fit(Fit::Width)),
+                        choice("Height", r.fit == Fit::Height, Pref::Fit(Fit::Height)),
+                        choice("Original", r.fit == Fit::Original, Pref::Fit(Fit::Original)),
+                    ]),
+                ),
+            ],
+        ),
+        group(
+            Some("Look"),
+            vec![setting(
                 "Behind the pages",
-                "Black hides the window's edges; paper matches pages with white margins.",
+                "Black hides the window's edges; white suits pages with white margins.",
                 segmented(vec![
-                    choice(
-                        "Dark",
-                        r.backdrop == Backdrop::Ink,
-                        Pref::Backdrop(Backdrop::Ink),
-                    ),
+                    choice("Dark", r.backdrop == Backdrop::Ink, Pref::Backdrop(Backdrop::Ink)),
                     choice(
                         "Black",
                         r.backdrop == Backdrop::Black,
                         Pref::Backdrop(Backdrop::Black),
                     ),
+                    choice("Grey", r.backdrop == Backdrop::Gray, Pref::Backdrop(Backdrop::Gray)),
                     choice(
-                        "Paper",
+                        "White",
                         r.backdrop == Backdrop::Paper,
                         Pref::Backdrop(Backdrop::Paper),
                     ),
                 ]),
-            ),
-        ],
-    );
-    let library_section = section(
-        "Artwork and discovery",
-        vec![setting(
-            "Use AniList",
-            "Covers, banners, descriptions and trending come from anilist.co, looked up by title and kept on disk.",
-            segmented(vec![
-                choice("On", app.prefs.covers, Pref::Covers(true)),
-                choice("Off", !app.prefs.covers, Pref::Covers(false)),
-            ]),
-        )],
-    );
-    let library = library_settings(app, &setting);
-    let terminal = terminal_settings(app, &setting);
-    let data = app
-        .data_dir()
-        .map(|d| d.display().to_string())
-        .unwrap_or_default();
-    let mut names: Vec<String> = app
-        .plugin_sources()
-        .iter()
-        .map(|s| s.id().name().to_string())
-        .collect();
-    names.sort();
-    let installed = match names.len() {
-        0 => "None installed".to_string(),
-        _ => names.join(", "),
-    };
-    let manage = button(text("Manage").font(theme::BOLD).size(13))
-        .on_press(Message::Nav(Screen::Sources))
-        .padding([7, 16])
-        .style(theme::secondary);
-    let tracking = match &ctx.tracking {
-        Some(t) => format!("Signed in as {}", t.login.name),
-        None => "Not signed in. Run hon login in a terminal.".to_string(),
-    };
-    let about = section(
-        "hon",
-        vec![
-            setting(
-                "Sources",
-                "Installed from plugin repos, on the Sources screen.",
-                row![text(installed).size(13).color(MUTED), manage]
-                    .spacing(14)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ),
-            setting(
-                "AniList progress",
-                "Chapters you finish are sent to your AniList list.",
-                text(tracking).size(13).color(MUTED).into(),
-            ),
-            setting(
-                "Your data",
-                "Progress is shared with hon in the terminal.",
-                text(data).size(12).color(FAINT).into(),
-            ),
-            setting(
-                "Version",
-                "hon-gui, from the hon workspace.",
-                text(env!("CARGO_PKG_VERSION")).size(13).color(MUTED).into(),
-            ),
-        ],
-    );
-    let keys = section(
-        "Keyboard",
-        vec![container(shortcut_table()).padding([10, 0]).into()],
-    );
-    scroll_page(
-        column![
-            text("Settings").font(theme::BLACK).size(38),
-            reading,
-            section("Library", library),
-            library_section,
-            section(
-                "Window",
-                vec![
-                    setting(
-                        "Tabs",
-                        "Open each series in a tab of its own, and keep the tabs for next time. Off, opening a series closes the one open.",
-                        segmented(vec![
-                            choice("On", app.prefs.tabs, Pref::Tabs(true)),
-                            choice("Off", !app.prefs.tabs, Pref::Tabs(false)),
-                        ]),
-                    ),
-                    setting(
-                        "One window",
-                        "Opening hon again, or a comic with it from another app, uses the window that's open. Takes effect the next time hon starts.",
-                        segmented(vec![
-                            choice("On", app.prefs.one_window, Pref::OneWindow(true)),
-                            choice("Off", !app.prefs.one_window, Pref::OneWindow(false)),
-                        ]),
-                    ),
-                ],
-            ),
-            section("Terminal app", terminal),
-            keys,
-            about,
-        ]
-        .spacing(18)
-        .max_width(920),
-    )
-}
-
-/// A settings row: its name and help on the left, its control on the right.
-type SettingRow<'a> = dyn Fn(&'a str, &'a str, Element<'a, Message>) -> Element<'a, Message>;
-
-/// Where comics are read from and downloads go: `library` and the download keys of
-/// `config.toml`, which the terminal app reads too.
-fn library_settings<'a>(app: &'a App, setting: &SettingRow<'a>) -> Vec<Element<'a, Message>> {
-    let Some(config) = app.config() else {
-        return Vec::new();
-    };
-    let mut folders = Column::new().spacing(2);
-    for (i, dir) in config.library.iter().enumerate() {
-        let remove = button(icon(icon::CLOSE, 13.0))
-            .on_press(Message::RemoveFolder(i))
-            .padding(6)
-            .style(theme::round_icon(false));
-        folders = folders.push(folder_line(
-            dir,
-            tip(remove, "Stop reading this folder", tooltip::Position::Left),
-        ));
-    }
-    let add = button(
+            )],
+        ),
         row![
-            icon(icon::FOLDER_PLUS, 14.0),
-            text("Add folder").font(theme::SEMI).size(13)
+            icon(icon::SLIDERS, 14.0).color(FAINT),
+            text("Brightness, colour, click zones and the rest are in the reader: press o while reading.")
+                .size(13)
+                .color(FAINT),
         ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .on_press(Message::PickFolder(Folder::Library))
-    .padding([7, 14])
-    .style(theme::secondary);
-    let format = config.format;
-    let choose = |label: &'a str, f: Format| {
-        seg_text(label, format == f, Message::Config(Setting::Format(f)))
-    };
-    let change = button(text("Change").font(theme::SEMI).size(13))
-        .on_press(Message::PickFolder(Folder::Downloads))
-        .padding([7, 14])
-        .style(theme::secondary);
-    vec![
-        setting(
-            "Library folders",
-            "Each folder in them is a series, and each comic file or folder of images in a series a chapter. Changes show up as you make them.",
-            add.into(),
-        ),
-        folders.into(),
-        setting(
-            "Downloads",
-            "Where downloaded chapters go. They're part of the library too.",
-            change.into(),
-        ),
-        folder_line(&config.download_dir, space().into()),
-        setting(
-            "Download as",
-            "PDF and CBZ open in most comic readers; images are one file per page.",
-            segmented(vec![
-                choose("PDF", Format::Pdf),
-                choose("CBZ", Format::Cbz),
-                choose("Images", Format::Images),
-            ]),
-        ),
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding([0, 4])
+        .into(),
     ]
 }
 
-/// A folder as the settings list it, with `end` at the row's end.
-fn folder_line<'a>(dir: &std::path::Path, end: Element<'a, Message>) -> Element<'a, Message> {
-    container(
-        row![
-            icon(icon::FOLDER, 14.0).color(MUTED),
-            text(hon::config::collapse_home(dir))
-                .size(13)
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::WordOrGlyph),
-            end,
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .padding([8, 14])
-    .width(Length::Fill)
-    .style(theme::fill(theme::alpha(TEXT, 0.04), 8.0))
+/// Where comics are read from and downloads go: `library` and the download keys of
+/// `config.toml`, which the terminal app reads too; and AniList artwork.
+fn library_settings(app: &App) -> Vec<Element<'_, Message>> {
+    let mut out = Vec::new();
+    if let Some(config) = app.config() {
+        let mut folders: Vec<Element<'_, Message>> = Vec::new();
+        for (i, dir) in config.library.iter().enumerate() {
+            let remove = button(icon(icon::CLOSE, 14.0))
+                .on_press(Message::RemoveFolder(i))
+                .padding(7)
+                .style(theme::round_icon(false));
+            folders.push(folder_row(
+                dir,
+                tip(remove, "Stop reading this folder", tooltip::Position::Left),
+            ));
+        }
+        if folders.is_empty() {
+            folders.push(
+                container(
+                    text("No folders yet. Each folder in one becomes a series, its comic files and image folders the chapters.")
+                        .size(13)
+                        .color(MUTED),
+                )
+                .padding([16, 0])
+                .into(),
+            );
+        }
+        folders.push(
+            container(
+                button(
+                    row![
+                        icon(icon::FOLDER_PLUS, 15.0).color(ACCENT),
+                        text("Add folder").font(theme::SEMI).size(14).color(TEXT)
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::PickFolder(Folder::Library))
+                .padding([8, 10])
+                .style(theme::ghost),
+            )
+            .padding([8, 0])
+            .into(),
+        );
+        out.push(group(Some("Library folders"), folders));
+
+        let format = config.format;
+        let choose = |label: &'static str, f: Format| {
+            seg_text(label, format == f, Message::Config(Setting::Format(f)))
+        };
+        let change = button(text("Change").font(theme::SEMI).size(13))
+            .on_press(Message::PickFolder(Folder::Downloads))
+            .padding([7, 16])
+            .style(theme::secondary);
+        out.push(group(
+            Some("Downloads"),
+            vec![
+                setting(
+                    "Save to",
+                    hon::config::collapse_home(&config.download_dir),
+                    change,
+                ),
+                setting(
+                    "Format",
+                    "PDF and CBZ open in most comic readers.",
+                    segmented(vec![
+                        choose("PDF", Format::Pdf),
+                        choose("CBZ", Format::Cbz),
+                        choose("Images", Format::Images),
+                    ]),
+                ),
+            ],
+        ));
+    }
+    out.push(group(
+        Some("Artwork"),
+        vec![setting(
+            "Look up artwork on AniList",
+            "Covers, banners, descriptions and trending, kept on disk.",
+            switch(app.prefs.covers, |on| Message::Pref(Pref::Covers(on))),
+        )],
+    ));
+    out
+}
+
+/// A library folder: its icon and path, with `end` at the row's end.
+fn folder_row<'a>(dir: &std::path::Path, end: Element<'a, Message>) -> Element<'a, Message> {
+    row![
+        icon(icon::FOLDER, 15.0).color(MUTED),
+        text(hon::config::collapse_home(dir))
+            .size(14)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        end,
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center)
+    .padding([10, 0])
     .into()
 }
 
+fn window_settings(app: &App) -> Vec<Element<'_, Message>> {
+    vec![group(
+        None,
+        vec![
+            setting(
+                "Open series in tabs",
+                "Each series gets a tab, and the tabs open again next time.",
+                switch(app.prefs.tabs, |on| Message::Pref(Pref::Tabs(on))),
+            ),
+            setting(
+                "Use one window",
+                "Opening hon or a comic again goes to the open window. Applies after a restart.",
+                switch(app.prefs.one_window, |on| {
+                    Message::Pref(Pref::OneWindow(on))
+                }),
+            ),
+        ],
+    )]
+}
+
 /// The keys of `config.toml` only the terminal app uses.
-fn terminal_settings<'a>(app: &'a App, setting: &SettingRow<'a>) -> Vec<Element<'a, Message>> {
+fn terminal_settings(app: &App) -> Vec<Element<'_, Message>> {
     let Some(config) = app.config() else {
         return Vec::new();
     };
@@ -2018,53 +2109,127 @@ fn terminal_settings<'a>(app: &'a App, setting: &SettingRow<'a>) -> Vec<Element<
     let saved = config.viewer.as_deref().unwrap_or_default();
     let viewer = draft.trim().to_string();
     let save = Message::Config(Setting::Viewer((!viewer.is_empty()).then_some(viewer)));
-    let input = text_input("The system's default app", draft)
+    let input = text_input("System default", draft)
         .on_input(Message::ViewerDraft)
         .on_submit(save.clone())
         .padding([8, 12])
         .size(13)
-        .width(280)
+        .width(260)
         .style(theme::search);
     let mut viewer_row = row![input].spacing(8).align_y(Alignment::Center);
     if draft.trim() != saved {
         viewer_row = viewer_row.push(
-            button(text("Save").font(theme::SEMI).size(13))
+            button(text("Save").font(theme::BOLD).size(13))
                 .on_press(save)
                 .padding([7, 14])
-                .style(theme::secondary),
+                .style(theme::primary),
         );
     }
-    let on = config.suggestions;
+    vec![group(
+        None,
+        vec![
+            setting(
+                "Open chapters in",
+                "Where Enter on a chapter, and hon read, open it.",
+                segmented(vec![
+                    seg_text(
+                        "hon's reader",
+                        reader == Reader::Terminal,
+                        Message::Config(Setting::Reader(Reader::Terminal)),
+                    ),
+                    seg_text(
+                        "Viewer",
+                        reader == Reader::Viewer,
+                        Message::Config(Setting::Reader(Reader::Viewer)),
+                    ),
+                ]),
+            ),
+            setting(
+                "Viewer",
+                "A command, like hon-gui or open -a YACReader.",
+                viewer_row,
+            ),
+            setting(
+                "Search suggestions",
+                "Titles from AniList and MangaDex as you type.",
+                switch(config.suggestions, |on| {
+                    Message::Config(Setting::Suggestions(on))
+                }),
+            ),
+        ],
+    )]
+}
+
+/// The shortcuts, what each does on the left and its keys as keycaps on the right.
+fn keyboard_rows<'a>() -> Vec<Element<'a, Message>> {
+    SHORTCUTS
+        .iter()
+        .map(|(keys, what)| {
+            let mut caps = Row::new().spacing(6).align_y(Alignment::Center);
+            for (i, key) in keys.split(", ").enumerate() {
+                if i > 0 {
+                    caps = caps.push(text("or").size(12).color(FAINT));
+                }
+                caps = caps.push(
+                    container(text(key).font(theme::BOLD).size(12))
+                        .padding([3, 8])
+                        .style(theme::keycap),
+                );
+            }
+            row![text(*what).size(14).width(Length::Fill), caps]
+                .spacing(16)
+                .align_y(Alignment::Center)
+                .padding([10, 0])
+                .into()
+        })
+        .collect()
+}
+
+fn about_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>> {
+    let mut names: Vec<String> = app
+        .plugin_sources()
+        .iter()
+        .map(|s| s.id().name().to_string())
+        .collect();
+    names.sort();
+    let installed = match names.len() {
+        0 => "None installed yet.".to_string(),
+        _ => names.join(", "),
+    };
+    let manage = button(text("Manage").font(theme::SEMI).size(13))
+        .on_press(Message::Nav(Screen::Sources))
+        .padding([7, 16])
+        .style(theme::secondary);
+    let tracking = match &ctx.tracking {
+        Some(t) => format!(
+            "Signed in as {}. Chapters you finish go to your list.",
+            t.login.name
+        ),
+        None => "Not signed in. Run hon login in a terminal to sync progress.".to_string(),
+    };
+    let data = app
+        .data_dir()
+        .map(hon::config::collapse_home)
+        .unwrap_or_default();
     vec![
-        setting(
-            "Open chapters in",
-            "Where Enter on a chapter, and hon read, open it.",
-            segmented(vec![
-                seg_text(
-                    "hon's reader",
-                    reader == Reader::Terminal,
-                    Message::Config(Setting::Reader(Reader::Terminal)),
-                ),
-                seg_text(
-                    "Viewer",
-                    reader == Reader::Viewer,
-                    Message::Config(Setting::Reader(Reader::Viewer)),
-                ),
-            ]),
+        group(
+            None,
+            vec![
+                setting("Sources", installed, manage),
+                setting("AniList", tracking, space()),
+                setting("Your data", data, space()),
+            ],
         ),
-        setting(
-            "Viewer",
-            "The app chapters open in, like hon-gui or open -a YACReader. Empty opens them in the system's default app.",
-            viewer_row.into(),
-        ),
-        setting(
-            "Search suggestions",
-            "Suggest titles from AniList and MangaDex while typing a search.",
-            segmented(vec![
-                seg_text("On", on, Message::Config(Setting::Suggestions(true))),
-                seg_text("Off", !on, Message::Config(Setting::Suggestions(false))),
-            ]),
-        ),
+        row![
+            text("hon").font(theme::BLACK).size(18),
+            text(format!("version {}", env!("CARGO_PKG_VERSION")))
+                .size(13)
+                .color(FAINT),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding([0, 4])
+        .into(),
     ]
 }
 
