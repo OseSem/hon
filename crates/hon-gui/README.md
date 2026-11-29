@@ -59,8 +59,8 @@ at once. On macOS the sidebar can show Liquid Glass (frosted on macOS before 26)
 ## Library
 
 As in Mihon, the library holds what you add with "Add to library" on a series' page, and the
-same button takes it out again. Reading a series doesn't add it; what you read shows under
-Recently read and on Home either way. It's kept in `hon.db`, so it starts empty.
+same button takes it out again. Reading a series doesn't add it; everything read is in
+History, by the day it was last read. The library is kept in `hon.db` and starts empty.
 
 ## Tabs
 

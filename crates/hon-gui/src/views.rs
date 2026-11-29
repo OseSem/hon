@@ -343,67 +343,12 @@ fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
         item(icon::HOME, "Home", Screen::Home),
         item(icon::COMPASS, "Discover", Screen::Discover),
         item(icon::LIBRARY, "Library", Screen::Library(Shelf::All)),
+        item(icon::HISTORY, "History", Screen::History),
         item(icon::PUZZLE, "Sources", Screen::Sources),
     ]
     .spacing(2);
 
-    let mut recent = Column::new().spacing(2);
-    for e in app.library.iter().take(7) {
-        let title = &e.series.title;
-        let status = match (e.progress.read, e.progress.last_page) {
-            (true, _) => format!("Read chapter {}", e.chapter),
-            (false, Some(p)) => format!("Chapter {}, page {}", e.chapter, p + 1),
-            _ => format!("Chapter {}", e.chapter),
-        };
-        let line = row![
-            cover(
-                app,
-                title,
-                36.0.into(),
-                (36.0 * COVER_RATIO).into(),
-                14.0,
-                5.0
-            ),
-            column![
-                text(title)
-                    .font(theme::SEMI)
-                    .size(13)
-                    .wrapping(text::Wrapping::None),
-                text(status).size(11).color(colors().faint),
-            ]
-            .spacing(2),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
-        let open = app.series().is_some_and(|v| v.series.id == e.series.id);
-        recent = recent.push(
-            button(line)
-                .on_press(Message::OpenEntry {
-                    id: e.series.id,
-                    read: false,
-                })
-                .width(Length::Fill)
-                .padding([6, 10])
-                .clip(true)
-                .style(theme::nav(open)),
-        );
-    }
-    let mut body = column![nav].spacing(22);
-    if !app.library.is_empty() {
-        body = body.push(
-            column![
-                container(
-                    text("Recently read")
-                        .font(theme::BOLD)
-                        .size(12)
-                        .color(colors().faint)
-                )
-                .padding([0, 14]),
-                recent
-            ]
-            .spacing(8),
-        );
-    }
+    let body = column![nav].spacing(22);
     let settings = button(
         row![
             icon(icon::SETTINGS, 18.0).color(if current == Some(Screen::Settings) {
@@ -1402,6 +1347,117 @@ fn source_name(app: &App, slug: &str) -> String {
         .find(|id| id.slug() == slug)
         .map(|id| id.name().to_string())
         .unwrap_or_else(|| slug.into())
+}
+
+/// Every series read, most recently first, under the day it was last read: whether or not
+/// it's in the library, as Mihon's history is.
+pub fn history(app: &App) -> Element<'_, Message> {
+    let c = colors();
+    let mut list = Column::new().spacing(2);
+    let mut day = None;
+    for e in &app.library {
+        let this = day_of(e.progress.updated_at);
+        if day.as_ref() != Some(&this) {
+            list = list.push(
+                container(
+                    text(day_label(&this))
+                        .font(theme::BOLD)
+                        .size(14)
+                        .color(c.muted),
+                )
+                .padding(Padding {
+                    top: if day.is_some() { 18.0 } else { 0.0 },
+                    bottom: 6.0,
+                    left: 12.0,
+                    right: 0.0,
+                }),
+            );
+            day = Some(this);
+        }
+        let title = &e.series.title;
+        let resume = button(icon(icon::PLAY, 15.0))
+            .on_press(Message::OpenEntry {
+                id: e.series.id,
+                read: true,
+            })
+            .padding(10)
+            .style(theme::round_icon(false));
+        let line = row![
+            cover(
+                app,
+                title,
+                46.0.into(),
+                (46.0 * COVER_RATIO).into(),
+                16.0,
+                5.0
+            ),
+            column![
+                text(title).font(theme::BOLD).size(16),
+                text(entry_status(e)).size(12).color(c.muted),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            text(time_of(e.progress.updated_at)).size(12).color(c.faint),
+            tip(resume, "Continue reading", tooltip::Position::Left),
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center);
+        list = list.push(
+            button(line)
+                .on_press(Message::OpenEntry {
+                    id: e.series.id,
+                    read: false,
+                })
+                .width(Length::Fill)
+                .padding([8, 12])
+                .clip(true)
+                .style(theme::row),
+        );
+    }
+    let body: Element<'_, Message> = if app.library.is_empty() {
+        text("Series you read show up here, newest first.")
+            .size(15)
+            .color(c.muted)
+            .into()
+    } else {
+        list.into()
+    };
+    scroll_page(column![text("History").font(theme::BLACK).size(38), body].spacing(22))
+}
+
+/// The local date of a moment, for grouping history by day.
+fn day_of(unix: i64) -> Option<jiff::civil::Date> {
+    let zone = jiff::tz::TimeZone::system();
+    Some(
+        jiff::Timestamp::from_second(unix)
+            .ok()?
+            .to_zoned(zone)
+            .date(),
+    )
+}
+
+/// "Today", "Yesterday", "Monday", then "November 24" and, from another year, its year.
+fn day_label(day: &Option<jiff::civil::Date>) -> String {
+    let Some(day) = day else {
+        return "Earlier".into();
+    };
+    let today = jiff::Zoned::now().date();
+    let ago = (today - *day).get_days();
+    match ago {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        2..=6 => day.strftime("%A").to_string(),
+        _ if day.year() == today.year() => day.strftime("%B %-d").to_string(),
+        _ => day.strftime("%B %-d, %Y").to_string(),
+    }
+}
+
+/// The local time of day, as 14:05.
+fn time_of(unix: i64) -> String {
+    let zone = jiff::tz::TimeZone::system();
+    jiff::Timestamp::from_second(unix)
+        .map(|t| t.to_zoned(zone).strftime("%H:%M").to_string())
+        .unwrap_or_default()
 }
 
 /// "today", "yesterday", "3 days ago", "2 weeks ago", else the date.

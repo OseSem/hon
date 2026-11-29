@@ -299,6 +299,8 @@ fn abort_on_panic() {
 pub enum Screen {
     Home,
     Library(Shelf),
+    /// Every series read, most recently first, in the library or not.
+    History,
     /// Trending manga, and search results.
     Discover,
     /// The repos sources come from, and the sources to install from them.
@@ -2490,6 +2492,7 @@ impl App {
                 match self.screen {
                     Screen::Home => views::home(self),
                     Screen::Library(shelf) => views::library(self, shelf),
+                    Screen::History => views::history(self),
                     Screen::Discover => views::discover(self),
                     Screen::Sources => match &self.sources_page {
                         Some(page) => views::page(page.view().map(Message::Sources)),

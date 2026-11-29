@@ -110,6 +110,7 @@ pub mod icon {
     pub const INFO: char = '\u{e0fe}';
     pub const APP_WINDOW: char = '\u{e42a}';
     pub const PALETTE: char = '\u{e1dc}';
+    pub const HISTORY: char = '\u{e1f4}';
     pub const ARROW_LEFT: char = '\u{e04c}';
     pub const ARROW_RIGHT: char = '\u{e04d}';
 }

@@ -103,6 +103,8 @@ fn snapshots() {
     let mut h = Harness::boot(&out, Launch::default());
     assert!(h.app.tabs().is_empty(), "start with no tabs open");
     h.shot("home");
+    h.send(Message::Nav(Screen::History));
+    h.shot("history");
     h.send(Message::Nav(Screen::Library(Shelf::All)));
     h.shot("library-all");
     h.send(Message::Nav(Screen::Library(Shelf::Local)));
@@ -409,4 +411,19 @@ fn tabs_are_for_reading() {
     h.send(Message::ReaderEscape(iced::window::Mode::Windowed));
     assert!(h.app.reading_tabs().is_empty(), "done reading, no tab");
     assert!(h.app.tab().is_some(), "its chapters still show");
+}
+
+/// The history screen alone, quicker than the whole tour.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn history() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    h.send(Message::Nav(Screen::History));
+    h.shot("history");
 }
