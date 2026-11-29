@@ -37,7 +37,7 @@ use tokio::runtime::Handle;
 
 use crate::covers::{Cover, Covers, Trend};
 use crate::reader::{Opening, Reader};
-use crate::settings::{Backdrop, Fit, Mode, Prefs, Sort, View};
+use crate::settings::{Backdrop, Fit, Mode, OpenTab, Prefs, Sort, View};
 
 const WINDOW: Size = Size::new(1180.0, 900.0);
 const SEARCH_INPUT: &str = "search";
@@ -235,6 +235,7 @@ pub enum Pref {
     Covers(bool),
     Sort(Sort),
     View(View),
+    Tabs(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -276,7 +277,11 @@ pub enum Message {
     ToggleRead(ChapterNo),
     SortChapters,
     Back,
-    Reader(reader::Msg),
+    /// A message for the reader in the tab with this id.
+    Reader(u64, reader::Msg),
+    /// Shows a tab by its index; `None` shows the library screens.
+    SelectTab(Option<usize>),
+    CloseTab(usize),
     Sources(sources::Msg),
     Key(keyboard::Event),
     Resized(Size),
@@ -326,18 +331,32 @@ pub struct App {
     searching: bool,
     generation: u64,
     outcome: Option<Arc<SearchOutcome>>,
-    series: Option<SeriesView>,
-    reader: Option<Reader>,
+    /// Open series, each with its reader when reading. Without tabs there's one at most.
+    tabs: Vec<Tab>,
+    /// The tab shown; `None` shows the library screens.
+    active: Option<usize>,
+    /// The id the next tab gets.
+    next_tab: u64,
     window: Size,
     notes: Vec<String>,
     trending: Vec<Trend>,
     /// Keys whose banner was asked for.
     banners: HashSet<String>,
-    /// The open series' description is unfolded.
-    more: bool,
     /// Open the first result of the next search and resume reading it.
     read_first: bool,
     newest_first: bool,
+}
+
+/// An open series, and its reader while reading.
+pub struct Tab {
+    /// Stays the same while the tab is open, so a reader's late messages find their tab.
+    pub id: u64,
+    pub series: SeriesView,
+    pub reader: Option<Reader>,
+    /// The description is unfolded.
+    pub more: bool,
+    /// Was reading when hon last closed; the reader opens again when the tab is shown.
+    resume: bool,
 }
 
 pub struct SeriesView {
@@ -567,17 +586,20 @@ impl App {
             searching: false,
             generation: 0,
             outcome: None,
-            series: None,
-            reader: None,
+            tabs: Vec::new(),
+            active: None,
+            next_tab: 0,
             window: WINDOW,
             notes: Vec::new(),
             trending: Vec::new(),
             banners: HashSet::new(),
-            more: false,
             read_first: launch.read && search,
             newest_first: true,
         };
         let mut tasks = vec![app.refresh_library(), app.load_trending(), app.rescan()];
+        if let Ok(ctx) = app.ctx.clone() {
+            tasks.push(app.restore_tabs(&ctx));
+        }
         if search {
             tasks.push(app.update(Message::Search));
         }
@@ -593,8 +615,14 @@ impl App {
             keyboard::listen().map(Message::Key),
             window::resize_events().map(|(_, size)| Message::Resized(size)),
         ];
-        if self.reader.as_ref().is_some_and(Reader::autoscrolling) {
-            subs.push(window::frames().map(|at| Message::Reader(reader::Msg::Frame(at))));
+        if let Some(tab) = self.tab()
+            && tab.reader.as_ref().is_some_and(Reader::autoscrolling)
+        {
+            subs.push(
+                window::frames()
+                    .with(tab.id)
+                    .map(|(id, at)| Message::Reader(id, reader::Msg::Frame(at))),
+            );
         }
         if let Some(local) = &self.local {
             subs.push(Subscription::run_with(local.roots(), watch::changes).map(Message::Watch));
@@ -672,7 +700,7 @@ impl App {
 
     /// The series whose banner shows right now: the open one, else the one on Home's hero.
     fn featured(&self) -> Option<String> {
-        match &self.series {
+        match self.series() {
             Some(view) => Some(view.series.title.clone()),
             None => self.library.first().map(|e| e.series.title.clone()),
         }
@@ -714,8 +742,10 @@ impl App {
 
     /// Takes in the reader's settings, which change as you read.
     /// Takes in the reader's settings and bookmarks, which change as you read.
-    fn save_settings(&mut self) {
-        let Some(reader) = &self.reader else { return };
+    fn save_settings(&mut self, tab: usize) {
+        let Some(reader) = self.tabs.get(tab).and_then(|t| t.reader.as_ref()) else {
+            return;
+        };
         let settings = reader.settings();
         let id = reader.series.id;
         let marks = reader.bookmarks();
@@ -832,8 +862,7 @@ impl App {
         };
         match message {
             Message::Nav(screen) => {
-                self.reader = None;
-                self.series = None;
+                self.leave();
                 self.screen = screen;
                 match screen {
                     Screen::Discover => iced::widget::operation::focus(SEARCH_INPUT),
@@ -857,6 +886,16 @@ impl App {
                     Pref::Covers(on) => self.prefs.covers = on,
                     Pref::Sort(sort) => self.prefs.sort = sort,
                     Pref::View(view) => self.prefs.view = view,
+                    Pref::Tabs(on) => {
+                        self.prefs.tabs = on;
+                        // Without tabs only the one shown stays open.
+                        if !on {
+                            let shown = self.active.map(|i| self.tabs.swap_remove(i));
+                            self.tabs = shown.into_iter().collect();
+                            self.active = self.active.map(|_| 0);
+                            self.save_tabs();
+                        }
+                    }
                 }
                 self.save_prefs();
                 if matches!(change, Pref::Covers(true)) {
@@ -891,14 +930,13 @@ impl App {
                 let query = self.query.trim().to_string();
                 if query.is_empty() {
                     self.clear_search();
-                    self.series = None;
-                    self.reader = None;
+                    self.leave();
                     self.screen = Screen::Discover;
                     return Task::none();
                 }
                 self.generation += 1;
                 self.searching = true;
-                self.series = None;
+                self.leave();
                 self.screen = Screen::Discover;
                 let generation = self.generation;
                 let sources = self.sources.clone();
@@ -945,8 +983,7 @@ impl App {
                     Ok(view) => {
                         let title = view.series.title.clone();
                         let id = view.series.id;
-                        self.series = Some(view);
-                        self.more = false;
+                        self.show(view);
                         let cover = self.want_covers(vec![(title.clone(), Some(id))]);
                         return Task::batch([cover, self.want_banner(&title)]);
                     }
@@ -955,6 +992,14 @@ impl App {
                 Task::none()
             }
             Message::OpenEntry { id, read } => {
+                if let Some(i) = self.tab_of(id) {
+                    let shown = self.select_tab(Some(i));
+                    let reading = self.tabs[i].reader.is_some();
+                    if read && !reading {
+                        return Task::batch([shown, self.continue_in(i)]);
+                    }
+                    return shown;
+                }
                 let Some(entry) = self.library.iter().find(|e| e.series.id == id) else {
                     return Task::none();
                 };
@@ -965,8 +1010,7 @@ impl App {
                 let view = SeriesView::new(series, progress, downloads);
                 // A downloaded chapter left partway opens now; the sources can follow.
                 let at = view.resume_downloaded().filter(|_| read);
-                self.series = Some(view);
-                self.more = false;
+                self.show(view);
                 let mut tasks = vec![
                     self.want_banner(&title),
                     self.look_up(&ctx, id, read && at.is_none(), title),
@@ -977,14 +1021,15 @@ impl App {
                 Task::batch(tasks)
             }
             Message::Known(id, read, group) => {
-                let Some(view) = self.series.as_mut().filter(|v| v.series.id == id) else {
+                let Some(i) = self.tab_of(id) else {
                     return Task::none();
                 };
+                let view = &mut self.tabs[i].series;
                 match group {
                     Some(group) => {
                         view.set_group(*group);
-                        if read {
-                            return self.update(Message::Continue);
+                        if read || self.resumes(i) {
+                            return self.continue_in(i);
                         }
                         Task::none()
                     }
@@ -995,9 +1040,10 @@ impl App {
                 }
             }
             Message::Found(id, read, outcome) => {
-                let Some(view) = self.series.as_mut().filter(|v| v.series.id == id) else {
+                let Some(i) = self.tab_of(id) else {
                     return Task::none();
                 };
+                let view = &mut self.tabs[i].series;
                 let found = outcome.and_then(|outcome| match find_group(&ctx.db, id, &outcome) {
                     Ok(Some(group)) => Ok(group),
                     Ok(None) => Err(not_found(&view.series.title, &outcome)),
@@ -1008,12 +1054,9 @@ impl App {
                         if let Err(e) = remember_sources(&ctx.db, id, &group) {
                             self.notes.push(format!("{e:#}"));
                         }
-                        let Some(view) = self.series.as_mut() else {
-                            return Task::none();
-                        };
-                        view.set_group(group);
-                        if read {
-                            return self.update(Message::Continue);
+                        self.tabs[i].series.set_group(group);
+                        if read || self.resumes(i) {
+                            return self.continue_in(i);
                         }
                     }
                     Err(e) => view.failed = Some(e),
@@ -1050,23 +1093,25 @@ impl App {
                 self.update(Message::Search)
             }
             Message::More => {
-                self.more = !self.more;
+                if let Some(tab) = self.tab_mut() {
+                    tab.more = !tab.more;
+                }
                 Task::none()
             }
             Message::Drag => window::latest().and_then(window::drag),
             Message::PickSource(views::SourceChoice(id)) => {
-                if let Some(view) = &mut self.series {
-                    view.set_source(id);
+                if let Some(tab) = self.tab_mut() {
+                    tab.series.set_source(id);
                 }
                 Task::none()
             }
-            Message::Continue => match self.series.as_ref().and_then(SeriesView::resume) {
-                Some((index, page)) => self.open_reader(index, page),
+            Message::Continue => match self.active {
+                Some(i) => self.continue_in(i),
                 None => Task::none(),
             },
             Message::Read(index, page) => self.open_reader(index, page),
             Message::ToggleRead(n) => {
-                let Some(view) = &mut self.series else {
+                let Some(view) = self.tab_mut().map(|t| &mut t.series) else {
                     return Task::none();
                 };
                 let read = !view.progress.get(&n).is_some_and(|p| p.read);
@@ -1087,17 +1132,22 @@ impl App {
                 Task::none()
             }
             Message::Back => self.back(&ctx),
-            Message::Reader(reader::Msg::Close) => self.back(&ctx),
-            Message::Reader(reader::Msg::Drag) => self.update(Message::Drag),
-            Message::Reader(msg) => {
-                let Some(reader) = &mut self.reader else {
+            Message::Reader(_, reader::Msg::Close) => self.back(&ctx),
+            Message::Reader(_, reader::Msg::Drag) => self.update(Message::Drag),
+            Message::Reader(id, msg) => {
+                let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+                    return Task::none();
+                };
+                let Some(reader) = &mut self.tabs[i].reader else {
                     return Task::none();
                 };
                 let (task, note) = reader.update(msg, &ctx, &self.rt);
                 self.notes.extend(note);
-                self.save_settings();
-                task.map(Message::Reader)
+                self.save_settings(i);
+                task.map(move |m| Message::Reader(id, m))
             }
+            Message::SelectTab(to) => self.select_tab(to),
+            Message::CloseTab(i) => self.close_tab(i),
             Message::Sources(msg) => {
                 let Some(page) = &mut self.sources_page else {
                     return Task::none();
@@ -1112,10 +1162,16 @@ impl App {
             Message::Resized(size) => {
                 self.window = size;
                 let viewport = self.window_size();
-                match &mut self.reader {
-                    Some(reader) => reader.set_window(viewport).map(Message::Reader),
-                    None => Task::none(),
-                }
+                let tasks = self.tabs.iter_mut().filter_map(|tab| {
+                    let id = tab.id;
+                    let reader = tab.reader.as_mut()?;
+                    Some(
+                        reader
+                            .set_window(viewport)
+                            .map(move |m| Message::Reader(id, m)),
+                    )
+                });
+                Task::batch(tasks.collect::<Vec<_>>())
             }
             Message::Dismiss => {
                 self.notes.clear();
@@ -1302,8 +1358,7 @@ impl App {
             (Some(i), None) => resume.filter(|r| r.0 == i).map_or(0, |r| r.1),
             (None, None) => 0,
         };
-        self.series = Some(view);
-        self.more = false;
+        self.show(view);
         for item in &mut self.shelf_local {
             if item.series.path == series.path {
                 item.id = Some(id);
@@ -1357,10 +1412,36 @@ impl App {
         })
     }
 
+    /// Opens the reader in the tab shown, at chapter `index` of its series and `page`.
     fn open_reader(&mut self, index: usize, page: u32) -> Task<Message> {
-        let Some(view) = &self.series else {
+        match self.active {
+            Some(tab) => self.open_reader_in(tab, index, page),
+            None => Task::none(),
+        }
+    }
+
+    /// Picks up reading the series in tab `tab` where it was left.
+    fn continue_in(&mut self, tab: usize) -> Task<Message> {
+        let Some(t) = self.tabs.get_mut(tab) else {
             return Task::none();
         };
+        t.resume = false;
+        match t.series.resume() {
+            Some((index, page)) => self.open_reader_in(tab, index, page),
+            None => Task::none(),
+        }
+    }
+
+    /// Whether tab `tab` is shown and was reading when hon last closed.
+    fn resumes(&self, tab: usize) -> bool {
+        self.active == Some(tab) && self.tabs.get(tab).is_some_and(|t| t.resume)
+    }
+
+    fn open_reader_in(&mut self, tab: usize, index: usize, page: u32) -> Task<Message> {
+        let Some(t) = self.tabs.get(tab) else {
+            return Task::none();
+        };
+        let (id, view) = (t.id, &t.series);
         let online = view
             .source
             .as_ref()
@@ -1390,28 +1471,189 @@ impl App {
                 .join(hon_core::download::SAVED_PAGES),
             },
         );
-        self.reader = Some(reader);
+        self.tabs[tab].reader = Some(reader);
         self.notes.extend(gone);
-        task.map(Message::Reader)
+        self.save_tabs();
+        task.map(move |m| Message::Reader(id, m))
+    }
+
+    pub fn tab(&self) -> Option<&Tab> {
+        self.active.and_then(|i| self.tabs.get(i))
+    }
+
+    fn tab_mut(&mut self) -> Option<&mut Tab> {
+        self.active.and_then(|i| self.tabs.get_mut(i))
+    }
+
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    pub fn active(&self) -> Option<usize> {
+        self.active
+    }
+
+    /// The series shown, if any.
+    pub fn series(&self) -> Option<&SeriesView> {
+        self.tab().map(|t| &t.series)
+    }
+
+    fn reader(&self) -> Option<&Reader> {
+        self.tab().and_then(|t| t.reader.as_ref())
+    }
+
+    /// The tab series `id` is open in.
+    fn tab_of(&self, id: i64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.series.series.id == id)
+    }
+
+    /// Shows `view`: in a new tab, or the tab its series is open in already. Without tabs it
+    /// takes the place of what was open.
+    fn show(&mut self, view: SeriesView) -> usize {
+        if self.prefs.tabs
+            && let Some(i) = self.tab_of(view.series.id)
+        {
+            self.active = Some(i);
+            self.save_tabs();
+            return i;
+        }
+        if !self.prefs.tabs {
+            self.tabs.clear();
+        }
+        self.next_tab += 1;
+        self.tabs.push(Tab {
+            id: self.next_tab,
+            series: view,
+            reader: None,
+            more: false,
+            resume: false,
+        });
+        let i = self.tabs.len() - 1;
+        self.active = Some(i);
+        self.save_tabs();
+        i
+    }
+
+    /// Goes to the library screens; without tabs that closes the series open.
+    fn leave(&mut self) {
+        if !self.prefs.tabs {
+            self.tabs.clear();
+        }
+        self.active = None;
+        self.save_tabs();
+    }
+
+    fn select_tab(&mut self, to: Option<usize>) -> Task<Message> {
+        let to = to.filter(|&i| i < self.tabs.len());
+        if self.active == to {
+            return Task::none();
+        }
+        self.active = to;
+        self.save_tabs();
+        let Some(i) = to else {
+            return self.refresh_library();
+        };
+        let tab = &self.tabs[i];
+        let title = tab.series.series.title.clone();
+        // A tab restored from last time opens its reader once its chapters are known.
+        let resume = tab.resume && tab.series.group.is_some();
+        let mut tasks = vec![self.want_banner(&title)];
+        if resume {
+            tasks.push(self.continue_in(i));
+        }
+        Task::batch(tasks)
+    }
+
+    fn close_tab(&mut self, i: usize) -> Task<Message> {
+        if i >= self.tabs.len() {
+            return Task::none();
+        }
+        self.tabs.remove(i);
+        self.active = match self.active {
+            Some(a) if a == i => match self.tabs.len() {
+                0 => None,
+                n => Some(i.min(n - 1)),
+            },
+            Some(a) if a > i => Some(a - 1),
+            other => other,
+        };
+        self.save_tabs();
+        self.refresh_library()
+    }
+
+    /// Remembers the open tabs, to open them again next time.
+    fn save_tabs(&mut self) {
+        let open: Vec<OpenTab> = self
+            .tabs
+            .iter()
+            .map(|t| OpenTab {
+                series: t.series.series.id,
+                reading: t.reader.is_some() || t.resume,
+            })
+            .collect();
+        if open == self.prefs.open_tabs && self.active == self.prefs.active_tab {
+            return;
+        }
+        self.prefs.open_tabs = open;
+        self.prefs.active_tab = self.active;
+        self.save_prefs();
+    }
+
+    /// Opens the tabs saved last time. Only the shown one reads at once; the others open
+    /// their reader when shown.
+    fn restore_tabs(&mut self, ctx: &Ctx) -> Task<Message> {
+        if !self.prefs.tabs {
+            return Task::none();
+        }
+        let saved = std::mem::take(&mut self.prefs.open_tabs);
+        let active = self.prefs.active_tab;
+        let mut tasks = Vec::new();
+        for (i, open) in saved.iter().enumerate() {
+            let Ok(Some(series)) = ctx.db.series_by_id(open.series) else {
+                continue;
+            };
+            let title = series.title.clone();
+            let progress = ctx.db.progress(series.id).unwrap_or_default();
+            let downloads = downloaded(&self.download_dir(), &title);
+            self.next_tab += 1;
+            self.tabs.push(Tab {
+                id: self.next_tab,
+                series: SeriesView::new(series, progress, downloads),
+                reader: None,
+                more: false,
+                resume: open.reading,
+            });
+            if active == Some(i) {
+                self.active = Some(self.tabs.len() - 1);
+            }
+            tasks.push(self.want_covers(vec![(title.clone(), Some(open.series))]));
+            tasks.push(self.look_up(ctx, open.series, false, title));
+        }
+        self.save_tabs();
+        Task::batch(tasks)
     }
 
     fn back(&mut self, ctx: &Ctx) -> Task<Message> {
         if std::mem::take(&mut self.help) {
             return Task::none();
         }
-        if let Some(task) = self.reader.as_mut().and_then(Reader::escape) {
-            return task.map(Message::Reader);
-        }
-        if self.reader.take().is_some() {
-            if let Some(view) = &mut self.series {
+        if let Some(tab) = self.tab_mut() {
+            let id = tab.id;
+            if let Some(task) = tab.reader.as_mut().and_then(Reader::escape) {
+                return task.map(move |m| Message::Reader(id, m));
+            }
+            if tab.reader.take().is_some() {
+                let view = &mut tab.series;
                 match ctx.db.progress(view.series.id) {
                     Ok(progress) => view.progress = progress,
                     Err(e) => self.notes.push(format!("{e:#}")),
                 }
+                self.save_tabs();
+                return Task::none();
             }
-            return Task::none();
         }
-        if self.series.take().is_some() {
+        if self.active.is_some() {
+            self.leave();
             return self.refresh_library();
         }
         if self.screen != Screen::Home {
@@ -1430,7 +1672,11 @@ impl App {
         if key.as_ref() == Key::Character("?") {
             return self.update(Message::Help);
         }
-        let Some(reader) = &self.reader else {
+        if let Some(task) = self.tab_key(&key, modifiers) {
+            return task;
+        }
+        let id = self.tab().map_or(0, |t| t.id);
+        let Some(reader) = self.reader() else {
             if key.as_ref() == Key::Character("/") {
                 return self.update(Message::Nav(Screen::Discover));
             }
@@ -1492,9 +1738,46 @@ impl App {
             _ => None,
         };
         match action {
-            Some(Do::Send(msg)) => self.update(Message::Reader(msg)),
-            Some(Do::Scroll(dy)) => reader.scroll_by(dy).map(Message::Reader),
+            Some(Do::Send(msg)) => self.update(Message::Reader(id, msg)),
+            Some(Do::Scroll(dy)) => reader
+                .scroll_by(dy)
+                .map(move |m| Message::Reader(id, m)),
             None => Task::none(),
+        }
+    }
+
+    /// ⌘W (Ctrl+W) closes the tab, ⌘1 to ⌘9 show one (1 is the library), and Ctrl+Tab
+    /// goes to the next one.
+    fn tab_key(&mut self, key: &Key, modifiers: keyboard::Modifiers) -> Option<Task<Message>> {
+        if !self.prefs.tabs {
+            return None;
+        }
+        if let Key::Named(Named::Tab) = key.as_ref()
+            && modifiers.control()
+        {
+            // The library, then each tab, round again.
+            let count = self.tabs.len() + 1;
+            let at = self.active.map_or(0, |i| i + 1);
+            let to = if modifiers.shift() {
+                (at + count - 1) % count
+            } else {
+                (at + 1) % count
+            };
+            return Some(self.select_tab(to.checked_sub(1)));
+        }
+        if !modifiers.command() {
+            return None;
+        }
+        match key.as_ref() {
+            Key::Character("w") => {
+                let i = self.active?;
+                Some(self.close_tab(i))
+            }
+            Key::Character(digit) => {
+                let n: usize = digit.parse().ok().filter(|n| (1..=9).contains(n))?;
+                Some(self.select_tab(n.checked_sub(2)))
+            }
+            _ => None,
         }
     }
 
@@ -1503,10 +1786,11 @@ impl App {
             Ok(ctx) => ctx,
             Err(e) => return views::failed_to_start(e),
         };
-        let screen = if let Some(reader) = &self.reader {
-            reader.view().map(Message::Reader)
+        let reading = self.tab().and_then(|t| Some((t.id, t.reader.as_ref()?)));
+        let screen = if let Some((id, reader)) = reading {
+            reader.view().map(move |m| Message::Reader(id, m))
         } else {
-            let main = if let Some(view) = &self.series {
+            let main = if let Some(view) = self.series() {
                 views::series(self, view)
             } else if self.plugin_sources().is_empty()
                 && self.shelf_local.is_empty()
@@ -1527,12 +1811,29 @@ impl App {
             };
             views::shell(self, main)
         };
+        let screen = if self.tab_strip_shown() {
+            iced::widget::column![views::tab_strip(self), screen].into()
+        } else {
+            screen
+        };
         let screen = if self.help {
             views::help(screen)
         } else {
             screen
         };
         views::with_notes(screen, &self.notes)
+    }
+
+    /// Tabs are on and open, and no reader wants the whole window.
+    pub fn tab_strip_shown(&self) -> bool {
+        self.prefs.tabs
+            && !self.tabs.is_empty()
+            && !self.reader().is_some_and(Reader::immersive)
+    }
+
+    /// The open series' description is unfolded.
+    pub fn more(&self) -> bool {
+        self.tab().is_some_and(|t| t.more)
     }
 
     pub fn library_entries(&self) -> &[LibraryEntry] {

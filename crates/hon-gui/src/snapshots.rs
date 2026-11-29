@@ -97,19 +97,42 @@ fn snapshots() {
         panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
     };
     let mut h = Harness::boot(&out, Launch::default());
+    assert!(h.app.tabs().is_empty(), "start with no tabs open");
     h.shot("home");
     h.send(Message::Nav(Screen::Library(Shelf::All)));
     h.shot("library-all");
     h.send(Message::Nav(Screen::Library(Shelf::Local)));
     h.shot("library-local");
-    let first = h.app.local_series().first().map(|l| l.series.path.clone());
-    if let Some(path) = first {
-        h.send(Message::OpenLocal(path));
+    let paths: Vec<PathBuf> = h
+        .app
+        .local_series()
+        .iter()
+        .map(|l| l.series.path.clone())
+        .collect();
+    if let [first, second, ..] = paths.as_slice() {
+        // Tabs: each series opens in its own, the library stays a tab away.
+        h.send(Message::OpenLocal(first.clone()));
         h.shot("local-series");
         h.send(Message::Continue);
         h.shot("local-reader");
-        h.send(Message::Back);
-        h.send(Message::Back);
+        h.send(Message::SelectTab(None));
+        h.send(Message::Nav(Screen::Library(Shelf::Local)));
+        h.send(Message::OpenLocal(second.clone()));
+        assert_eq!(h.app.tabs().len(), 2);
+        h.shot("tabs");
+        h.send(Message::SelectTab(Some(0)));
+        assert!(h.app.tab().unwrap().reader.is_some(), "the first tab still reads");
+
+        // Opening hon again brings the tabs back, reading where it was.
+        drop(h);
+        h = Harness::boot(&out, Launch::default());
+        assert_eq!(h.app.tabs().len(), 2, "tabs restored");
+        assert_eq!(h.app.active(), Some(0));
+        assert!(h.app.tab().unwrap().reader.is_some(), "the shown tab reads again");
+        h.shot("tabs-restored");
+        h.send(Message::CloseTab(1));
+        h.send(Message::CloseTab(0));
+        assert!(h.app.tabs().is_empty());
     }
     // Library folders changed in the settings are read right away, and saved.
     let folders = h.app.config().unwrap().library.clone();

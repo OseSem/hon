@@ -248,6 +248,19 @@ impl Db {
         Ok(None)
     }
 
+    /// The series with library id `id`, if there is one.
+    pub fn series_by_id(&self, id: i64) -> anyhow::Result<Option<Series>> {
+        Ok(self
+            .conn
+            .query_row("SELECT id, title FROM series WHERE id = ?1", [id], |r| {
+                Ok(Series {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                })
+            })
+            .optional()?)
+    }
+
     /// Remembers where `series` was found. An entry for a source already remembered is
     /// replaced; other sources' entries are kept.
     pub fn set_series_sources(&self, series: i64, found: &[MangaRef]) -> anyhow::Result<()> {
@@ -683,6 +696,14 @@ mod tests {
 
     fn sid(db: &Db, key: &str) -> i64 {
         db.series(&keys(&[key]), &key.to_uppercase()).unwrap().id
+    }
+
+    #[test]
+    fn series_are_found_by_id() {
+        let db = Db::open_in_memory().unwrap();
+        let made = db.series(&["title".into()], "Title").unwrap();
+        assert_eq!(db.series_by_id(made.id).unwrap(), Some(made));
+        assert_eq!(db.series_by_id(9999).unwrap(), None);
     }
 
     #[test]

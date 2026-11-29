@@ -186,6 +186,19 @@ pub struct Prefs {
     pub covers: bool,
     /// Bookmarked pages by series id.
     pub bookmarks: BTreeMap<i64, Vec<Bookmark>>,
+    /// Open series in tabs, instead of in place of the one open.
+    pub tabs: bool,
+    /// The tabs open when hon last closed, to open again.
+    pub open_tabs: Vec<OpenTab>,
+    /// The tab shown then; `None` for the library.
+    pub active_tab: Option<usize>,
+}
+
+/// A tab as it's saved: its series, and whether the reader was open in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTab {
+    pub series: i64,
+    pub reading: bool,
 }
 
 impl Default for Prefs {
@@ -197,6 +210,9 @@ impl Default for Prefs {
             favorites: BTreeSet::new(),
             covers: true,
             bookmarks: BTreeMap::new(),
+            tabs: true,
+            open_tabs: Vec::new(),
+            active_tab: None,
         }
     }
 }
@@ -249,6 +265,12 @@ mod tests {
         changed.reader.fit = Fit::Original;
         changed.sort = Sort::Title;
         changed.favorites.insert(7);
+        changed.tabs = false;
+        changed.open_tabs = vec![OpenTab {
+            series: 7,
+            reading: true,
+        }];
+        changed.active_tab = Some(0);
         changed.bookmarks.insert(
             7,
             vec![Bookmark {
@@ -270,6 +292,7 @@ mod tests {
         assert_eq!(partial.reader.brightness, 1.0);
         assert_eq!(partial.view, View::List);
         assert!(partial.covers);
+        assert!(partial.tabs, "tabs are on unless turned off");
     }
 
     #[test]

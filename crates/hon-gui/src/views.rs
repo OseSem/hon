@@ -42,6 +42,16 @@ const HERO_H: f32 = 430.0;
 const TITLEBAR: f32 = if cfg!(target_os = "macos") { 30.0 } else { 0.0 };
 /// How much of a description shows before "More".
 const SYNOPSIS: usize = 360;
+const TAB_CLOSE: &str = if cfg!(target_os = "macos") {
+    "⌘W"
+} else {
+    "Ctrl+W"
+};
+const TAB_PICK: &str = if cfg!(target_os = "macos") {
+    "⌘1 … ⌘9"
+} else {
+    "Ctrl+1 … Ctrl+9"
+};
 /// Keys and what they do in the reader.
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Space, Page Down", "Next screen or page"),
@@ -64,6 +74,9 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Tab", "Hide or show the bars"),
     ("+ −", "Wider or narrower strip"),
     ("/", "Search"),
+    (TAB_CLOSE, "Close the tab"),
+    (TAB_PICK, "Show the library, or a tab"),
+    ("Ctrl+Tab", "Next tab"),
     ("?", "These shortcuts"),
     ("Esc", "Back"),
 ];
@@ -135,6 +148,76 @@ pub fn shell<'a>(app: &'a App, main: Element<'a, Message>) -> Element<'a, Messag
     row![sidebar(app), column![topbar(app), main]].into()
 }
 
+/// The tabs along the window's top: the library, then each open series.
+pub fn tab_strip(app: &App) -> Element<'_, Message> {
+    let tab = |content: Element<'static, Message>, on: bool, msg: Message| {
+        button(content)
+            .on_press(msg)
+            .padding([7, 12])
+            .style(theme::nav(on))
+    };
+    let library = tab(
+        row![
+            icon(icon::LIBRARY, 14.0),
+            text("Library").font(theme::SEMI).size(13)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+        app.active().is_none(),
+        Message::SelectTab(None),
+    );
+    let mut strip = Row::new()
+        .push(library)
+        .spacing(4)
+        .align_y(Alignment::Center);
+    for (i, t) in app.tabs().iter().enumerate() {
+        let title = &t.series.series.title;
+        let label = match &t.reader {
+            Some(reader) => format!("{title} · Ch {}", reader.chapter().number),
+            None => title.clone(),
+        };
+        let on = app.active() == Some(i);
+        let close = button(icon(icon::CLOSE, 11.0).color(if on { TEXT } else { FAINT }))
+            .on_press(Message::CloseTab(i))
+            .padding(3)
+            .style(theme::round_icon(false));
+        let body = button(
+            row![
+                cover(app, title, 14.0.into(), 20.0.into(), 8.0, 3.0),
+                text(label)
+                    .font(theme::SEMI)
+                    .size(13)
+                    .color(if on { TEXT } else { MUTED })
+                    .wrapping(text::Wrapping::None)
+                    .width(Length::Fill),
+                close,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::SelectTab(Some(i)))
+        .padding([5, 8])
+        .width(Length::Fixed(220.0))
+        .clip(true)
+        .style(theme::nav(on));
+        strip = strip.push(mouse_area(body).on_middle_press(Message::CloseTab(i)));
+    }
+    let bar = container(scrollable(strip).direction(scrollable::Direction::Horizontal(
+        scrollable::Scrollbar::new().width(0).scroller_width(0),
+    )))
+    .padding(Padding {
+        top: 6.0,
+        right: 12.0,
+        bottom: 6.0,
+        // Clear of the window buttons on macOS.
+        left: if cfg!(target_os = "macos") { 84.0 } else { 12.0 },
+    })
+    .width(Length::Fill)
+    .style(theme::sidebar);
+    mouse_area(bar).on_press(Message::Drag).into()
+}
+
 fn topbar(app: &App) -> Element<'_, Message> {
     let input = text_input("Search manga", &app.query)
         .id(SEARCH_INPUT)
@@ -173,7 +256,7 @@ fn topbar(app: &App) -> Element<'_, Message> {
 }
 
 fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
-    let current = match (&app.series, app.screen) {
+    let current = match (app.series(), app.screen) {
         (Some(_), _) => None,
         (None, Screen::Library(_)) => Some(Screen::Library(Shelf::All)),
         (None, screen) => Some(screen),
@@ -196,7 +279,8 @@ fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
     let brand = mouse_area(
         container(text("hon").font(theme::BLACK).size(26))
             .padding(Padding {
-                top: TITLEBAR + 18.0,
+                // The tab strip clears the window buttons when it shows.
+                top: if app.tab_strip_shown() { 0.0 } else { TITLEBAR } + 18.0,
                 right: 14.0,
                 bottom: 6.0,
                 left: 14.0,
@@ -240,10 +324,7 @@ fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
         ]
         .spacing(12)
         .align_y(Alignment::Center);
-        let open = app
-            .series
-            .as_ref()
-            .is_some_and(|v| v.series.id == e.series.id);
+        let open = app.series().is_some_and(|v| v.series.id == e.series.id);
         recent = recent.push(
             button(line)
                 .on_press(Message::OpenEntry {
@@ -1403,7 +1484,7 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
     let mut body = Column::new().spacing(34);
     if let Some(description) = art.and_then(|c| c.info.description.as_deref()) {
         let (short, cut) = synopsis(description);
-        let shown = if app.more {
+        let shown = if app.more() {
             description.to_string()
         } else {
             short
@@ -1419,7 +1500,7 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
         if cut {
             about = about.push(
                 button(
-                    text(if app.more { "Show less" } else { "Show more" })
+                    text(if app.more() { "Show less" } else { "Show more" })
                         .font(theme::BOLD)
                         .size(13),
                 )
@@ -1809,6 +1890,17 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
             reading,
             section("Library", library),
             library_section,
+            section(
+                "Window",
+                vec![setting(
+                    "Tabs",
+                    "Open each series in a tab of its own, and keep the tabs for next time. Off, opening a series closes the one open.",
+                    segmented(vec![
+                        choice("On", app.prefs.tabs, Pref::Tabs(true)),
+                        choice("Off", !app.prefs.tabs, Pref::Tabs(false)),
+                    ]),
+                )],
+            ),
             section("Terminal app", terminal),
             keys,
             about,
