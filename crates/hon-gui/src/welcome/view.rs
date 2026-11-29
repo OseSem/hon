@@ -92,10 +92,7 @@ fn hello<'a>() -> Element<'a, Message> {
     column![
         covers,
         column![
-            row![
-                text("hon").font(theme::BLACK).size(96),
-                text(".").font(theme::BLACK).size(96).color(c.accent),
-            ],
+            text("hon").font(theme::BLACK).size(96),
             text("Manga and comics from your folders and your sources, read the way you like.")
                 .size(18)
                 .color(c.muted)
