@@ -30,13 +30,11 @@ pub fn apply(window: impl HasWindowHandle, kind: &str) -> Result<(), String> {
         Retained::into_super(view)
     } else {
         let view = NSGlassEffectView::initWithFrame(mtm.alloc(), bounds);
-        unsafe {
-            view.setStyle(if kind == "clear" {
-                NSGlassEffectViewStyle::Clear
-            } else {
-                NSGlassEffectViewStyle::Regular
-            });
-        }
+        view.setStyle(if kind == "clear" {
+            NSGlassEffectViewStyle::Clear
+        } else {
+            NSGlassEffectViewStyle::Regular
+        });
         Retained::into_super(view)
     };
     backdrop.setAutoresizingMask(
