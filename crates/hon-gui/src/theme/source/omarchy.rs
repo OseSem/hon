@@ -1,5 +1,7 @@
 //! Omarchy: `colors.toml` in the current theme, which `omarchy-theme-set` replaces by
-//! moving the new theme's folder in.
+//! moving the new theme's folder in. Omarchy 4 keeps it under `~/.local/state` with named
+//! colors (`dark_background`, `red`); Omarchy 3 under `~/.config` with terminal colors
+//! (`color0` to `color15`). Both read.
 
 use std::path::PathBuf;
 
@@ -8,8 +10,13 @@ use anyhow::{Context, anyhow};
 use super::{Places, Watch, read};
 use crate::theme::{Base, hex, palette};
 
+/// Omarchy 4's folder when it has a theme, else Omarchy 3's.
 fn current(places: &Places) -> PathBuf {
-    places.state.join("omarchy/current")
+    let four = places.state.join("omarchy/current");
+    if four.join("theme/colors.toml").is_file() {
+        return four;
+    }
+    places.config.join("omarchy/current")
 }
 
 pub fn colors_file(places: &Places) -> PathBuf {
@@ -69,13 +76,13 @@ pub fn parse(text: &str) -> anyhow::Result<Base> {
     base.faint = color("dark_foreground");
     // Monochrome themes fill `red` and `green` with greys, so take whichever of the plain and
     // bright one is that hue, else keep hon's.
-    let hued = |keys: [&str; 2], hue: f32| {
+    let hued = |keys: [&str; 4], hue: f32| {
         keys.into_iter()
             .filter_map(&color)
             .find(|&c| looks_like(c, hue))
     };
-    base.danger = hued(["red", "bright_red"], 0.0);
-    base.success = hued(["green", "bright_green"], 130.0);
+    base.danger = hued(["red", "bright_red", "color1", "color9"], 0.0);
+    base.success = hued(["green", "bright_green", "color2", "color10"], 130.0);
     Ok(base)
 }
 
@@ -152,6 +159,49 @@ bright_green = "#343d41"
         let tokyo = parse(TOKYO_NIGHT).unwrap();
         assert_eq!(tokyo.danger, hex("#f7768e"));
         assert_eq!(tokyo.success, hex("#9ece6a"));
+    }
+
+    /// Omarchy 3.8's Vantablack, as it's laid out under `~/.config`.
+    const VANTABLACK_3: &str = r##"# UI Colors (extended)
+accent = "#8d8d8d"
+cursor = "#ffffff"
+foreground = "#ffffff"
+background = "#000000"
+selection_foreground = "#000000"
+selection_background = "#ffffff"
+color0 = "#404040"
+color1 = "#a4a4a4"
+color2 = "#b6b6b6"
+color9 = "#a4a4a4"
+color10 = "#b6b6b6"
+"##;
+
+    #[test]
+    fn omarchy_3s_folder_and_colors_read_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        let three = places.config.join("omarchy/current");
+        put(&three.join("theme/colors.toml"), VANTABLACK_3);
+        put(&three.join("theme.name"), "vantablack\n");
+        assert_eq!(colors_file(&places), three.join("theme/colors.toml"));
+        let (base, label) = load(&places).unwrap();
+        assert_eq!(label, "Omarchy · Vantablack");
+        assert_eq!(base.bg, hex("#000000").unwrap());
+        assert_eq!(base.light, None);
+        assert_eq!(base.danger, None, "its reds are greys");
+        let palette = crate::theme::derive(&base);
+        assert!(
+            palette::luminance(palette.deep) < 0.01,
+            "the sidebar stays black: {:?}",
+            palette.deep
+        );
+        // Omarchy 4's folder wins once it has a theme.
+        put(&colors_file_in(&places.state), TOKYO_NIGHT);
+        assert_eq!(colors_file(&places), colors_file_in(&places.state));
+    }
+
+    fn colors_file_in(root: &std::path::Path) -> PathBuf {
+        root.join("omarchy/current/theme/colors.toml")
     }
 
     #[test]
