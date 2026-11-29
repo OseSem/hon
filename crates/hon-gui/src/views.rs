@@ -80,18 +80,37 @@ pub fn failed_to_start(error: &str) -> Element<'_, Message> {
     .into()
 }
 
-pub fn no_sources(msg: &str) -> Element<'_, Message> {
+pub fn no_sources<'a>() -> Element<'a, Message> {
+    let add = button(
+        row![
+            icon(icon::PUZZLE, 15.0),
+            text("Add a source repo").font(theme::BOLD).size(15)
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::Nav(Screen::Sources))
+    .padding([12, 26])
+    .style(theme::primary);
     scroll_page(
         column![
             text("Add a source to start").font(theme::BLACK).size(36),
-            text(msg).size(15).color(MUTED),
+            text("No sources are installed. Add a repo, then install sources from it.")
+                .size(15)
+                .color(MUTED),
             text("Sources come from plugin repos other people maintain. hon shows what they find.")
                 .size(13)
                 .color(FAINT),
+            container(add).padding([12, 0]),
         ]
         .spacing(12)
         .padding([60, 0]),
     )
+}
+
+/// A screen built elsewhere, at the readable width and scrolling.
+pub fn page(content: Element<'_, Message>) -> Element<'_, Message> {
+    scroll_page(content)
 }
 
 /// A hint that shows when the pointer rests on `content`.
@@ -112,8 +131,8 @@ pub fn tip<'a>(
 }
 
 /// The sidebar and top bar around a screen.
-pub fn shell<'a>(app: &'a App, ctx: &'a Ctx, main: Element<'a, Message>) -> Element<'a, Message> {
-    row![sidebar(app, ctx), column![topbar(app), main]].into()
+pub fn shell<'a>(app: &'a App, main: Element<'a, Message>) -> Element<'a, Message> {
+    row![sidebar(app), column![topbar(app), main]].into()
 }
 
 fn topbar(app: &App) -> Element<'_, Message> {
@@ -153,7 +172,7 @@ fn topbar(app: &App) -> Element<'_, Message> {
         .into()
 }
 
-fn sidebar<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
+fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
     let current = match (&app.series, app.screen) {
         (Some(_), _) => None,
         (None, Screen::Library(_)) => Some(Screen::Library(Shelf::All)),
@@ -189,6 +208,7 @@ fn sidebar<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
         item(icon::HOME, "Home", Screen::Home),
         item(icon::COMPASS, "Discover", Screen::Discover),
         item(icon::LIBRARY, "Library", Screen::Library(Shelf::All)),
+        item(icon::PUZZLE, "Sources", Screen::Sources),
     ]
     .spacing(2);
 
@@ -252,10 +272,6 @@ fn sidebar<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
             .spacing(8),
         );
     }
-    let sources = match app.plugin_sources(ctx).len() {
-        1 => "1 source".to_string(),
-        n => format!("{n} sources"),
-    };
     let settings = button(
         row![
             icon(icon::SETTINGS, 18.0).color(if current == Some(Screen::Settings) {
@@ -263,11 +279,7 @@ fn sidebar<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
             } else {
                 MUTED
             }),
-            text("Settings")
-                .font(theme::SEMI)
-                .size(14)
-                .width(Length::Fill),
-            text(sources).size(11).color(FAINT),
+            text("Settings").font(theme::SEMI).size(14),
         ]
         .spacing(14)
         .align_y(Alignment::Center),
@@ -1209,10 +1221,7 @@ fn entry_status(e: &LibraryEntry) -> String {
 }
 
 fn source_name(app: &App, slug: &str) -> String {
-    let Ok(ctx) = &app.ctx else {
-        return slug.into();
-    };
-    ctx.sources
+    app.sources
         .iter()
         .map(|s| s.id())
         .find(|id| id.slug() == slug)
@@ -1745,11 +1754,19 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
         .map(|d| d.display().to_string())
         .unwrap_or_default();
     let mut names: Vec<String> = app
-        .plugin_sources(ctx)
+        .plugin_sources()
         .iter()
         .map(|s| s.id().name().to_string())
         .collect();
     names.sort();
+    let installed = match names.len() {
+        0 => "None installed".to_string(),
+        _ => names.join(", "),
+    };
+    let manage = button(text("Manage").font(theme::BOLD).size(13))
+        .on_press(Message::Nav(Screen::Sources))
+        .padding([7, 16])
+        .style(theme::secondary);
     let tracking = match &ctx.tracking {
         Some(t) => format!("Signed in as {}", t.login.name),
         None => "Not signed in. Run hon login in a terminal.".to_string(),
@@ -1759,8 +1776,11 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
         vec![
             setting(
                 "Sources",
-                "Installed from plugin repos. Manage them with hon repo and hon source.",
-                text(names.join(", ")).size(13).color(MUTED).into(),
+                "Installed from plugin repos, on the Sources screen.",
+                row![text(installed).size(13).color(MUTED), manage]
+                    .spacing(14)
+                    .align_y(Alignment::Center)
+                    .into(),
             ),
             setting(
                 "AniList progress",

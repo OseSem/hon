@@ -86,8 +86,15 @@ pub mod icon {
     pub const PAUSE: char = '\u{e131}';
     pub const SKIP_BACK: char = '\u{e162}';
     pub const SKIP_FORWARD: char = '\u{e163}';
+    pub const PUZZLE: char = '\u{e29b}';
     pub const REFRESH: char = '\u{e148}';
+    pub const PLUS: char = '\u{e140}';
+    pub const TRASH: char = '\u{e18d}';
+    pub const GLOBE: char = '\u{e0eb}';
     pub const FOLDER: char = '\u{e0dc}';
+    pub const GIT: char = '\u{e0e5}';
+    pub const KEY: char = '\u{e4a7}';
+    pub const ALERT: char = '\u{e07b}';
     pub const FOLDER_PLUS: char = '\u{e0de}';
 }
 

@@ -35,4 +35,5 @@ tokio.workspace = true
 hon-core = { workspace = true, features = ["test-util"] }
 # Renders screens to PNG without a window, for `cargo test -p hon-gui snapshots -- --ignored`.
 iced_test = "0.14.0"
+minisign.workspace = true
 tempfile.workspace = true

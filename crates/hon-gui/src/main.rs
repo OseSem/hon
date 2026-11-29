@@ -9,6 +9,7 @@ mod reader;
 mod settings;
 #[cfg(test)]
 mod snapshots;
+mod sources;
 mod strip;
 mod theme;
 mod views;
@@ -20,8 +21,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use hon::commands::Ctx;
 use hon::commands::track::Tracking;
-use hon::commands::{Ctx, NO_SOURCES};
 use hon::config::{Config, Paths, Setting, collapse_home};
 use hon_core::db::{Db, LibraryEntry, Progress, Series, resume_chapter, resume_page};
 use hon_core::download::downloaded;
@@ -117,6 +118,9 @@ impl Launch {
 
 struct Started {
     ctx: Rc<Ctx>,
+    /// Kept outside `ctx`, which can't change, so installing a source shows up at once.
+    sources: Vec<Arc<dyn Source>>,
+    sources_page: sources::Page,
     covers: Covers,
     settings: settings::Store,
     paths: Paths,
@@ -132,7 +136,7 @@ fn start() -> anyhow::Result<Started> {
     let paths = Paths::detect()?;
     let config = Config::load(&paths)?;
     let db = Db::open(&paths.db_file)?;
-    let mut sources = Store::new(&db, &paths.plugins_dir).load_installed()?;
+    let mut sources = installed_sources(&db, &paths.plugins_dir)?;
     // Always there, so library folders added in the settings read right away.
     let local = Arc::new(LocalSource::new(config.local_roots()));
     sources.push(local.clone());
@@ -147,17 +151,24 @@ fn start() -> anyhow::Result<Started> {
         .unwrap_or_default();
     Ok(Started {
         ctx: Rc::new(Ctx {
-            sources,
+            sources: Vec::new(),
             db,
             config: config.clone(),
             tracking,
         }),
+        sources,
+        sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
         covers: Covers::new(data.join("covers")),
         settings: settings::Store::new(&data),
         paths,
         config,
         local,
     })
+}
+
+/// The installed plugins. Must run inside the tokio runtime.
+fn installed_sources(db: &Db, plugins_dir: &Path) -> anyhow::Result<Vec<Arc<dyn Source>>> {
+    Store::new(db, plugins_dir).load_installed()
 }
 
 /// As in the terminal app: a panic ends hon, since Luau errors unwind through Rust frames
@@ -177,6 +188,8 @@ pub enum Screen {
     Library(Shelf),
     /// Trending manga, and search results.
     Discover,
+    /// The repos sources come from, and the sources to install from them.
+    Sources,
     Settings,
 }
 
@@ -264,6 +277,7 @@ pub enum Message {
     SortChapters,
     Back,
     Reader(reader::Msg),
+    Sources(sources::Msg),
     Key(keyboard::Event),
     Resized(Size),
     Dismiss,
@@ -284,6 +298,9 @@ pub enum Message {
 pub struct App {
     rt: Handle,
     ctx: Result<Rc<Ctx>, String>,
+    /// The installed sources. `ctx.sources` stays empty in the GUI.
+    pub sources: Vec<Arc<dyn Source>>,
+    sources_page: Option<sources::Page>,
     paths: Option<Paths>,
     config: Option<Config>,
     local: Option<Arc<LocalSource>>,
@@ -468,12 +485,16 @@ fn remember_sources(db: &Db, series: i64, group: &TitleGroup) -> anyhow::Result<
 }
 
 /// The installed sources a series was found on before, with its entry on each.
-fn known_entries(ctx: &Ctx, series: i64) -> Vec<(Arc<dyn Source>, MangaRef)> {
+fn known_entries(
+    ctx: &Ctx,
+    sources: &[Arc<dyn Source>],
+    series: i64,
+) -> Vec<(Arc<dyn Source>, MangaRef)> {
     let entries = ctx.db.series_sources(series).unwrap_or_default();
     entries
         .into_iter()
         .filter_map(|e| {
-            let source = ctx.sources.iter().find(|s| s.id().slug() == e.source)?;
+            let source = sources.iter().find(|s| s.id().slug() == e.source)?;
             let manga = MangaRef {
                 source: source.id(),
                 id: e.id,
@@ -503,16 +524,18 @@ pub fn cover_key(title: &str) -> String {
 
 impl App {
     fn boot(started: Result<Started, String>, launch: Launch, rt: Handle) -> (App, Task<Message>) {
-        let (ctx, covers, store, paths, config, local) = match started {
+        let (ctx, sources, page, covers, store, paths, config, local) = match started {
             Ok(s) => (
                 Ok(s.ctx),
+                s.sources,
+                Some(s.sources_page),
                 Some(s.covers),
                 Some(s.settings),
                 Some(s.paths),
                 Some(s.config),
                 Some(s.local),
             ),
-            Err(e) => (Err(e), None, None, None, None, None),
+            Err(e) => (Err(e), Vec::new(), None, None, None, None, None, None),
         };
         let viewer_draft = config
             .as_ref()
@@ -523,6 +546,8 @@ impl App {
         let mut app = App {
             rt,
             ctx,
+            sources,
+            sources_page: page,
             paths,
             config,
             local,
@@ -793,8 +818,8 @@ impl App {
     }
 
     /// Installed plugin sources, leaving out Local.
-    pub fn plugin_sources<'a>(&self, ctx: &'a Ctx) -> Vec<&'a Arc<dyn Source>> {
-        ctx.sources
+    pub fn plugin_sources(&self) -> Vec<&Arc<dyn Source>> {
+        self.sources
             .iter()
             .filter(|s| s.id().slug() != hon_core::local::SLUG)
             .collect()
@@ -812,6 +837,12 @@ impl App {
                 self.screen = screen;
                 match screen {
                     Screen::Discover => iced::widget::operation::focus(SEARCH_INPUT),
+                    Screen::Sources => {
+                        if let Some(page) = &mut self.sources_page {
+                            page.refresh(&ctx.db);
+                        }
+                        Task::none()
+                    }
                     _ => self.refresh_library(),
                 }
             }
@@ -870,7 +901,7 @@ impl App {
                 self.series = None;
                 self.screen = Screen::Discover;
                 let generation = self.generation;
-                let sources = ctx.sources.clone();
+                let sources = self.sources.clone();
                 let job = self
                     .rt
                     .spawn(async move { search_all(&sources, &query).await });
@@ -941,7 +972,7 @@ impl App {
                     self.look_up(&ctx, id, read && at.is_none(), title),
                 ];
                 if let Some((index, page)) = at {
-                    tasks.push(self.open_reader(&ctx, index, page));
+                    tasks.push(self.open_reader(index, page));
                 }
                 Task::batch(tasks)
             }
@@ -959,7 +990,7 @@ impl App {
                     }
                     None => {
                         let title = view.series.title.clone();
-                        self.search_series(&ctx, id, read, title)
+                        self.search_series(id, read, title)
                     }
                 }
             }
@@ -1030,10 +1061,10 @@ impl App {
                 Task::none()
             }
             Message::Continue => match self.series.as_ref().and_then(SeriesView::resume) {
-                Some((index, page)) => self.open_reader(&ctx, index, page),
+                Some((index, page)) => self.open_reader(index, page),
                 None => Task::none(),
             },
-            Message::Read(index, page) => self.open_reader(&ctx, index, page),
+            Message::Read(index, page) => self.open_reader(index, page),
             Message::ToggleRead(n) => {
                 let Some(view) = &mut self.series else {
                     return Task::none();
@@ -1066,6 +1097,16 @@ impl App {
                 self.notes.extend(note);
                 self.save_settings();
                 task.map(Message::Reader)
+            }
+            Message::Sources(msg) => {
+                let Some(page) = &mut self.sources_page else {
+                    return Task::none();
+                };
+                let (task, changed) = page.update(msg, &ctx.db, &self.rt);
+                if changed {
+                    self.reload_sources(&ctx);
+                }
+                task.map(Message::Sources)
             }
             Message::Key(event) => self.key(event, &ctx),
             Message::Resized(size) => {
@@ -1273,7 +1314,7 @@ impl App {
             self.want_banner(&title),
         ];
         if let Some(index) = index {
-            tasks.push(self.open_reader(ctx, index, page));
+            tasks.push(self.open_reader(index, page));
         }
         Task::batch(tasks)
     }
@@ -1281,9 +1322,9 @@ impl App {
     /// Finds a library series' chapters: from the sources it was found on before when
     /// there are any, else by searching every source.
     fn look_up(&self, ctx: &Ctx, id: i64, read: bool, title: String) -> Task<Message> {
-        let entries = known_entries(ctx, id);
+        let entries = known_entries(ctx, &self.sources, id);
         if entries.is_empty() {
-            return self.search_series(ctx, id, read, title);
+            return self.search_series(id, read, title);
         }
         let job = self.rt.spawn(async move { known(&entries, &title).await });
         Task::perform(job, move |group| {
@@ -1291,8 +1332,23 @@ impl App {
         })
     }
 
-    fn search_series(&self, ctx: &Ctx, id: i64, read: bool, title: String) -> Task<Message> {
-        let sources = ctx.sources.clone();
+    /// Loads the installed plugins again, after one was installed, updated or removed.
+    fn reload_sources(&mut self, ctx: &Ctx) {
+        let Some(page) = &self.sources_page else {
+            return;
+        };
+        let _inside = self.rt.enter();
+        match installed_sources(&ctx.db, page.plugins_dir()) {
+            Ok(mut sources) => {
+                sources.extend(self.local.iter().map(|l| l.clone() as Arc<dyn Source>));
+                self.sources = sources;
+            }
+            Err(e) => self.notes.push(format!("{e:#}")),
+        }
+    }
+
+    fn search_series(&self, id: i64, read: bool, title: String) -> Task<Message> {
+        let sources = self.sources.clone();
         let job = self
             .rt
             .spawn(async move { search_all(&sources, &title).await });
@@ -1301,14 +1357,14 @@ impl App {
         })
     }
 
-    fn open_reader(&mut self, ctx: &Ctx, index: usize, page: u32) -> Task<Message> {
+    fn open_reader(&mut self, index: usize, page: u32) -> Task<Message> {
         let Some(view) = &self.series else {
             return Task::none();
         };
         let online = view
             .source
             .as_ref()
-            .and_then(|id| ctx.sources.iter().find(|s| s.id() == *id).cloned());
+            .and_then(|id| self.sources.iter().find(|s| s.id() == *id).cloned());
         let gone = match (&view.source, &online) {
             (Some(id), None) => Some(format!("{} isn't installed anymore.", id.name())),
             _ => None,
@@ -1452,20 +1508,24 @@ impl App {
         } else {
             let main = if let Some(view) = &self.series {
                 views::series(self, view)
-            } else if self.plugin_sources(ctx).is_empty()
+            } else if self.plugin_sources().is_empty()
                 && self.shelf_local.is_empty()
-                && self.screen != Screen::Settings
+                && !matches!(self.screen, Screen::Settings | Screen::Sources)
             {
-                views::no_sources(NO_SOURCES)
+                views::no_sources()
             } else {
                 match self.screen {
                     Screen::Home => views::home(self),
                     Screen::Library(shelf) => views::library(self, shelf),
                     Screen::Discover => views::discover(self),
+                    Screen::Sources => match &self.sources_page {
+                        Some(page) => views::page(page.view().map(Message::Sources)),
+                        None => views::no_sources(),
+                    },
                     Screen::Settings => views::settings(self, ctx),
                 }
             };
-            views::shell(self, ctx, main)
+            views::shell(self, main)
         };
         let screen = if self.help {
             views::help(screen)

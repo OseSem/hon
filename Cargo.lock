@@ -2429,6 +2429,7 @@ dependencies = [
  "iced_test",
  "image",
  "jiff",
+ "minisign",
  "notify",
  "reqwest",
  "rfd",
