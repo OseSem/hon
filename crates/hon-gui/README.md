@@ -106,8 +106,12 @@ cp packaging/hon-gui.desktop ~/.local/share/applications/
 update-desktop-database ~/.local/share/applications
 ```
 
-That doesn't make hon the default app for those files. For CBZ, this does:
-`xdg-mime default hon-gui.desktop application/vnd.comicbook+zip`.
+This can make hon the default app for those files. Apps in `~/.local/share/applications`
+come before the system's, so hon wins every type your `~/.config/mimeapps.list` doesn't
+set. Check a type with `xdg-mime query default application/vnd.comicbook+zip`. To keep
+your reader, set it again, for example
+`xdg-mime default YACReader.desktop application/vnd.comicbook+zip`. Put `hon-gui.desktop`
+there instead to make hon the default on purpose.
 
 ## Looks
 
