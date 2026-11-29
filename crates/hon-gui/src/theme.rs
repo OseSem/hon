@@ -9,11 +9,26 @@ use iced::widget::{
 };
 use iced::{Background, Border, Color, Font, Gradient, Shadow, Theme, Vector, color, gradient};
 
-pub const BG: Color = color!(0x0d0d10);
-pub const DEEP: Color = color!(0x070709);
-pub const SURFACE: Color = color!(0x17171c);
-pub const RAISED: Color = color!(0x23232a);
-pub const LINE: Color = color!(0x2c2c35);
+#[cfg(not(feature = "finder"))]
+mod shades {
+    use iced::{Color, color};
+    pub const BG: Color = color!(0x0d0d10);
+    pub const DEEP: Color = color!(0x070709);
+    pub const SURFACE: Color = color!(0x17171c);
+    pub const RAISED: Color = color!(0x23232a);
+    pub const LINE: Color = color!(0x2c2c35);
+}
+/// Spike: macOS Finder's graphite, measured off a Finder window in dark mode.
+#[cfg(feature = "finder")]
+mod shades {
+    use iced::{Color, color};
+    pub const BG: Color = color!(0x26282d);
+    pub const DEEP: Color = color!(0x1d1f23);
+    pub const SURFACE: Color = color!(0x30333a);
+    pub const RAISED: Color = color!(0x3b3e46);
+    pub const LINE: Color = color!(0x464952);
+}
+pub use shades::*;
 pub const TEXT: Color = color!(0xf5f5f7);
 pub const MUTED: Color = color!(0xa6a6b3);
 pub const FAINT: Color = color!(0x6c6c79);
@@ -415,6 +430,7 @@ pub fn search(_: &Theme, status: text_input::Status) -> text_input::Style {
     let (background, border) = match status {
         text_input::Status::Focused { .. } => (alpha(TEXT, 0.12), alpha(TEXT, 0.5)),
         text_input::Status::Hovered => (alpha(TEXT, 0.12), Color::TRANSPARENT),
+        _ if glass().is_some() => (alpha(TEXT, 0.08), alpha(TEXT, 0.1)),
         _ => (alpha(TEXT, 0.08), Color::TRANSPARENT),
     };
     text_input::Style {
@@ -516,7 +532,20 @@ pub fn glass_tint() -> f32 {
     std::env::var("HON_GLASS_TINT")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0.35)
+        .unwrap_or(0.2)
+}
+
+/// The top bar's buttons: on glass, a faint pill like Finder's toolbar items.
+pub fn bar_icon(theme: &Theme, status: button::Status) -> button::Style {
+    let style = round_icon(false)(theme, status);
+    if glass().is_none() || status != button::Status::Active {
+        return style;
+    }
+    button::Style {
+        background: Some(alpha(TEXT, 0.08).into()),
+        border: outline(alpha(TEXT, 0.1), 100.0),
+        ..style
+    }
 }
 
 pub fn opaque(_: &Theme) -> container::Style {

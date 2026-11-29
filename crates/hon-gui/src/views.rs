@@ -143,11 +143,14 @@ pub fn tip<'a>(
 
 /// The sidebar and top bar around a screen.
 pub fn shell<'a>(app: &'a App, main: Element<'a, Message>) -> Element<'a, Message> {
-    let content = column![topbar(app), main];
     if theme::glass().is_some() {
-        return row![sidebar(app), container(content).style(theme::opaque)].into();
+        let main = container(main)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::opaque);
+        return row![sidebar(app), column![topbar(app), main]].into();
     }
-    row![sidebar(app), content].into()
+    row![sidebar(app), column![topbar(app), main]].into()
 }
 
 /// The tabs along the window's top: the library, then each open series.
@@ -245,7 +248,7 @@ fn topbar(app: &App) -> Element<'_, Message> {
     let help = button(icon(icon::KEYBOARD, 17.0))
         .on_press(Message::Help)
         .padding(9)
-        .style(theme::round_icon(false));
+        .style(theme::bar_icon);
     let bar = row![
         input,
         space().width(Length::Fill),

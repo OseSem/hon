@@ -15,6 +15,10 @@ publish = false
 [package.metadata.dist]
 dist = false
 
+[features]
+# Spike: Finder's graphite shades instead of hon's near-black.
+finder = []
+
 [dependencies]
 hon.workspace = true
 hon-core.workspace = true
