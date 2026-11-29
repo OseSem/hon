@@ -553,10 +553,17 @@ mod tests {
         assert_eq!(numbers, ["3", "4.5"]);
         assert!(found[0].chapters.iter().all(|c| c.title.is_none()));
 
-        let saved = dir.path().join("Solo Leveling").join(crate::download::SAVED_PAGES);
+        let saved = dir
+            .path()
+            .join("Solo Leveling")
+            .join(crate::download::SAVED_PAGES);
         fs::create_dir(&saved).unwrap();
         fs::write(saved.join("Chapter 3 page 1.png"), test_images::png()).unwrap();
-        assert_eq!(scan(&[dir.path().to_path_buf()]), found, "saved pages aren't a chapter");
+        assert_eq!(
+            scan(&[dir.path().to_path_buf()]),
+            found,
+            "saved pages aren't a chapter"
+        );
 
         let loose = dir.path().join("Loose");
         fs::create_dir(&loose).unwrap();
@@ -583,7 +590,10 @@ mod tests {
         let (found, at) = locate(&root.join("Loose.cbz"), std::slice::from_ref(&root)).unwrap();
         assert_eq!((found.title.as_str(), at), ("Loose", Some(0)));
         let (found, _) = locate(&root.join("Loose.cbz"), &[]).unwrap();
-        assert_eq!(found.title, dir.path().file_name().unwrap().to_string_lossy());
+        assert_eq!(
+            found.title,
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
         assert!(locate(&root.join("missing.cbz"), &[]).is_none());
     }
 
