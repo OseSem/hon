@@ -427,3 +427,72 @@ fn history() {
     h.send(Message::Nav(Screen::History));
     h.shot("history");
 }
+
+/// Strip or pages is kept per series; the setting is the default for one read the first
+/// time. Reads two library series from their sources.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn mode_per_series() {
+    use crate::reader::{Msg as R, Setting};
+    use crate::settings::Mode;
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    let ids: Vec<i64> = h
+        .app
+        .library_entries()
+        .iter()
+        .map(|e| e.series.id)
+        .collect();
+    let (manga, manhwa) = (ids[0], ids[1]);
+    let default = h.app.prefs().reader.mode;
+    let other = if default == Mode::Strip {
+        Mode::Pages
+    } else {
+        Mode::Strip
+    };
+    let mode_of = |h: &Harness| {
+        h.app
+            .tab()
+            .and_then(|t| t.reader.as_ref())
+            .map(|r| r.mode())
+    };
+
+    h.send(Message::OpenEntry {
+        id: manga,
+        read: true,
+    });
+    let tab = h.app.tab().unwrap().id;
+    h.send(Message::Reader(tab, R::Set(Setting::Mode(other))));
+    assert_eq!(h.app.prefs().series_modes.get(&manga), Some(&other));
+    assert_eq!(h.app.prefs().reader.mode, default, "the default stays");
+
+    h.send(Message::OpenEntry {
+        id: manhwa,
+        read: true,
+    });
+    assert_eq!(
+        mode_of(&h),
+        Some(
+            h.app
+                .prefs()
+                .series_modes
+                .get(&manhwa)
+                .copied()
+                .unwrap_or(default)
+        )
+    );
+    // Closed and opened again, as on another day.
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    h.send(Message::OpenEntry {
+        id: manga,
+        read: true,
+    });
+    assert_eq!(mode_of(&h), Some(other), "the series keeps its own");
+}

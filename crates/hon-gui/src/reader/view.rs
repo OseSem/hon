@@ -961,7 +961,7 @@ impl Reader {
             ]
             .align_y(Alignment::Center),
             labeled(
-                "Read as",
+                "Read this series as",
                 segments(vec![
                     choice(
                         "Long strip",

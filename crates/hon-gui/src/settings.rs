@@ -200,6 +200,9 @@ pub struct Prefs {
     pub covers: bool,
     /// Bookmarked pages by series id.
     pub bookmarks: BTreeMap<i64, Vec<Bookmark>>,
+    /// How each series read so far is shown, strip or pages, by series id: manga in pages
+    /// and manhwa in a strip, say. `reader.mode` is for a series not in here yet.
+    pub series_modes: BTreeMap<i64, Mode>,
     /// Read series in tabs, instead of in place of the one open.
     pub tabs: bool,
     /// The tabs open when hon last closed, to open again.
@@ -244,6 +247,7 @@ impl Default for Prefs {
             view: View::Covers,
             covers: true,
             bookmarks: BTreeMap::new(),
+            series_modes: BTreeMap::new(),
             tabs: true,
             open_tabs: Vec::new(),
             active_tab: None,
@@ -312,6 +316,7 @@ mod tests {
         changed.active_tab = Some(0);
         changed.theme = Source::Base16("/schemes/gruvbox.yaml".into());
         changed.cover_colors = false;
+        changed.series_modes.insert(7, Mode::Pages);
         changed.welcome_step = 3;
         changed.bookmarks.insert(
             7,

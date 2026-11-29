@@ -2068,7 +2068,8 @@ fn reading_settings(app: &App) -> Vec<Element<'_, Message>> {
             vec![
                 setting(
                     "Show chapters as",
-                    "A long strip you scroll, or pages you turn.",
+                    "For a series read for the first time. Each series keeps the one it was \
+                     last read as.",
                     segmented(vec![
                         choice("Strip", !pages, Pref::Mode(Mode::Strip)),
                         choice("Pages", pages, Pref::Mode(Mode::Pages)),

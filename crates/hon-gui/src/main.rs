@@ -1085,7 +1085,7 @@ impl App {
         let Some(reader) = self.tabs.get(tab).and_then(|t| t.reader.as_ref()) else {
             return;
         };
-        let settings = reader.settings();
+        let mut settings = reader.settings();
         let id = reader.series.id;
         let marks = reader.bookmarks();
         let saved = self
@@ -1094,16 +1094,33 @@ impl App {
             .get(&id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        if settings == self.prefs.reader && marks == saved {
+        // Strip or pages is the series' own; the rest is how every series reads.
+        let mode = settings.mode;
+        settings.mode = self.prefs.reader.mode;
+        if settings == self.prefs.reader
+            && marks == saved
+            && self.prefs.series_modes.get(&id) == Some(&mode)
+        {
             return;
         }
         self.prefs.reader = settings;
+        self.prefs.series_modes.insert(id, mode);
         if marks.is_empty() {
             self.prefs.bookmarks.remove(&id);
         } else {
             self.prefs.bookmarks.insert(id, marks.to_vec());
         }
         self.save_prefs();
+    }
+
+    /// The reader's settings for `series`: everyone's, read as strip or pages as that series
+    /// was last, else as the default.
+    fn reading_settings(&self, series: i64) -> settings::Settings {
+        let mut settings = self.prefs.reader;
+        if let Some(&mode) = self.prefs.series_modes.get(&series) {
+            settings.mode = mode;
+        }
+        settings
     }
 
     pub fn bookmarks(&self, series: i64) -> &[settings::Bookmark] {
@@ -2055,7 +2072,7 @@ impl App {
                 index,
                 page,
                 window: self.window_size(),
-                settings: self.prefs.reader,
+                settings: self.reading_settings(view.series.id),
                 cover_color: self.cover(&view.series.title).and_then(|c| c.color),
                 bookmarks: self.bookmarks(view.series.id).to_vec(),
                 saved_pages: hon_core::download::series_dir(
