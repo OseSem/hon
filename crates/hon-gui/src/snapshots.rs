@@ -649,3 +649,41 @@ fn tracking() {
     assert!(!h.app.logged_in());
     h.shot("tracking-logged-out-again");
 }
+
+/// The screenshots in the READMEs. `HON_HOME` holds a library folder of
+/// [Pepper&Carrot](https://www.peppercarrot.com) (CC BY 4.0), one folder of pages per
+/// episode, and a `gui.json` with `"covers": false` so nothing is looked up on AniList.
+/// Marks the first three episodes read and reads on into the fourth.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn readme() {
+    use crate::reader::{Msg as R, Setting};
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let path = h.app.local_series()[0].series.path.clone();
+    h.send(Message::OpenLocal(path));
+    let view = &h.app.tab().unwrap().series;
+    let id = view.series.id;
+    let read: Vec<_> = view.chapters().iter().take(3).map(|c| c.number).collect();
+    for n in read {
+        h.send(Message::ToggleRead(n));
+    }
+    if !h.app.library_entries().iter().any(|e| e.series.id == id) {
+        h.send(Message::ToggleLibrary(id));
+    }
+    h.shot("readme-series");
+    h.send(Message::Continue);
+    let tab = h.app.tab().unwrap().id;
+    h.send(Message::Reader(
+        tab,
+        R::Set(Setting::Mode(crate::settings::Mode::Pages)),
+    ));
+    h.send(Message::Reader(tab, R::Set(Setting::TwoPages(true))));
+    h.send(Message::Reader(tab, R::Seek(2)));
+    h.shot("readme-reader");
+    h.send(Message::CloseTab(h.app.active().unwrap()));
+    h.send(Message::Nav(Screen::Home));
+    h.shot("readme-home");
+}

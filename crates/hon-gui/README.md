@@ -1,92 +1,156 @@
-# hon-gui
+<h1 align="center">hon for the desktop</h1>
 
-hon's desktop app, built with [iced](https://iced.rs). It isn't released yet. Build it with
-`cargo run -p hon-gui --release`. Plain `cargo build` skips it.
+<p align="center">
+  A manga and comic reader with a library, a proper page reader and no browser engine inside.
+</p>
 
-It uses the same config file, database, sources and downloads as `hon` in the terminal, so
-either one picks up where the other left off.
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#reading">Reading</a> ·
+  <a href="#opening-files-from-other-apps">Opening files</a> ·
+  <a href="#looks">Looks</a> ·
+  <a href="#anilist">AniList</a>
+</p>
 
-## Opening things from other apps
+![hon-gui's home screen, continuing Pepper&Carrot chapter 4](../../docs/images/desktop-home.jpg)
 
-hon-gui takes these arguments, so file managers, scripts and other readers can hand it
-something to read:
+<p>
+  <img src="../../docs/images/desktop-series.jpg" alt="A series page in hon-gui with its chapter list" width="49%">
+  <img src="../../docs/images/desktop-reader.jpg" alt="Two pages side by side in hon-gui's reader" width="49%">
+</p>
+
+hon-gui is the desktop half of hon, written in Rust with [iced](https://iced.rs). It reads
+from the same sources as [hon in the terminal](../hon), and from the comics already on your
+disk. Both apps share one config file, database and download folder, so either one picks
+up where the other stopped.
+
+## Install
+
+hon-gui isn't released yet, so there's no download. Build it with Rust 1.90 or newer and a
+C compiler:
+
+```sh
+git clone https://github.com/OseSem/hon
+cd hon
+cargo install --locked --path crates/hon-gui
+```
+
+That puts `hon-gui` on your `PATH`. A plain `cargo build` at the top of the repo skips it.
+So far it has only been run on macOS. Linux and Windows builds haven't been tried.
+
+The first start walks you through a look, how you read, your comic folders and a source
+repo, one step at a time. `hon-gui --welcome` or Settings → About → Run setup shows it again.
+
+## Reading
+
+- Read a long strip or turn pages, one at a time or two side by side, left to right or
+  right to left. Each series remembers which.
+- Fit to the window, its width or its height. Zoom with the wheel, or hold G for a
+  magnifying glass.
+- Click the page to turn it. The reading settings draw each click layout, so you can see
+  which part goes back and which goes on.
+- Crop white borders and change brightness, warmth or contrast. Greyscale and invert are
+  there too.
+- Bookmark pages, auto-scroll, rotate, save a page as an image, go full screen.
+- `?` lists every key.
+
+Comics you already have show up as the Local source. Add their folders under Settings →
+Library. hon reads CBZ, ZIP, PDF and folders of images, and CBR, CB7 and CBT through
+`bsdtar`. The [terminal README](../hon#comics-on-disk) explains how folders and file names
+turn into series and chapters.
+
+### Library and history
+
+As in Mihon, the library holds what you add with "Add to library" on a series' page, and
+the same button takes it out again. Reading a series doesn't add it. Everything you've
+read is in History, by the day you last read it.
+
+### Tabs
+
+Each series you read gets a tab, and the library is the first tab. A series page you only
+looked at doesn't get one. ⌘W (Ctrl+W) or a middle click closes a tab, and ⌘1 to ⌘9 or
+Ctrl+Tab switch. Tabs come back the next time hon-gui starts. Settings → Window turns them
+off.
+
+## Opening files from other apps
+
+File managers, scripts and other readers can hand hon-gui something to read:
 
 ```sh
 hon-gui                                  # the library
-hon-gui ~/Comics/Berserk/c012.cbz        # read a file, with the files next to it as the other chapters
+hon-gui ~/Comics/Berserk/c012.cbz        # a file, with the files next to it as the other chapters
 hon-gui ~/Comics/Berserk/c012.cbz --page 5
 hon-gui ~/Comics/Berserk                 # a series folder
 hon-gui "solo leveling"                  # search for a title
-hon-gui --read "solo leveling"           # read where you left off
+hon-gui --read "solo leveling"           # carry on where you stopped
 hon-gui --read "solo leveling" --chapter 12
 ```
 
-A file inside a library folder opens as part of that series. Several files open in a tab
-each. You can also drop a file or folder on the window.
+A file inside a library folder opens as part of its series, and several files open in a
+tab each. Dropping a file or folder on the window works too.
 
-On Linux, [packaging/hon-gui.desktop](../../packaging/hon-gui.desktop) puts hon in your
-launcher and in "Open with" for CBZ, CBR, CB7, CBT and PDF files. It runs `hon-gui` from
-your `PATH`:
+With "One window" on, which is the default, a second `hon-gui` passes its arguments to the
+open window and exits. The window listens on a local port. The port and a random token sit
+in `gui.instance` next to `hon.db`, readable only by you, and the window ignores a handover
+without the token.
+
+From the terminal app, `viewer = "hon-gui"` sends `hon read` and the chapter list straight
+here, without downloading first. See
+[Reading in hon-gui](../hon#reading-in-hon-gui).
+
+On Linux, [packaging/hon-gui.desktop](../../packaging/hon-gui.desktop) adds hon to your
+launcher and to "Open with" for CBZ, CBR, CB7, CBT and PDF files:
 
 ```sh
 cp packaging/hon-gui.desktop ~/.local/share/applications/
 update-desktop-database ~/.local/share/applications
 ```
 
-It doesn't make hon the default app for those files. To do that for CBZ:
-`xdg-mime default hon-gui.desktop application/vnd.comicbook+zip`.
-
-With "One window" on (the default), a second `hon-gui` passes its arguments to the window
-that's already open and exits. The open window listens on a local port. The port and a
-random token are in `gui.instance` next to `hon.db`, and only your user can read that file.
-The window ignores a handover without the right token.
-
-## First start
-
-The first time hon-gui starts it walks through a look, how you read, library folders and a
-source repo, a step at a time, until it's been finished once. A library set up in the
-terminal app shows in its folder and source steps. It waits when hon-gui starts to open a
-file. `hon-gui --welcome` shows it again, and so does Settings → About → Run setup.
+This can make hon the default app for those files. Apps in `~/.local/share/applications`
+come before the system's, so hon wins every type your `~/.config/mimeapps.list` doesn't
+set. Check a type with `xdg-mime query default application/vnd.comicbook+zip`. To keep
+your reader, set it again, for example
+`xdg-mime default YACReader.desktop application/vnd.comicbook+zip`. Put `hon-gui.desktop`
+there instead to make hon the default on purpose.
 
 ## Looks
 
-Settings → Appearance has hon's own looks (near-black, Finder's graphite, light) and your
-desktop's theme: Omarchy, KDE Plasma, pywal, a base16 scheme, the system's accent colour, or
-a `theme.toml` that matugen, wallust or Stylix write. See
-[contrib/themes](../../contrib/themes/README.md). A theme that changes on disk changes in hon
-at once. On macOS the sidebar can show Liquid Glass (frosted on macOS before 26).
-
-## Library
-
-As in Mihon, the library holds what you add with "Add to library" on a series' page, and the
-same button takes it out again. Reading a series doesn't add it; everything read is in
-History, by the day it was last read. The library is kept in `hon.db` and starts empty.
+Settings → Appearance has hon's own looks (near-black, Finder's graphite and light) and can
+follow your desktop's theme instead: Omarchy, KDE Plasma, pywal, a base16 scheme, the
+system accent colour, or a `theme.toml` from matugen, wallust or Stylix. See
+[contrib/themes](../../contrib/themes/README.md). When the theme file changes, hon changes
+with it. On macOS the sidebar can use Liquid Glass, or a frosted blur before macOS 26.
 
 ## AniList
 
-Log in to AniList and out in Settings → Tracking. The first time you read a series while
-logged in, the reader opens with AniList's matches over it, as posters to pick from with a
-click or ← → and Enter; "Not now" asks again after a restart. The AniList button on a
-series' page changes its entry later.
+Log in and out under Settings → Tracking. The first time you read a series while logged in,
+the reader shows AniList's matches as posters. Click one, or use ← → and Enter. "Not now"
+asks again after a restart, and the AniList button on a series' page changes the entry
+later.
 
-When hon-gui starts, manga on your AniList list join the library, and library series with an
-entry go on your list as Planning, or Reading once you've read some. An entry joins the
-library once: take it out and it stays out.
+When hon-gui starts, manga on your AniList list join the library. Library series with an
+entry go on your list as Planning, or as Reading once you've read some. An entry joins the
+library once, so one you take out stays out.
 
-## Tabs
+Banners, scores, genres and synopses come from AniList too, whether you're logged in or not,
+and so do covers unless a series folder has its own `cover.jpg`. A switch in Settings turns
+every AniList lookup off, and covers then come from the first page.
 
-Tabs are for reading: each series you read gets one, and the library is the first tab. A
-series page opened from the library or Discover isn't a tab, and closing the reader takes its
-tab away. Tabs close with the x, a middle click or ⌘W (Ctrl+W). ⌘1 to ⌘9 and Ctrl+Tab
-switch between them. Open tabs come back the next time hon-gui starts. Turn tabs off in
-Settings → Window.
+## Rendering screens without a window
 
-## Checking screens without a window
-
-The `snapshots` test renders screens to PNG with iced's headless renderer. It runs the app's
-real tasks: searches, covers, folder scans. So point it at a copy of hon's files, and
-leave out `anilist.json`, or reading to a chapter's end sends progress to AniList:
+The `snapshots` tests render screens to PNG with iced's headless renderer. They run the
+app's real tasks (searches, covers, folder scans), so point them at a copy of hon's files.
+Leave out `anilist.json`, or reading to the end of a chapter sends progress to AniList:
 
 ```sh
 HON_HOME=/tmp/hon-copy HON_SNAPSHOTS=/tmp/shots cargo test -p hon-gui snapshots -- --ignored
 ```
+
+`snapshots::readme` makes this page's screenshots. Its doc comment says how to set up the
+library it expects.
+
+## License
+
+hon-gui is [GPL-3.0-only](../../LICENSE). The screenshots show
+[Pepper&Carrot](https://www.peppercarrot.com) by David Revoy, licensed
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
