@@ -20,7 +20,7 @@ use super::{
 };
 use crate::settings::{Backdrop, Fit, Mode, Zones};
 use crate::strip::{ASSUMED_RATIO, FOOTER_H};
-use crate::theme::{self, ACCENT, FAINT, MUTED, TEXT, icon};
+use crate::theme::{self, colors, icon};
 
 /// Where the bar's content starts: clear of the window buttons on macOS.
 const LIGHTS: f32 = if cfg!(target_os = "macos") {
@@ -52,19 +52,19 @@ impl Reader {
     /// The pages, what's drawn over them, and the mouse handling for both.
     fn stage(&self) -> Element<'_, Msg> {
         let backdrop = match self.settings.backdrop {
-            Backdrop::Ink => theme::BG,
+            Backdrop::Ink => theme::colors().bg,
             Backdrop::Black => Color::BLACK,
             Backdrop::Gray => GREY,
-            Backdrop::Paper => theme::PAPER,
+            Backdrop::Paper => theme::colors().paper,
         };
         let content: Element<'_, Msg> = match &self.load {
-            Load::Listing => center(text("Loading pages").size(14).color(MUTED)).into(),
+            Load::Listing => center(text("Loading pages").size(14).color(colors().muted)).into(),
             Load::Failed(e) => center(
                 column![
                     text("This chapter's pages didn't load")
                         .font(theme::HEAVY)
                         .size(22),
-                    text(e.clone()).size(13).color(MUTED),
+                    text(e.clone()).size(13).color(colors().muted),
                     button(text("Try again").font(theme::BOLD).size(14))
                         .on_press(Msg::Retry)
                         .padding([10, 22])
@@ -357,9 +357,9 @@ impl Reader {
         stack![
             page,
             container(
-                container(icon(icon::BOOKMARKED, 16.0).color(theme::ON_ACCENT))
+                container(icon(icon::BOOKMARKED, 16.0).color(theme::colors().on_accent))
                     .padding(7)
-                    .style(theme::fill(ACCENT, 6.0))
+                    .style(theme::fill(colors().accent, 6.0))
             )
             .width(Length::Fill)
             .align_x(Alignment::End)
@@ -467,14 +467,18 @@ impl Reader {
         let current = self.chapter();
         let line = |label: &'static str, ch: &ChapterRef| -> Element<'_, Msg> {
             let mut col = column![
-                text(label).font(theme::SEMI).size(13).color(MUTED),
+                text(label).font(theme::SEMI).size(13).color(colors().muted),
                 text(format!("Chapter {}", ch.number))
                     .font(theme::BLACK)
                     .size(30),
             ]
             .spacing(2);
             if let Some(title) = ch.title.as_deref().filter(|t| !t.trim().is_empty()) {
-                col = col.push(text(title.trim().to_string()).size(14).color(MUTED));
+                col = col.push(
+                    text(title.trim().to_string())
+                        .size(14)
+                        .color(colors().muted),
+                );
             }
             col.into()
         };
@@ -482,7 +486,7 @@ impl Reader {
             container(space())
                 .width(Length::Fill)
                 .height(1)
-                .style(theme::fill(theme::alpha(TEXT, 0.1), 0.0))
+                .style(theme::fill(theme::alpha(colors().text, 0.1), 0.0))
         };
         let mut col = Column::new().spacing(18).max_width(440);
         match edge {
@@ -501,7 +505,7 @@ impl Reader {
                             col = col.push(
                                 container(text(words).font(theme::SEMI).size(12))
                                     .padding([5, 10])
-                                    .style(theme::badge(theme::DANGER, false)),
+                                    .style(theme::badge(theme::colors().danger, false)),
                             );
                         }
                         col = col.push(
@@ -527,7 +531,7 @@ impl Reader {
                                 self.source_id.name()
                             ))
                             .size(14)
-                            .color(MUTED),
+                            .color(colors().muted),
                         );
                     }
                 }
@@ -554,7 +558,7 @@ impl Reader {
                                 self.source_id.name()
                             ))
                             .size(14)
-                            .color(MUTED),
+                            .color(colors().muted),
                         );
                     }
                 }
@@ -691,7 +695,7 @@ impl Reader {
             container(bar)
                 .width(Length::Fill)
                 .clip(true)
-                .style(theme::fill(theme::DEEP, 0.0)),
+                .style(theme::fill(theme::colors().deep, 0.0)),
         )
         .on_press(Msg::Drag)
         .into()
@@ -711,7 +715,7 @@ impl Reader {
             container(space())
                 .width(Length::FillPortion(total - done.min(total)))
                 .height(2)
-                .style(theme::fill(theme::alpha(TEXT, 0.08), 1.0)),
+                .style(theme::fill(theme::alpha(colors().text, 0.08), 1.0)),
         ]
         .into()
     }
@@ -736,7 +740,7 @@ impl Reader {
             text(self.counter().unwrap_or_default())
                 .font(theme::SEMI)
                 .size(12)
-                .color(MUTED)
+                .color(colors().muted)
                 .width(84)
                 .align_x(Alignment::Center),
             seek,
@@ -765,7 +769,7 @@ impl Reader {
             self.next().map(Msg::Chapter),
         ));
         container(bar.padding([0, 14]).height(BOTTOM_H))
-            .style(theme::fill(theme::DEEP, 0.0))
+            .style(theme::fill(theme::colors().deep, 0.0))
             .into()
     }
 
@@ -799,7 +803,7 @@ impl Reader {
         container(column![container(tabs).padding([10, 8]), list].align_x(Alignment::Center))
             .width(THUMBS_W)
             .height(Length::Fill)
-            .style(theme::fill(theme::DEEP, 0.0))
+            .style(theme::fill(theme::colors().deep, 0.0))
             .into()
     }
 
@@ -826,13 +830,13 @@ impl Reader {
                 None => container(space())
                     .width(THUMB_W)
                     .height(height)
-                    .style(theme::fill(theme::SURFACE, 2.0))
+                    .style(theme::fill(theme::colors().surface, 2.0))
                     .into(),
             };
             let image: Element<'_, Msg> = if self.bookmarked(i) {
                 stack![
                     image,
-                    container(icon(icon::BOOKMARKED, 13.0).color(ACCENT))
+                    container(icon(icon::BOOKMARKED, 13.0).color(colors().accent))
                         .width(THUMB_W)
                         .align_x(Alignment::End)
                         .padding(4)
@@ -863,7 +867,7 @@ impl Reader {
             return container(
                 text("Press B or the bookmark button to mark a page.")
                     .size(12)
-                    .color(FAINT),
+                    .color(colors().faint),
             )
             .padding(14)
             .into();
@@ -881,15 +885,15 @@ impl Reader {
                     .size(13),
                 text(format!("Page {}", mark.page + 1))
                     .size(12)
-                    .color(MUTED),
+                    .color(colors().muted),
             ]
             .spacing(1);
             if index.is_none() {
-                words = words.push(text("Not on this source").size(11).color(FAINT));
+                words = words.push(text("Not on this source").size(11).color(colors().faint));
             }
             list = list.push(
                 button(
-                    row![icon(icon::BOOKMARKED, 14.0).color(ACCENT), words]
+                    row![icon(icon::BOOKMARKED, 14.0).color(colors().accent), words]
                         .spacing(10)
                         .align_y(Alignment::Center),
                 )
@@ -1110,7 +1114,7 @@ impl Reader {
         )
         .width(PANEL_W)
         .height(Length::Fill)
-        .style(theme::fill(theme::DEEP, 0.0))
+        .style(theme::fill(theme::colors().deep, 0.0))
         .into()
     }
 }
@@ -1140,7 +1144,11 @@ fn lens_region(size: (u32, u32), rect: Rectangle, p: Point) -> Rectangle<u32> {
 }
 
 fn heading<'a>(label: &'a str) -> Element<'a, Msg> {
-    text(label).font(theme::HEAVY).size(14).color(MUTED).into()
+    text(label)
+        .font(theme::HEAVY)
+        .size(14)
+        .color(colors().muted)
+        .into()
 }
 
 fn labeled<'a>(label: &'a str, control: Element<'a, Msg>) -> Element<'a, Msg> {
@@ -1160,11 +1168,11 @@ fn slider_row<'a>(
     column![
         row![
             text(label).font(theme::SEMI).size(13).width(Length::Fill),
-            text(value_label).size(12).color(MUTED)
+            text(value_label).size(12).color(colors().muted)
         ],
         slider(range, value, on_change)
             .step(step)
-            .style(theme::seek(ACCENT)),
+            .style(theme::seek(colors().accent)),
     ]
     .spacing(8)
     .into()
@@ -1227,11 +1235,11 @@ fn tip<'a>(content: impl Into<Element<'a, Msg>>, label: &'a str) -> Element<'a, 
 }
 
 fn placeholder<'a>(label: String, width: Length, height: Length) -> Element<'a, Msg> {
-    container(text(label).font(theme::BOLD).size(18).color(FAINT))
+    container(text(label).font(theme::BOLD).size(18).color(colors().faint))
         .center(Length::Fill)
         .width(width)
         .height(height)
-        .style(theme::fill(theme::alpha(TEXT, 0.05), 4.0))
+        .style(theme::fill(theme::alpha(colors().text, 0.05), 4.0))
         .into()
 }
 

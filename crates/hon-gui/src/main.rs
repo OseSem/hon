@@ -92,9 +92,9 @@ fn main() -> iced::Result {
         background_color: if theme::glass().is_some() {
             iced::Color::TRANSPARENT
         } else {
-            theme::BG
+            theme::colors().bg
         },
-        text_color: theme::TEXT,
+        text_color: theme::colors().text,
     })
     .subscription(App::subscription);
     let result = theme::FONTS
@@ -135,6 +135,13 @@ fn window_settings() -> window::Settings {
             titlebar_transparent: true,
             fullsize_content_view: true,
         },
+        // Matches the desktop entry's name and StartupWMClass, so docks group the window
+        // with it.
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "hon-gui".into(),
+            ..Default::default()
+        },
         transparent: theme::glass().is_some(),
         ..window::Settings::default()
     }
@@ -142,8 +149,9 @@ fn window_settings() -> window::Settings {
 
 /// What hon-gui was started with, which is how other apps hand it something to read:
 ///
-/// - `hon-gui PATH [--page N]` reads a comic file or folder; its neighbours are the other
-///   chapters.
+/// - `hon-gui PATH… [--page N]` reads comic files or folders, each in its own tab; a file's
+///   neighbours are the other chapters. `--page` is for the first. File managers open
+///   several files this way.
 /// - `hon-gui TITLE` searches for TITLE.
 /// - `hon-gui --read TITLE [--chapter N]` opens the series where reading left off, or at
 ///   chapter N.
@@ -152,8 +160,8 @@ pub struct Launch {
     query: String,
     read: bool,
     chapter: Option<String>,
-    /// A file or folder, made absolute so another instance finds it too.
-    path: Option<PathBuf>,
+    /// Files and folders, made absolute so another instance finds them too.
+    paths: Vec<PathBuf>,
     /// Counted from 0; `--page` counts from 1.
     page: Option<u32>,
 }
@@ -176,27 +184,34 @@ impl Launch {
                 _ => words.push(arg),
             }
         }
-        // A path with spaces may come unquoted, as several words. With `--read` they're a
-        // title, even when a folder of that name is where hon-gui started.
+        // Words that all exist are paths; else a path with spaces may have come unquoted,
+        // as several words. With `--read` they're a title, even when a folder of that name
+        // is where hon-gui started.
         let joined = words.join(" ");
-        let path = [
-            words.first().cloned().filter(|_| words.len() == 1),
-            Some(joined.clone()),
-        ]
-        .into_iter()
-        .flatten()
-        .map(PathBuf::from)
-        .find(|p| !launch.read && !joined.is_empty() && p.exists());
-        match path {
-            Some(path) => launch.path = std::path::absolute(&path).ok().or(Some(path)),
-            None => launch.query = joined,
+        let exists = |w: &str| Path::new(w).exists();
+        let paths = if launch.read || words.is_empty() {
+            Vec::new()
+        } else if words.iter().all(|w| exists(w)) {
+            words
+        } else if exists(&joined) {
+            vec![joined.clone()]
+        } else {
+            Vec::new()
+        };
+        if paths.is_empty() {
+            launch.query = joined;
         }
+        launch.paths = paths
+            .into_iter()
+            .map(PathBuf::from)
+            .map(|p| std::path::absolute(&p).unwrap_or(p))
+            .collect();
         launch
     }
 
     /// Nothing to open: hon-gui started on its own.
     pub fn is_empty(&self) -> bool {
-        self.query.is_empty() && self.path.is_none()
+        self.query.is_empty() && self.paths.is_empty()
     }
 }
 
@@ -1552,8 +1567,12 @@ impl App {
 
     /// Opens what hon-gui was started with, or another hon-gui handed over.
     fn launch(&mut self, ctx: &Ctx, launch: Launch) -> Task<Message> {
-        if let Some(path) = &launch.path {
-            return self.open_path(ctx, path, launch.page);
+        if !launch.paths.is_empty() {
+            let mut tasks = Vec::new();
+            for (i, path) in launch.paths.iter().enumerate() {
+                tasks.push(self.open_path(ctx, path, launch.page.filter(|_| i == 0)));
+            }
+            return Task::batch(tasks);
         }
         if launch.query.is_empty() {
             return Task::none();
@@ -2172,7 +2191,7 @@ mod tests {
         assert_eq!(launch.query, "solo leveling");
         assert!(launch.read);
         assert_eq!(launch.chapter.as_deref(), Some("12.5"));
-        assert_eq!(launch.path, None);
+        assert!(launch.paths.is_empty());
     }
 
     #[test]
@@ -2182,12 +2201,18 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         let args = |a: &[&str]| Launch::parse(a.iter().map(|s| s.to_string()));
         let launch = args(&[file.to_str().unwrap(), "--page", "5"]);
-        assert_eq!(launch.path.as_deref(), Some(file.as_path()));
+        assert_eq!(launch.paths, [file.clone()]);
         assert_eq!(launch.page, Some(4), "counted from 0");
         assert!(launch.query.is_empty());
         // Unquoted, a path with spaces arrives as words.
         let words: Vec<&str> = file.to_str().unwrap().split(' ').collect();
-        assert_eq!(args(&words).path.as_deref(), Some(file.as_path()));
+        assert_eq!(args(&words).paths, [file.clone()]);
+        // A file manager hands over several files at once.
+        let other = dir.path().join("Other.cbr");
+        std::fs::write(&other, b"x").unwrap();
+        let both = args(&[file.to_str().unwrap(), other.to_str().unwrap()]);
+        assert_eq!(both.paths, [file.clone(), other]);
+        assert!(both.query.is_empty());
         assert_eq!(args(&["missing.cbz"]).query, "missing.cbz");
         let title = file.to_str().unwrap();
         assert_eq!(args(&["--read", title]).query, title, "a title, not a path");

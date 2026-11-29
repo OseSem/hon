@@ -17,7 +17,7 @@ use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 
 use crate::covers::Cover;
 use crate::settings::{Backdrop, Fit, Mode, Sort, View};
-use crate::theme::{self, ACCENT, FAINT, MUTED, TEXT, icon};
+use crate::theme::{self, colors, icon};
 use crate::{App, Folder, Item, LocalItem, Message, Pref, SEARCH_INPUT, Screen, SeriesView, Shelf};
 
 /// A source in the series' source picker.
@@ -83,7 +83,7 @@ pub fn failed_to_start(error: &str) -> Element<'_, Message> {
     center(
         column![
             text("hon couldn't start").font(theme::BLACK).size(30),
-            text(error).size(14).color(MUTED),
+            text(error).size(14).color(colors().muted),
         ]
         .spacing(10)
         .max_width(560),
@@ -108,10 +108,10 @@ pub fn no_sources<'a>() -> Element<'a, Message> {
             text("Add a source to start").font(theme::BLACK).size(36),
             text("No sources are installed. Add a repo, then install sources from it.")
                 .size(15)
-                .color(MUTED),
+                .color(colors().muted),
             text("Sources come from plugin repos other people maintain. hon shows what they find.")
                 .size(13)
-                .color(FAINT),
+                .color(colors().faint),
             container(add).padding([12, 0]),
         ]
         .spacing(12)
@@ -183,17 +183,18 @@ pub fn tab_strip(app: &App) -> Element<'_, Message> {
             None => title.clone(),
         };
         let on = app.active() == Some(i);
-        let close = button(icon(icon::CLOSE, 11.0).color(if on { TEXT } else { FAINT }))
-            .on_press(Message::CloseTab(i))
-            .padding(3)
-            .style(theme::round_icon(false));
+        let close =
+            button(icon(icon::CLOSE, 11.0).color(if on { colors().text } else { colors().faint }))
+                .on_press(Message::CloseTab(i))
+                .padding(3)
+                .style(theme::round_icon(false));
         let body = button(
             row![
                 cover(app, title, 14.0.into(), 20.0.into(), 8.0, 3.0),
                 text(label)
                     .font(theme::SEMI)
                     .size(13)
-                    .color(if on { TEXT } else { MUTED })
+                    .color(if on { colors().text } else { colors().muted })
                     .wrapping(text::Wrapping::None)
                     .width(Length::Fill),
                 close,
@@ -276,7 +277,11 @@ fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
         let active = current == Some(screen);
         button(
             row![
-                icon(glyph, 18.0).color(if active { ACCENT } else { MUTED }),
+                icon(glyph, 18.0).color(if active {
+                    colors().accent
+                } else {
+                    colors().muted
+                }),
                 text(label).font(theme::SEMI).size(14),
             ]
             .spacing(14)
@@ -329,7 +334,7 @@ fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
                     .font(theme::SEMI)
                     .size(13)
                     .wrapping(text::Wrapping::None),
-                text(status).size(11).color(FAINT),
+                text(status).size(11).color(colors().faint),
             ]
             .spacing(2),
         ]
@@ -356,7 +361,7 @@ fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
                     text("Recently read")
                         .font(theme::BOLD)
                         .size(12)
-                        .color(FAINT)
+                        .color(colors().faint)
                 )
                 .padding([0, 14]),
                 recent
@@ -367,9 +372,9 @@ fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
     let settings = button(
         row![
             icon(icon::SETTINGS, 18.0).color(if current == Some(Screen::Settings) {
-                ACCENT
+                colors().accent
             } else {
-                MUTED
+                colors().muted
             }),
             text("Settings").font(theme::SEMI).size(14),
         ]
@@ -449,7 +454,7 @@ pub fn help(screen: Element<'_, Message>) -> Element<'_, Message> {
     let scrim = mouse_area(
         container(opaque(card))
             .center(Length::Fill)
-            .style(theme::fill(theme::alpha(theme::DEEP, 0.78), 0.0)),
+            .style(theme::fill(theme::alpha(theme::colors().deep, 0.78), 0.0)),
     )
     .on_press(Message::Help);
     stack![screen, opaque(scrim)].into()
@@ -461,7 +466,7 @@ fn shortcut_table<'a>() -> Element<'a, Message> {
         rows = rows.push(
             row![
                 text(*keys).font(theme::BOLD).size(13).width(180),
-                text(*what).size(13).color(MUTED),
+                text(*what).size(13).color(colors().muted),
             ]
             .spacing(16),
         );
@@ -561,7 +566,7 @@ fn backdrop<'a>(app: &'a App, title: &str, content: Element<'a, Message>) -> Ele
 fn heading<'a>(glyph: Option<char>, label: &'a str) -> Row<'a, Message> {
     let mut line = Row::new().spacing(10).align_y(Alignment::Center);
     if let Some(glyph) = glyph {
-        line = line.push(icon(glyph, 19.0).color(ACCENT));
+        line = line.push(icon(glyph, 19.0).color(colors().accent));
     }
     line.push(text(label).font(theme::HEAVY).size(22))
 }
@@ -632,11 +637,11 @@ fn hero<'a>(app: &'a App, e: &'a LibraryEntry) -> Element<'a, Message> {
     }
     let mut info = column![
         row![
-            icon(icon::BOOK, 15.0).color(ACCENT),
+            icon(icon::BOOK, 15.0).color(colors().accent),
             text("Continue reading")
                 .font(theme::BOLD)
                 .size(13)
-                .color(ACCENT),
+                .color(colors().accent),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -650,7 +655,7 @@ fn hero<'a>(app: &'a App, e: &'a LibraryEntry) -> Element<'a, Message> {
     {
         info = info.push(container(meter(p + 1, n, color, 5.0)).max_width(360));
     }
-    info = info.push(text(when).size(13).color(MUTED));
+    info = info.push(text(when).size(13).color(colors().muted));
     let actions = row![
         button(
             row![
@@ -731,7 +736,7 @@ fn tile<'a>(app: &'a App, e: &'a LibraryEntry) -> Element<'a, Message> {
             .font(theme::BOLD)
             .size(15)
             .wrapping(text::Wrapping::None),
-        text(entry_status(e)).size(12).color(MUTED),
+        text(entry_status(e)).size(12).color(colors().muted),
     ]
     .spacing(3)
     .width(Length::Fill);
@@ -740,9 +745,9 @@ fn tile<'a>(app: &'a App, e: &'a LibraryEntry) -> Element<'a, Message> {
             .push(space().height(6))
             .push(meter(done, total, color, 4.0));
     }
-    let play = container(icon(icon::PLAY, 15.0).color(theme::ON_ACCENT))
+    let play = container(icon(icon::PLAY, 15.0).color(theme::colors().on_accent))
         .center(38)
-        .style(theme::fill(ACCENT, 100.0));
+        .style(theme::fill(colors().accent, 100.0));
     button(
         row![
             cover(
@@ -829,7 +834,7 @@ pub fn discover(app: &App) -> Element<'_, Message> {
                 text("Discover").font(theme::BLACK).size(38),
                 text("What people are reading this week. Pick one to find it on your sources.")
                     .size(14)
-                    .color(MUTED),
+                    .color(colors().muted),
             ]
             .spacing(4),
         );
@@ -839,7 +844,7 @@ pub fn discover(app: &App) -> Element<'_, Message> {
             } else {
                 "Trending needs AniList, which is off in Settings. Search above still works."
             };
-            return scroll_page(col.push(text(hint).size(14).color(FAINT)));
+            return scroll_page(col.push(text(hint).size(14).color(colors().faint)));
         }
         let cards = app
             .trending
@@ -873,13 +878,13 @@ pub fn discover(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center),
     );
     let Some(outcome) = &app.outcome else {
-        return scroll_page(col.push(text("Asking your sources").size(14).color(MUTED)));
+        return scroll_page(col.push(text("Asking your sources").size(14).color(colors().muted)));
     };
     for (source, error) in &outcome.failures {
         col = col.push(
             text(format!("{} didn't answer: {error}", source.name()))
                 .size(12)
-                .color(FAINT),
+                .color(colors().faint),
         );
     }
     if outcome.groups.is_empty() {
@@ -887,7 +892,7 @@ pub fn discover(app: &App) -> Element<'_, Message> {
             col = col.push(
                 text("No source has a title like that. Try another spelling, or fewer words.")
                     .size(15)
-                    .color(MUTED),
+                    .color(colors().muted),
             );
         }
         return scroll_page(col);
@@ -980,7 +985,7 @@ pub fn library(app: &App, shelf: Shelf) -> Element<'_, Message> {
     }
     let toolbar = toolbar.push(views);
     let body: Element<'_, Message> = if entries.is_empty() {
-        container(text(empty).size(15).color(MUTED))
+        container(text(empty).size(15).color(colors().muted))
             .padding([40, 0])
             .into()
     } else if view == View::List {
@@ -1048,7 +1053,10 @@ fn list_rows<'a>(app: &'a App, items: Vec<Item<'a>>) -> Element<'a, Message> {
             None => space().width(150).into(),
         };
         let heart: Element<'a, Message> = if app.is_favorite(e.series.id) {
-            icon(icon::HEART, 14.0).color(ACCENT).width(18).into()
+            icon(icon::HEART, 14.0)
+                .color(colors().accent)
+                .width(18)
+                .into()
         } else {
             space().width(18).into()
         };
@@ -1063,18 +1071,18 @@ fn list_rows<'a>(app: &'a App, items: Vec<Item<'a>>) -> Element<'a, Message> {
             ),
             column![
                 text(title).font(theme::BOLD).size(16),
-                text(entry_status(e)).size(12).color(MUTED),
+                text(entry_status(e)).size(12).color(colors().muted),
             ]
             .spacing(3)
             .width(Length::Fill),
             progress,
             text(format!("{} read", e.read))
                 .size(12)
-                .color(MUTED)
+                .color(colors().muted)
                 .width(80),
             text(relative(e.progress.updated_at))
                 .size(12)
-                .color(FAINT)
+                .color(colors().faint)
                 .width(110),
             heart,
         ]
@@ -1111,13 +1119,13 @@ fn local_row<'a>(app: &'a App, l: &'a LocalItem) -> Element<'a, Message> {
             text(title).font(theme::BOLD).size(16),
             text(chapter_count(l.series.chapters.len()))
                 .size(12)
-                .color(MUTED),
+                .color(colors().muted),
         ]
         .spacing(3)
         .width(Length::Fill),
         text(hon::config::collapse_home(&l.series.path))
             .size(12)
-            .color(FAINT)
+            .color(colors().faint)
             .wrapping(text::Wrapping::None),
     ]
     .spacing(18)
@@ -1207,9 +1215,9 @@ fn card_with<'a>(
         .style(theme::shadow(8.0));
     let picture: Element<'a, Message> = if favorite {
         let heart = container(
-            container(icon(icon::HEART, 12.0).color(theme::ON_ACCENT))
+            container(icon(icon::HEART, 12.0).color(theme::colors().on_accent))
                 .center(24)
-                .style(theme::fill(ACCENT, 100.0)),
+                .style(theme::fill(colors().accent, 100.0)),
         )
         .padding(8)
         .width(Length::Fill)
@@ -1231,7 +1239,7 @@ fn card_with<'a>(
                 .wrapping(text::Wrapping::None),
             text(note)
                 .size(12)
-                .color(MUTED)
+                .color(colors().muted)
                 .wrapping(text::Wrapping::None),
         ]
         .spacing(3),
@@ -1272,7 +1280,7 @@ fn cover<'a>(
         text(letter)
             .font(theme::BLACK)
             .size(initial)
-            .color(theme::alpha(TEXT, 0.35)),
+            .color(theme::alpha(colors().text, 0.35)),
     )
     .center(Length::Fill)
     .width(width)
@@ -1298,7 +1306,7 @@ fn meter<'a>(done: u32, total: u32, color: Color, height: f32) -> Element<'a, Me
         container(space())
             .width(portion(total - done))
             .height(height)
-            .style(theme::fill(theme::alpha(TEXT, 0.14), height / 2.0)),
+            .style(theme::fill(theme::alpha(colors().text, 0.14), height / 2.0)),
     ]
     .spacing(if done > 0 && done < total { 3 } else { 0 })
     .into()
@@ -1384,17 +1392,17 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
                     .align_y(Alignment::Center),
                 )
                 .padding([4, 9])
-                .style(theme::badge(ACCENT, true)),
+                .style(theme::badge(colors().accent, true)),
             );
         }
         if let Some(status) = &info.status {
-            facts = facts.push(pill(status.clone(), TEXT, false));
+            facts = facts.push(pill(status.clone(), colors().text, false));
         }
         if let Some(year) = info.year {
-            facts = facts.push(pill(year.to_string(), TEXT, false));
+            facts = facts.push(pill(year.to_string(), colors().text, false));
         }
         for genre in info.genres.iter().take(4) {
-            facts = facts.push(pill(genre.clone(), TEXT, false));
+            facts = facts.push(pill(genre.clone(), colors().text, false));
         }
     }
     if !view.downloads.is_empty() {
@@ -1402,7 +1410,7 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
             1 => "1 chapter downloaded".to_string(),
             n => format!("{n} chapters downloaded"),
         };
-        facts = facts.push(pill(count, TEXT, false));
+        facts = facts.push(pill(count, colors().text, false));
     }
     let mut info = column![
         text(title).font(theme::BLACK).size(48).line_height(1.02),
@@ -1452,17 +1460,21 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
         .menu_style(theme::menu);
         actions = actions
             .push(space().width(6))
-            .push(text("Source").size(13).color(MUTED))
+            .push(text("Source").size(13).color(colors().muted))
             .push(picker);
     } else if let Some(e) = &view.failed {
-        info = info.push(text(e).size(14).color(MUTED));
+        info = info.push(text(e).size(14).color(colors().muted));
     } else if view.downloads.is_empty() {
-        info = info.push(text("Finding it on your sources").size(14).color(MUTED));
+        info = info.push(
+            text("Finding it on your sources")
+                .size(14)
+                .color(colors().muted),
+        );
     } else {
         info = info.push(
             text("Your downloaded chapters are ready. Finding the rest on your sources.")
                 .size(14)
-                .color(MUTED),
+                .color(colors().muted),
         );
     }
     info = info.push(actions);
@@ -1500,12 +1512,11 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
         } else {
             short
         };
-        let mut about = column![
-            text(shown)
-                .size(15)
-                .line_height(1.55)
-                .color(theme::mix(TEXT, MUTED, 0.45))
-        ]
+        let mut about = column![text(shown).size(15).line_height(1.55).color(theme::mix(
+            colors().text,
+            colors().muted,
+            0.45
+        ))]
         .spacing(6)
         .max_width(820);
         if cut {
@@ -1576,7 +1587,7 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
         container(space())
             .width(Length::Fill)
             .height(1)
-            .style(theme::fill(theme::alpha(TEXT, 0.06), 0.0))
+            .style(theme::fill(theme::alpha(colors().text, 0.06), 0.0))
     };
     let mut list = Column::new();
     let mut shown = 0;
@@ -1605,7 +1616,7 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
             .published
             .map(|t| t.strftime("%b %-d, %Y").to_string())
             .unwrap_or_default();
-        let ink = if read { FAINT } else { TEXT };
+        let ink = if read { colors().faint } else { colors().text };
         let mut name = row![
             text(format!("Chapter {}", ch.number))
                 .font(theme::BOLD)
@@ -1618,16 +1629,16 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
             name = name.push(
                 text(title.trim().to_string())
                     .size(14)
-                    .color(if read { FAINT } else { MUTED })
+                    .color(if read { colors().faint } else { colors().muted })
                     .wrapping(text::Wrapping::None),
             );
         }
         if !read && is_new(ch.published) {
-            name = name.push(pill("New".into(), ACCENT, true));
+            name = name.push(pill("New".into(), colors().accent, true));
         }
         if here {
             name = name.push(tip(
-                icon(icon::DOWNLOADED, 14.0).color(MUTED),
+                icon(icon::DOWNLOADED, 14.0).color(colors().muted),
                 "Downloaded",
                 tooltip::Position::Top,
             ));
@@ -1645,7 +1656,7 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
                         .color(color),
                 );
         }
-        label = label.push(text(date).size(12).color(FAINT).width(96));
+        label = label.push(text(date).size(12).color(colors().faint).width(96));
         let page = match (read, here) {
             (true, _) => 0,
             // A downloaded chapter is the same file whichever source it came from.
@@ -1667,7 +1678,7 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
                 },
                 18.0,
             )
-            .color(if read { color } else { FAINT }),
+            .color(if read { color } else { colors().faint }),
         )
         .on_press(Message::ToggleRead(ch.number))
         .padding(9)
@@ -1688,7 +1699,7 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
             container(
                 text("You've read every chapter here.")
                     .size(14)
-                    .color(MUTED),
+                    .color(colors().muted),
             )
             .padding([20, 12]),
         );
@@ -1717,7 +1728,7 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
                 heading(None, "Chapters"),
                 text(format!("{read} of {} read", chapters.len()))
                     .size(13)
-                    .color(MUTED),
+                    .color(colors().muted),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -1801,7 +1812,11 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
         nav = nav.push(
             button(
                 row![
-                    icon(pane.glyph(), 16.0).color(if on { ACCENT } else { MUTED }),
+                    icon(pane.glyph(), 16.0).color(if on {
+                        colors().accent
+                    } else {
+                        colors().muted
+                    }),
                     text(pane.name()).font(theme::SEMI).size(14),
                 ]
                 .spacing(12)
@@ -1824,7 +1839,7 @@ pub fn settings<'a>(app: &'a App, ctx: &'a Ctx) -> Element<'a, Message> {
     let body = column![
         column![
             text(current.name()).font(theme::HEAVY).size(26),
-            text(current.summary()).size(14).color(MUTED),
+            text(current.summary()).size(14).color(colors().muted),
         ]
         .spacing(6),
         Column::with_children(body).spacing(28),
@@ -1852,7 +1867,7 @@ fn setting<'a>(
         label = label.push(
             text(help)
                 .size(13)
-                .color(MUTED)
+                .color(colors().muted)
                 .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
@@ -1872,7 +1887,7 @@ fn group<'a>(title: Option<&'a str>, rows: Vec<Element<'a, Message>>) -> Element
                 container(space())
                     .width(Length::Fill)
                     .height(1)
-                    .style(theme::fill(theme::alpha(TEXT, 0.07), 0.0)),
+                    .style(theme::fill(theme::alpha(colors().text, 0.07), 0.0)),
             );
         }
         card = card.push(row);
@@ -1880,10 +1895,10 @@ fn group<'a>(title: Option<&'a str>, rows: Vec<Element<'a, Message>>) -> Element
     let card = container(card)
         .padding([2, 20])
         .width(Length::Fill)
-        .style(theme::fill(theme::SURFACE, 12.0));
+        .style(theme::fill(theme::colors().surface, 12.0));
     match title {
         Some(title) => column![
-            container(text(title).font(theme::BOLD).size(14).color(MUTED)).padding([0, 4]),
+            container(text(title).font(theme::BOLD).size(14).color(colors().muted)).padding([0, 4]),
             card
         ]
         .spacing(10)
@@ -1973,10 +1988,10 @@ fn reading_settings(app: &App) -> Vec<Element<'_, Message>> {
             )],
         ),
         row![
-            icon(icon::SLIDERS, 14.0).color(FAINT),
+            icon(icon::SLIDERS, 14.0).color(colors().faint),
             text("Brightness, colour, click zones and the rest are in the reader: press o while reading.")
                 .size(13)
-                .color(FAINT),
+                .color(colors().faint),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
@@ -2006,7 +2021,7 @@ fn library_settings(app: &App) -> Vec<Element<'_, Message>> {
                 container(
                     text("No folders yet. Each folder in one becomes a series, its comic files and image folders the chapters.")
                         .size(13)
-                        .color(MUTED),
+                        .color(colors().muted),
                 )
                 .padding([16, 0])
                 .into(),
@@ -2016,8 +2031,11 @@ fn library_settings(app: &App) -> Vec<Element<'_, Message>> {
             container(
                 button(
                     row![
-                        icon(icon::FOLDER_PLUS, 15.0).color(ACCENT),
-                        text("Add folder").font(theme::SEMI).size(14).color(TEXT)
+                        icon(icon::FOLDER_PLUS, 15.0).color(colors().accent),
+                        text("Add folder")
+                            .font(theme::SEMI)
+                            .size(14)
+                            .color(colors().text)
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
@@ -2073,7 +2091,7 @@ fn library_settings(app: &App) -> Vec<Element<'_, Message>> {
 /// A library folder: its icon and path, with `end` at the row's end.
 fn folder_row<'a>(dir: &std::path::Path, end: Element<'a, Message>) -> Element<'a, Message> {
     row![
-        icon(icon::FOLDER, 15.0).color(MUTED),
+        icon(icon::FOLDER, 15.0).color(colors().muted),
         text(hon::config::collapse_home(dir))
             .size(14)
             .width(Length::Fill)
@@ -2175,7 +2193,7 @@ fn keyboard_rows<'a>() -> Vec<Element<'a, Message>> {
             let mut caps = Row::new().spacing(6).align_y(Alignment::Center);
             for (i, key) in keys.split(", ").enumerate() {
                 if i > 0 {
-                    caps = caps.push(text("or").size(12).color(FAINT));
+                    caps = caps.push(text("or").size(12).color(colors().faint));
                 }
                 caps = caps.push(
                     container(text(key).font(theme::BOLD).size(12))
@@ -2231,7 +2249,7 @@ fn about_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>> {
             text("hon").font(theme::BLACK).size(18),
             text(format!("version {}", env!("CARGO_PKG_VERSION")))
                 .size(13)
-                .color(FAINT),
+                .color(colors().faint),
         ]
         .spacing(10)
         .align_y(Alignment::Center)

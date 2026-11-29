@@ -14,7 +14,7 @@ use iced::widget::{Column, Row, button, column, container, row, space, text, tex
 use iced::{Alignment, Background, Border, Element, Length, Task, Theme};
 use tokio::runtime::Handle;
 
-use crate::theme::{self, ACCENT, DANGER, FAINT, MUTED, TEXT, icon};
+use crate::theme::{self, colors, icon};
 
 const REPO_INPUT: &str = "repo-location";
 
@@ -341,7 +341,7 @@ impl Page {
                      repo, then install the sources you want from it."
                 )
                 .size(14)
-                .color(MUTED),
+                .color(colors().muted),
             ]
             .spacing(6)
             .width(Length::Fill),
@@ -361,8 +361,8 @@ impl Page {
 
     fn status(&self) -> Option<Element<'_, Msg>> {
         let (glyph, color, message) = match (&self.error, &self.notice) {
-            (Some(e), _) => (icon::ALERT, DANGER, e.as_str()),
-            (None, Some(n)) => (icon::CIRCLE_CHECK, ACCENT, n.as_str()),
+            (Some(e), _) => (icon::ALERT, colors().danger, e.as_str()),
+            (None, Some(n)) => (icon::CIRCLE_CHECK, colors().accent, n.as_str()),
             (None, None) => return None,
         };
         Some(
@@ -438,7 +438,7 @@ impl Page {
                  that key signed. Use git clone for a private repo your git can reach."
             )
             .size(12)
-            .color(FAINT),
+            .color(colors().faint),
         ]
         .spacing(10);
 
@@ -448,7 +448,7 @@ impl Page {
         }
         let mut body = column![form].spacing(16);
         if self.repos.is_empty() {
-            body = body.push(text("No repos yet.").size(13).color(MUTED));
+            body = body.push(text("No repos yet.").size(13).color(colors().muted));
         } else {
             body = body.push(list);
         }
@@ -481,7 +481,7 @@ impl Page {
                 n => format!("Remove it and its {n} installed sources?"),
             };
             row![
-                text(warning).size(13).color(MUTED),
+                text(warning).size(13).color(colors().muted),
                 button(text("Cancel").font(theme::SEMI).size(13))
                     .on_press(Msg::CancelRemove)
                     .padding([6, 12])
@@ -496,7 +496,7 @@ impl Page {
             .into()
         } else {
             row![
-                text(count).size(12).color(FAINT),
+                text(count).size(12).color(colors().faint),
                 button(icon(icon::TRASH, 15.0))
                     .on_press_maybe(
                         self.idle()
@@ -511,13 +511,13 @@ impl Page {
         };
         container(
             row![
-                tile(glyph, MUTED),
+                tile(glyph, colors().muted),
                 column![
                     text(&repo.name).font(theme::SEMI).size(15),
                     container(
                         text(&repo.location)
                             .size(12)
-                            .color(FAINT)
+                            .color(colors().faint)
                             .wrapping(text::Wrapping::None)
                     )
                     .width(Length::Fill)
@@ -550,7 +550,7 @@ impl Page {
                 Filter::Updates
             ),
             space().width(Length::Fill),
-            text("NSFW").size(12).color(MUTED),
+            text("NSFW").size(12).color(colors().muted),
             segmented(vec![
                 seg("Hide", !self.nsfw, Msg::Nsfw(false)),
                 seg("Show", self.nsfw, Msg::Nsfw(true)),
@@ -580,7 +580,7 @@ impl Page {
         }
         .filter(|_| shown.is_empty());
         let body: Element<'_, Msg> = match empty {
-            Some(note) => text(note).size(13).color(MUTED).into(),
+            Some(note) => text(note).size(13).color(colors().muted).into(),
             None => list.into(),
         };
         section("Sources", column![tabs, body].spacing(14).into())
@@ -611,7 +611,8 @@ impl Page {
                 .style(theme::round_icon(false))
                 .into()
         };
-        let note = |s: &'a str| -> Element<'a, Msg> { text(s).size(12).color(FAINT).into() };
+        let note =
+            |s: &'a str| -> Element<'a, Msg> { text(s).size(12).color(colors().faint).into() };
         let controls: Vec<Element<'a, Msg>> = if working {
             vec![note(if r.installed.is_some() {
                 "Updating…"
@@ -632,23 +633,23 @@ impl Page {
             }
         };
         let (glyph, tint) = match r.status {
-            Status::Installed => (icon::PUZZLE, ACCENT),
-            Status::UpdateAvailable => (icon::DOWNLOADED, ACCENT),
-            Status::RemovedFromRepo => (icon::ALERT, DANGER),
-            _ => (icon::PUZZLE, FAINT),
+            Status::Installed => (icon::PUZZLE, colors().accent),
+            Status::UpdateAvailable => (icon::DOWNLOADED, colors().accent),
+            Status::RemovedFromRepo => (icon::ALERT, colors().danger),
+            _ => (icon::PUZZLE, colors().faint),
         };
         let mut facts = Row::new().spacing(8).align_y(Alignment::Center);
-        facts = facts.push(text(&r.repo).size(12).color(FAINT));
-        facts = facts.push(text("·").size(12).color(FAINT));
+        facts = facts.push(text(&r.repo).size(12).color(colors().faint));
+        facts = facts.push(text("·").size(12).color(colors().faint));
         facts = facts.push(
             text(r.lang.to_uppercase())
                 .font(theme::BOLD)
                 .size(11)
-                .color(MUTED),
+                .color(colors().muted),
         );
         if !version.is_empty() {
-            facts = facts.push(text("·").size(12).color(FAINT));
-            facts = facts.push(text(version).size(12).color(FAINT));
+            facts = facts.push(text("·").size(12).color(colors().faint));
+            facts = facts.push(text(version).size(12).color(colors().faint));
         }
         container(
             row![
@@ -672,7 +673,7 @@ fn section<'a>(title: &'a str, body: Element<'a, Msg>) -> Element<'a, Msg> {
     container(column![text(title).font(theme::HEAVY).size(20), body].spacing(14))
         .padding([22, 26])
         .width(Length::Fill)
-        .style(theme::fill(theme::SURFACE, 14.0))
+        .style(theme::fill(theme::colors().surface, 14.0))
         .into()
 }
 
@@ -681,7 +682,7 @@ fn tile<'a>(glyph: char, tint: iced::Color) -> Element<'a, Msg> {
     container(icon(glyph, 18.0).color(tint))
         .center_x(40)
         .center_y(40)
-        .style(theme::fill(theme::alpha(TEXT, 0.06), 10.0))
+        .style(theme::fill(theme::alpha(colors().text, 0.06), 10.0))
         .into()
 }
 
@@ -716,8 +717,8 @@ fn danger(_: &Theme, status: button::Status) -> button::Style {
         _ => 1.0,
     };
     button::Style {
-        background: Some(Background::Color(theme::alpha(DANGER, a))),
-        text_color: theme::BG,
+        background: Some(Background::Color(theme::alpha(colors().danger, a))),
+        text_color: theme::colors().bg,
         border: Border::default().rounded(100.0),
         ..button::Style::default()
     }
