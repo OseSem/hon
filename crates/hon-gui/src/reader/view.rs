@@ -19,7 +19,7 @@ use super::{
     BAR_H, BOTTOM_H, ChapterRef, Edge, LENS, LENS_ZOOM, Load, Msg, PAGE_ID, PANEL_W, Reader,
     STRIP_ID, Setting, Side, THUMB_W, THUMBS_W,
 };
-use crate::settings::{Backdrop, Fit, Mode, Zones};
+use crate::settings::{Backdrop, Fit, Magnifier, Mode, Zones};
 use crate::strip::{ASSUMED_RATIO, FOOTER_H};
 use crate::theme::{self, colors, icon};
 
@@ -1019,6 +1019,22 @@ impl Reader {
                     choice("On", s.invert_zones, Setting::InvertZones(true)),
                 ]),
             ))
+            .push(heading("Magnifying glass"))
+            .push(labeled(
+                "G shows it",
+                segments(vec![
+                    choice(
+                        "Until pressed again",
+                        s.magnifier == Magnifier::Toggle,
+                        Setting::Magnifier(Magnifier::Toggle),
+                    ),
+                    choice(
+                        "While held",
+                        s.magnifier == Magnifier::Hold,
+                        Setting::Magnifier(Magnifier::Hold),
+                    ),
+                ]),
+            ))
             .push(heading("Image"))
             .push(labeled(
                 "Crop white or black borders",
@@ -1183,6 +1199,7 @@ fn zone_choices<'a>(current: Zones, mirror: bool, accent: Color) -> Element<'a, 
             button(
                 column![page, text(name).font(theme::SEMI).size(12)]
                     .spacing(6)
+                    .width(Length::Fill)
                     .align_x(Alignment::Center),
             )
             .on_press(Msg::Set(Setting::Zones(zones)))

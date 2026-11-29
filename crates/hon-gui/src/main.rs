@@ -41,7 +41,7 @@ use tokio::runtime::Handle;
 
 use crate::covers::{Cover, Covers, Trend};
 use crate::reader::{Opening, Reader};
-use crate::settings::{Backdrop, Fit, Mode, OpenTab, Prefs, Sort, View};
+use crate::settings::{Backdrop, Fit, Magnifier, Mode, OpenTab, Prefs, Sort, View};
 use crate::theme::source::{Choice, Loaded, Places, Source as Look};
 use crate::theme::watch::Desktop;
 use crate::welcome::Welcome;
@@ -2177,6 +2177,16 @@ impl App {
     }
 
     fn key(&mut self, event: keyboard::Event) -> Task<Message> {
+        let holding = self
+            .reader()
+            .is_some_and(|r| r.settings().magnifier == Magnifier::Hold);
+        if let keyboard::Event::KeyReleased { key, .. } = &event
+            && holding
+            && key.as_ref() == Key::Character("g")
+            && let Some(id) = self.tab().map(|t| t.id)
+        {
+            return self.update(Message::Reader(id, reader::Msg::Magnify(false)));
+        }
         let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
             return Task::none();
         };
@@ -2252,6 +2262,7 @@ impl App {
             Key::Character("]") => set(Setting::Speed(settings.scroll_speed * 1.25)),
             Key::Character("[") => set(Setting::Speed(settings.scroll_speed / 1.25)),
             Key::Character("b") => Some(Do::Send(R::ToggleBookmark)),
+            Key::Character("g") if holding => Some(Do::Send(R::Magnify(true))),
             Key::Character("g") => Some(Do::Send(R::ToggleMagnifier)),
             Key::Character("z") => Some(Do::Send(R::ToggleZoom)),
             Key::Character("r") => Some(Do::Send(R::Rotate)),

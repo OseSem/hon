@@ -20,6 +20,17 @@ pub enum Mode {
     Pages,
 }
 
+/// How G shows the magnifying glass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Magnifier {
+    /// Press G to show it, again to hide it.
+    #[default]
+    Toggle,
+    /// It shows while G is held down.
+    Hold,
+}
+
 /// What's behind the pages in the reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,6 +92,8 @@ pub struct Settings {
     pub zones: Zones,
     /// Swap what the left and right zones do.
     pub invert_zones: bool,
+    /// How G shows the magnifying glass.
+    pub magnifier: Magnifier,
     /// Show the page number over the page while the bars are hidden.
     pub page_number: bool,
     /// 0.3 (dim) to 1 (as is).
@@ -108,6 +121,7 @@ impl Default for Settings {
             fit: Fit::Page,
             gaps: false,
             zones: Zones::Edges,
+            magnifier: Magnifier::Toggle,
             invert_zones: false,
             page_number: true,
             brightness: 1.0,

@@ -24,7 +24,7 @@ use iced::{Color, Point, Task, window};
 use tokio::runtime::Handle;
 
 use crate::look::{self, Look};
-use crate::settings::{Backdrop, Bookmark, Fit, Mode, Settings, Zones, toggle_bookmark};
+use crate::settings::{Backdrop, Bookmark, Fit, Magnifier, Mode, Settings, Zones, toggle_bookmark};
 use crate::strip::Strip;
 use crate::theme;
 use zones::Action;
@@ -83,6 +83,8 @@ pub enum Msg {
     ToggleBars,
     ToggleZoom,
     ToggleMagnifier,
+    /// Shows or hides the magnifying glass, for holding G.
+    Magnify(bool),
     Rotate,
     ToggleFullscreen,
     TogglePanel,
@@ -108,6 +110,7 @@ pub enum Setting {
     Gaps(bool),
     Zones(Zones),
     InvertZones(bool),
+    Magnifier(Magnifier),
     PageNumber(bool),
     Brightness(f32),
     Warmth(f32),
@@ -500,6 +503,10 @@ impl Reader {
                 self.magnifier = !self.magnifier;
                 (Task::none(), None)
             }
+            Msg::Magnify(on) => {
+                self.magnifier = on;
+                (Task::none(), None)
+            }
             Msg::Rotate => {
                 self.rotation = (self.rotation + 1) % 4;
                 (Task::none(), None)
@@ -638,6 +645,10 @@ impl Reader {
             }
             Setting::Zones(zones) => s.zones = zones,
             Setting::InvertZones(on) => s.invert_zones = on,
+            Setting::Magnifier(m) => {
+                s.magnifier = m;
+                self.magnifier = false;
+            }
             Setting::PageNumber(on) => s.page_number = on,
             Setting::Brightness(v) => s.brightness = v.clamp(0.3, 1.0),
             Setting::Warmth(v) => s.warmth = v.clamp(0.0, 1.0),
