@@ -16,10 +16,10 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 
-use crate::anilist::Msg as AniListMsg;
 use crate::covers::Cover;
 use crate::settings::{Backdrop, Fit, Mode, Sort, View};
 use crate::theme::{self, Palette, colors, icon};
+use crate::tracking::Msg as TrackingMsg;
 use crate::{App, Folder, Item, LocalItem, Message, Pref, SEARCH_INPUT, Screen, SeriesView, Shelf};
 
 /// A source in the series' source picker.
@@ -1580,6 +1580,9 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
         );
     }
     actions = actions.push(library_button(app, view.series.id));
+    if let Some(anilist) = anilist_button(app, view) {
+        actions = actions.push(anilist);
+    }
     if let (Some(group), Some(source)) = (&view.group, &view.source) {
         let choices: Vec<SourceChoice> = group
             .sources
@@ -1595,10 +1598,16 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
         .padding([9, 14])
         .style(theme::picker)
         .menu_style(theme::menu);
-        actions = actions
-            .push(space().width(6))
-            .push(text("Source").size(13).color(colors().muted))
-            .push(picker);
+        // One piece, so a narrow window wraps it whole onto the next line.
+        actions = actions.push(
+            row![
+                space().width(6),
+                text("Source").size(13).color(colors().muted),
+                picker
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
     } else if let Some(e) = &view.failed {
         info = info.push(text(e).size(14).color(colors().muted));
     } else if view.downloads.is_empty() {
@@ -1614,7 +1623,7 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
                 .color(colors().muted),
         );
     }
-    info = info.push(actions);
+    info = info.push(actions.wrap().vertical_spacing(10));
 
     let back = button(icon(icon::LEFT, 20.0))
         .on_press(Message::Back)
@@ -1643,7 +1652,7 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
 
     let mut body = Column::new().spacing(34);
     if let Some(p) = &view.linking {
-        body = body.push(link_card(p));
+        body = body.push(link_card(p, view.link.as_ref()));
     }
     if let Some(description) = art.and_then(|c| c.info.description.as_deref()) {
         let (short, cut) = synopsis(description);
@@ -2480,9 +2489,9 @@ fn window_settings(app: &App) -> Vec<Element<'_, Message>> {
 /// Logging in to AniList and out, and which entry each library series is: what `hon login`,
 /// `hon logout` and `hon track` do.
 fn tracking_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>> {
-    let page = app.anilist();
+    let page = app.tracking();
     let mut out = Vec::new();
-    if let Some(status) = anilist_status(page) {
+    if let Some(status) = tracking_status(page) {
         out.push(status);
     }
     let Some(t) = &ctx.tracking else {
@@ -2497,7 +2506,7 @@ fn tracking_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>
         .spacing(8)
         .align_y(Alignment::Center),
     )
-    .on_press(Message::AniList(AniListMsg::LogOut))
+    .on_press(Message::Tracking(TrackingMsg::LogOut))
     .padding([7, 16])
     .style(theme::secondary);
     let sync = button(
@@ -2514,7 +2523,7 @@ fn tracking_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>
         .spacing(8)
         .align_y(Alignment::Center),
     )
-    .on_press_maybe((!page.syncing).then_some(Message::AniList(AniListMsg::Sync)))
+    .on_press_maybe((!page.syncing).then_some(Message::Tracking(TrackingMsg::Sync)))
     .padding([7, 16])
     .style(theme::secondary);
     out.push(group(
@@ -2524,7 +2533,7 @@ fn tracking_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>
                 "Logged in",
                 format!(
                     "As {}. Chapters you finish raise your progress there, and hon never \
-                     lowers it.",
+                     lowers it. Each series' entry is on its page, under AniList.",
                     t.login.name
                 ),
                 log_out,
@@ -2538,35 +2547,11 @@ fn tracking_settings<'a>(app: &'a App, ctx: &'a Ctx) -> Vec<Element<'a, Message>
             ),
         ],
     ));
-    let series = app.anilist_series();
-    let rows = if series.is_empty() {
-        vec![
-            text("Series you read or add to the library show here.")
-                .size(13)
-                .color(colors().muted)
-                .into(),
-        ]
-    } else {
-        series.into_iter().map(|s| link_row(page, s)).collect()
-    };
-    out.push(
-        column![
-            group(Some("Series on AniList"), rows),
-            text(
-                "Pick which AniList entry each series is. Opening a series takes in \
-                 AniList's progress when it's ahead of hon's."
-            )
-            .size(12)
-            .color(colors().faint),
-        ]
-        .spacing(10)
-        .into(),
-    );
     out
 }
 
 /// What came of the last thing done on the Tracking pane.
-fn anilist_status(page: &crate::anilist::Page) -> Option<Element<'_, Message>> {
+fn tracking_status(page: &crate::tracking::Page) -> Option<Element<'_, Message>> {
     let (glyph, color, message) = match (&page.error, &page.notice) {
         (Some(e), _) => (icon::ALERT, colors().danger, e.as_str()),
         (None, Some(n)) => (icon::CIRCLE_CHECK, colors().accent, n.as_str()),
@@ -2589,7 +2574,7 @@ fn anilist_status(page: &crate::anilist::Page) -> Option<Element<'_, Message>> {
 }
 
 /// Logging in: a button, then where to paste the token AniList shows.
-fn login_rows(page: &crate::anilist::Page) -> Vec<Element<'_, Message>> {
+fn login_rows(page: &crate::tracking::Page) -> Vec<Element<'_, Message>> {
     if !page.pasting {
         let log_in = button(
             row![
@@ -2599,7 +2584,7 @@ fn login_rows(page: &crate::anilist::Page) -> Vec<Element<'_, Message>> {
             .spacing(8)
             .align_y(Alignment::Center),
         )
-        .on_press(Message::AniList(AniListMsg::LogIn))
+        .on_press(Message::Tracking(TrackingMsg::LogIn))
         .padding([7, 16])
         .style(theme::primary);
         return vec![setting(
@@ -2617,14 +2602,14 @@ fn login_rows(page: &crate::anilist::Page) -> Vec<Element<'_, Message>> {
         .spacing(8)
         .align_y(Alignment::Center),
     )
-    .on_press(Message::AniList(AniListMsg::OpenPage))
+    .on_press(Message::Tracking(TrackingMsg::OpenPage))
     .padding([7, 16])
     .style(theme::secondary);
     let input = text_input("Token", &page.token)
-        .id(crate::anilist::TOKEN_INPUT)
+        .id(crate::tracking::TOKEN_INPUT)
         .secure(true)
-        .on_input(|t| Message::AniList(AniListMsg::Token(t)))
-        .on_submit(Message::AniList(AniListMsg::Check))
+        .on_input(|t| Message::Tracking(TrackingMsg::Token(t)))
+        .on_submit(Message::Tracking(TrackingMsg::Check))
         .padding([8, 12])
         .size(13)
         .width(Length::Fill)
@@ -2639,11 +2624,11 @@ fn login_rows(page: &crate::anilist::Page) -> Vec<Element<'_, Message>> {
         .font(theme::BOLD)
         .size(13),
     )
-    .on_press_maybe(ready.then_some(Message::AniList(AniListMsg::Check)))
+    .on_press_maybe(ready.then_some(Message::Tracking(TrackingMsg::Check)))
     .padding([8, 16])
     .style(theme::primary);
     let cancel = button(text("Cancel").font(theme::SEMI).size(13))
-        .on_press(Message::AniList(AniListMsg::CancelLogIn))
+        .on_press(Message::Tracking(TrackingMsg::CancelLogIn))
         .padding([8, 12])
         .style(theme::ghost);
     vec![
@@ -2661,40 +2646,16 @@ fn login_rows(page: &crate::anilist::Page) -> Vec<Element<'_, Message>> {
     ]
 }
 
-/// A library series, what it's linked to, and the AniList entries to pick from while
-/// picking.
-fn link_row<'a>(page: &'a crate::anilist::Page, s: &'a Series) -> Element<'a, Message> {
-    let link = page.links.get(&s.id);
-    let picking = page.picking.as_ref().filter(|p| p.series == s.id);
-    let control = match picking {
-        Some(_) => button(text("Cancel").font(theme::SEMI).size(13))
-            .on_press(Message::AniList(AniListMsg::CancelPick))
-            .padding([7, 16])
-            .style(theme::ghost),
-        None => button(
-            text(if link.is_some() { "Change" } else { "Pick" })
-                .font(theme::SEMI)
-                .size(13),
-        )
-        .on_press(Message::AniList(AniListMsg::Pick(s.id, s.title.clone())))
-        .padding([7, 16])
-        .style(theme::secondary),
-    };
-    let head = setting(&s.title, crate::anilist::status(link), control);
-    match picking {
-        Some(p) => column![
-            head,
-            entry_picker(p, link, |c| Message::AniList(AniListMsg::Choose(c)))
-        ]
-        .into(),
-        None => head,
-    }
-}
-
-/// The series page asking which AniList entry the series is, the first time it opens.
-fn link_card(p: &crate::anilist::Picking) -> Element<'_, Message> {
+/// The series page asking which AniList entry the series is: the first time it opens, or
+/// to change it.
+fn link_card<'a>(
+    p: &'a crate::tracking::Picking,
+    link: Option<&'a hon_core::db::Link>,
+) -> Element<'a, Message> {
     let series = p.series;
-    let later = button(text("Not now").font(theme::SEMI).size(13))
+    // Picked before, it's a change to back out of; else a question to come back to.
+    let close = if link.is_some() { "Cancel" } else { "Not now" };
+    let close = button(text(close).font(theme::SEMI).size(13))
         .on_press(Message::LinkLater(series))
         .padding([7, 16])
         .style(theme::secondary);
@@ -2710,14 +2671,14 @@ fn link_card(p: &crate::anilist::Picking) -> Element<'_, Message> {
         ]
         .spacing(3)
         .width(Length::Fill),
-        later,
+        close,
     ]
     .spacing(14)
     .align_y(Alignment::Center);
     container(
         column![
             head,
-            entry_picker(p, None, move |c| Message::Link(series, c))
+            entry_picker(p, link, move |c| Message::Link(series, c))
         ]
         .spacing(12),
     )
@@ -2732,10 +2693,38 @@ fn link_card(p: &crate::anilist::Picking) -> Element<'_, Message> {
     .into()
 }
 
+/// The series' AniList entry on its page, while logged in: opens the picker.
+fn anilist_button<'a>(app: &'a App, view: &'a SeriesView) -> Option<Element<'a, Message>> {
+    if !app.logged_in() {
+        return None;
+    }
+    let on = view.link.as_ref().is_some_and(|l| l.remote_id.is_some());
+    let label = row![
+        icon(if on { icon::CIRCLE_CHECK } else { icon::LINK }, 16.0),
+        text("AniList").font(theme::BOLD).size(15)
+    ]
+    .spacing(9)
+    .align_y(Alignment::Center);
+    let open = match &view.linking {
+        Some(_) => Message::LinkLater(view.series.id),
+        None => Message::ChangeLink(view.series.id),
+    };
+    let button = button(label)
+        .on_press_maybe(view.group.is_some().then_some(open))
+        .padding([12, 22])
+        .style(theme::secondary);
+    let tip_text = match (on, &view.link) {
+        (true, _) => "Tracked on AniList",
+        (false, Some(_)) => "Not tracked",
+        (false, None) => "Pick its AniList entry",
+    };
+    Some(tip(button, tip_text, tooltip::Position::Top))
+}
+
 /// AniList's matches for the series being picked, and not tracking it; `choose` says what
 /// picking one does.
 fn entry_picker<'a>(
-    p: &'a crate::anilist::Picking,
+    p: &'a crate::tracking::Picking,
     link: Option<&'a hon_core::db::Link>,
     choose: impl Fn(Choice) -> Message + 'a,
 ) -> Element<'a, Message> {

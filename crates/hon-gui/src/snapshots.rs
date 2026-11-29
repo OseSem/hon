@@ -528,16 +528,16 @@ fn settings_short() {
 }
 
 /// Settings → Tracking logged out, pasting a token, then logged in with a made-up login (in
-/// the copy's `anilist.json`) and picking an entry, and a series page asking which entry
-/// it is. AniList refuses the made-up login, so nothing changes there.
+/// the copy's `anilist.json`); and a series page asking which AniList entry it is.
+/// AniList refuses the made-up login, so nothing changes there.
 #[test]
 #[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
-fn anilist() {
-    use hon::commands::track::Choice;
+fn tracking() {
+    use hon_core::db::Link;
     use hon_core::track::Match;
     use hon_core::track::login::Login;
 
-    use crate::anilist::{Msg, Picking};
+    use crate::tracking::{Msg, Picking};
     let Some(out) = out_dir() else {
         panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
     };
@@ -548,37 +548,31 @@ fn anilist() {
     );
     h.send(Message::Nav(Screen::Settings));
     h.send(Message::SettingsPane(crate::views::Pane::Tracking));
-    h.shot("anilist-logged-out");
+    h.shot("tracking-logged-out");
     // As LogIn leaves it, without opening a browser.
-    h.app.anilist.pasting = true;
-    h.send(Message::AniList(Msg::Token("not a real token".into())));
-    h.shot("anilist-pasting");
-    h.send(Message::AniList(Msg::Checked(Err(
+    h.app.tracking.pasting = true;
+    h.send(Message::Tracking(Msg::Token("not a real token".into())));
+    h.send(Message::Tracking(Msg::Checked(Err(
         "AniList didn't accept that token".into(),
     ))));
-    h.shot("anilist-refused");
+    h.shot("tracking-refused");
     let login = Login {
         token: "not a real token".into(),
         user_id: 1,
         name: "snapshot".into(),
     };
-    h.send(Message::AniList(Msg::Checked(Ok(login))));
+    h.send(Message::Tracking(Msg::Checked(Ok(login))));
+    assert!(h.app.logged_in(), "logging in starts tracking");
     // The made-up login can't fetch the list; that refusal isn't what's being looked at.
-    h.app.anilist.error = None;
-    h.app.anilist.notice = Some("Logged in to AniList as snapshot.".into());
-    assert!(
-        h.app.ctx.as_ref().unwrap().tracking.is_some(),
-        "logging in starts tracking"
-    );
-    h.shot("anilist-logged-in");
-    let Some(first) = h
-        .app
-        .anilist_series()
-        .first()
-        .map(|s| (s.id, s.title.clone()))
-    else {
-        return;
-    };
+    h.app.tracking.error = None;
+    h.app.tracking.syncing = false;
+    h.app.tracking.notice = Some("Logged in to AniList as snapshot.".into());
+    h.shot("tracking-logged-in");
+    let size = h.size;
+    h.size = Size::new(940.0, 620.0);
+    h.shot("tracking-narrow");
+    h.size = size;
+
     let m = |id, title: &str, year| Match {
         id,
         title: title.into(),
@@ -586,45 +580,45 @@ fn anilist() {
         year: Some(year),
         chapters: None,
     };
-    let matches = vec![
-        m(1, &first.1, 2014),
-        m(2, &format!("{} (Novel)", first.1), 2016),
-    ];
-    h.app.anilist.picking = Some(Picking {
-        series: first.0,
-        title: first.1.clone(),
-        matches: Some(Ok(matches.clone())),
-    });
-    h.shot("anilist-picking");
-    h.send(Message::AniList(Msg::Choose(Choice::Link(
-        matches[0].clone(),
-    ))));
-    h.shot("anilist-linked");
-    let size = h.size;
-    h.size = Size::new(940.0, 620.0);
-    h.shot("anilist-narrow");
-    h.size = size;
-    // The series page the first time a series opens while logged in.
-    if let Some(second) = h.app.anilist_series().get(1).map(|s| s.id) {
+    let series = h.app.saved.first().cloned();
+    let series = series.or_else(|| h.app.library.first().map(|e| e.series.clone()));
+    if let Some(series) = series {
         h.send(Message::OpenEntry {
-            id: second,
+            id: series.id,
             read: false,
         });
-        if let Some(tab) = h.app.tabs.iter_mut().find(|t| t.series.series.id == second) {
-            let title = tab.series.series.title.clone();
-            tab.series.linking = Some(Picking {
-                series: second,
-                title: title.clone(),
-                matches: Some(Ok(vec![
-                    m(4, &title, 2016),
-                    m(5, &format!("{title}: Side Story"), 2019),
-                ])),
-            });
-            h.shot("anilist-first-open");
-        }
-        h.send(Message::Nav(Screen::Settings));
+        let i = h.app.tab_of(series.id).unwrap();
+        let title = series.title.clone();
+        let matches = vec![
+            m(4, &title, 2016),
+            m(5, &format!("{title}: Side Story"), 2019),
+        ];
+        let view = &mut h.app.tabs[i].series;
+        view.link = None;
+        view.linking = Some(Picking {
+            series: series.id,
+            title: title.clone(),
+            matches: Some(Ok(matches.clone())),
+        });
+        h.shot("tracking-first-open");
+        // Linked: the AniList button on its page shows it, and opens the picker to change it.
+        let view = &mut h.app.tabs[i].series;
+        view.link = Some(Link {
+            remote_id: Some(4),
+            title: Some(title.clone()),
+            synced: None,
+        });
+        view.linking = None;
+        h.shot("tracking-linked");
+        h.app.tabs[i].series.linking = Some(Picking {
+            series: series.id,
+            title,
+            matches: Some(Ok(matches)),
+        });
+        h.shot("tracking-change");
     }
-    h.send(Message::AniList(Msg::LogOut));
-    assert!(h.app.ctx.as_ref().unwrap().tracking.is_none());
-    h.shot("anilist-logged-out-again");
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::Tracking(Msg::LogOut));
+    assert!(!h.app.logged_in());
+    h.shot("tracking-logged-out-again");
 }

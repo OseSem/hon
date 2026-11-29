@@ -2,7 +2,6 @@
 //! that shows chapters as a long strip or page by page. Progress goes to the same database
 //! as the terminal app, so either one picks up where the other left off.
 
-mod anilist;
 mod covers;
 #[cfg(target_os = "macos")]
 mod glass;
@@ -16,6 +15,7 @@ mod snapshots;
 mod sources;
 mod strip;
 mod theme;
+mod tracking;
 mod views;
 mod watch;
 mod welcome;
@@ -30,7 +30,7 @@ use hon::commands::Ctx;
 use hon::commands::all_chapters;
 use hon::commands::track::{Choice as LinkChoice, Tracking, note, record, take_in, with_timeout};
 use hon::config::{Config, Paths, Setting, collapse_home};
-use hon_core::db::{Db, LibraryEntry, Progress, Series, resume_chapter, resume_page};
+use hon_core::db::{Db, LibraryEntry, Link, Progress, Series, resume_chapter, resume_page};
 use hon_core::download::downloaded;
 use hon_core::local::{LocalSeries, LocalSource};
 use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
@@ -458,13 +458,15 @@ pub enum Message {
     SettingsPane(views::Pane),
     /// The viewer command, as it's typed.
     ViewerDraft(String),
-    AniList(anilist::Msg),
+    Tracking(tracking::Msg),
     /// AniList's matches for a series opened before it was linked, by series id.
     LinkMatches(i64, Result<Vec<Match>, String>),
     /// The AniList entry picked for a series, or not tracking it.
     Link(i64, LinkChoice),
     /// Closes the question of which entry a series is, until it's opened again.
     LinkLater(i64),
+    /// Asks again which AniList entry a series is, to change it.
+    ChangeLink(i64),
     /// The AniList list, to take into the library.
     Listed(Result<Vec<Listed>, String>),
     /// How many library series went on the AniList list.
@@ -481,7 +483,9 @@ pub struct App {
     ctx: Result<Rc<Ctx>, String>,
     /// Shared with `main`, which sends queued progress from it at exit.
     latest: Option<Rc<RefCell<Rc<Ctx>>>>,
-    anilist: anilist::Page,
+    tracking: tracking::Page,
+    /// Series whose AniList question got "Not now": not asked again until hon restarts.
+    not_now: HashSet<i64>,
     /// The installed sources. `ctx.sources` stays empty in the GUI.
     pub sources: Vec<Arc<dyn Source>>,
     sources_page: Option<sources::Page>,
@@ -580,8 +584,22 @@ pub struct SeriesView {
     pub downloads: Vec<(ChapterNo, PathBuf)>,
     /// The chosen source's chapters and the downloaded ones, ascending.
     chapters: Vec<ChapterRef>,
-    /// Asking which AniList entry the series is, the first time it's opened.
-    pub linking: Option<anilist::Picking>,
+    /// Asking which AniList entry the series is: the first time it's opened, or to change
+    /// it.
+    pub linking: Option<tracking::Picking>,
+    /// Its AniList entry, or that it isn't tracked; `None` while not picked, or logged out.
+    pub link: Option<Link>,
+    /// Reading that waits on which AniList entry the series is.
+    pub pending: Option<Reading>,
+}
+
+/// Where reading starts once it may.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reading {
+    /// Where it was left.
+    Continue,
+    /// A chapter by index, and a page.
+    At(usize, u32),
 }
 
 impl SeriesView {
@@ -599,6 +617,8 @@ impl SeriesView {
             downloads,
             chapters: Vec::new(),
             linking: None,
+            link: None,
+            pending: None,
         };
         view.rebuild();
         view
@@ -799,7 +819,8 @@ impl App {
             rt,
             ctx,
             latest,
-            anilist: anilist::Page::default(),
+            tracking: tracking::Page::default(),
+            not_now: HashSet::new(),
             sources,
             sources_page: page,
             paths,
@@ -1290,11 +1311,6 @@ impl App {
                         }
                         Task::none()
                     }
-                    Screen::Settings => {
-                        let task = self.refresh_library();
-                        self.refresh_anilist(&ctx);
-                        task
-                    }
                     _ => self.refresh_library(),
                 }
             }
@@ -1544,7 +1560,7 @@ impl App {
                 match group {
                     Some(group) => {
                         view.set_group(*group);
-                        let pull = Task::batch([self.pull(&ctx, i), self.ask_link(&ctx, i)]);
+                        let pull = self.pull(&ctx, i);
                         if read || self.resumes(i) {
                             return Task::batch([pull, self.continue_in(i)]);
                         }
@@ -1572,7 +1588,7 @@ impl App {
                             self.notes.push(format!("{e:#}"));
                         }
                         self.tabs[i].series.set_group(group);
-                        let pull = Task::batch([self.pull(&ctx, i), self.ask_link(&ctx, i)]);
+                        let pull = self.pull(&ctx, i);
                         if read || self.resumes(i) {
                             return Task::batch([pull, self.continue_in(i)]);
                         }
@@ -1633,10 +1649,17 @@ impl App {
                 Task::none()
             }
             Message::Continue => match self.active {
-                Some(i) => self.continue_in(i),
+                Some(i) => self
+                    .ask_first(&ctx, i, Reading::Continue)
+                    .unwrap_or_else(|| self.continue_in(i)),
                 None => Task::none(),
             },
-            Message::Read(index, page) => self.open_reader(index, page),
+            Message::Read(index, page) => match self.active {
+                Some(i) => self
+                    .ask_first(&ctx, i, Reading::At(index, page))
+                    .unwrap_or_else(|| self.open_reader(index, page)),
+                None => Task::none(),
+            },
             Message::ToggleRead(n) => {
                 let Some(view) = self.tab_mut().map(|t| &mut t.series) else {
                     return Task::none();
@@ -1779,27 +1802,23 @@ impl App {
             }
             Message::SettingsPane(pane) => {
                 self.settings_pane = pane;
-                if pane == views::Pane::Tracking {
-                    self.refresh_anilist(&ctx);
-                }
                 Task::none()
             }
             Message::ViewerDraft(draft) => {
                 self.viewer_draft = draft;
                 Task::none()
             }
-            Message::AniList(msg) => {
+            Message::Tracking(msg) => {
                 let Some(file) = self.paths.as_ref().map(|p| p.tracking_file.clone()) else {
                     return Task::none();
                 };
-                let (task, outcome) = self.anilist.update(msg, &ctx, &file, &self.rt);
+                let (task, outcome) = self.tracking.update(msg, &file, &self.rt);
                 let next = match outcome {
-                    anilist::Outcome::Nothing => Task::none(),
-                    anilist::Outcome::Account => self.restart_tracking(),
-                    anilist::Outcome::Linked(series) => self.send_to_list(&ctx, series),
-                    anilist::Outcome::Sync => self.sync_list(&ctx),
+                    tracking::Outcome::Nothing => Task::none(),
+                    tracking::Outcome::Account => self.restart_tracking(),
+                    tracking::Outcome::Sync => self.sync_list(&ctx),
                 };
-                Task::batch([task.map(Message::AniList), next])
+                Task::batch([task.map(Message::Tracking), next])
             }
             Message::LinkMatches(series, matches) => {
                 if let Some(p) = self
@@ -1810,11 +1829,19 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ChangeLink(series) => match self.tab_of(series) {
+                Some(i) => self.ask_link(&ctx, i, true),
+                None => Task::none(),
+            },
             Message::LinkLater(series) => {
-                if let Some(i) = self.tab_of(series) {
-                    self.tabs[i].series.linking = None;
+                let Some(i) = self.tab_of(series) else {
+                    return Task::none();
+                };
+                self.tabs[i].series.linking = None;
+                if self.tabs[i].series.link.is_none() {
+                    self.not_now.insert(series);
                 }
-                Task::none()
+                self.read_on(i)
             }
             Message::Link(series, choice) => {
                 let (Some(t), Some(i)) = (&ctx.tracking, self.tab_of(series)) else {
@@ -1827,22 +1854,25 @@ impl App {
                         .push(format!("couldn't save the AniList entry: {e:#}"));
                     return Task::none();
                 }
+                self.tabs[i].series.link =
+                    ctx.db.link(series, ANILIST, &t.account()).ok().flatten();
                 if !matches!(choice, LinkChoice::Link(_)) {
-                    return Task::none();
+                    return self.read_on(i);
                 }
                 if let Err(e) = t.read(&ctx.db, series) {
                     self.notes.push(format!("{e:#}"));
                 }
-                Task::batch([self.pull(&ctx, i), self.send_to_list(&ctx, series)])
+                let read = self.read_on(i);
+                Task::batch([self.pull(&ctx, i), self.send_to_list(&ctx, series), read])
             }
             Message::Listed(listed) => self.took_in_list(&ctx, listed),
             Message::ListSent(sent) => {
-                self.anilist.syncing = false;
+                self.tracking.syncing = false;
                 match sent {
                     Ok(sent) => {
-                        self.anilist.notice = Some(synced_note(self.anilist.joined, sent));
+                        self.tracking.notice = Some(synced_note(self.tracking.joined, sent));
                     }
-                    Err(e) => self.anilist.error = Some(e),
+                    Err(e) => self.tracking.error = Some(e),
                 }
                 Task::none()
             }
@@ -1929,30 +1959,68 @@ impl App {
                 if let Some(latest) = &self.latest {
                     *latest.borrow_mut() = ctx.clone();
                 }
-                self.refresh_anilist(&ctx);
+                let account = ctx.tracking.as_ref().map(Tracking::account);
+                for tab in &mut self.tabs {
+                    tab.series.linking = None;
+                    tab.series.pending = None;
+                    tab.series.link = account
+                        .as_ref()
+                        .and_then(|a| ctx.db.link(tab.series.series.id, ANILIST, a).ok().flatten());
+                }
                 self.ctx = Ok(ctx.clone());
                 self.sync_list(&ctx)
             }
             Err(e) => {
-                self.anilist.error = Some(format!("{e:#}"));
+                self.tracking.error = Some(format!("{e:#}"));
                 Task::none()
             }
         }
     }
 
-    /// Asks which AniList entry the series in tab `i` is, when logged in and it was never
-    /// picked: as the terminal app does the first time a series opens.
-    fn ask_link(&mut self, ctx: &Ctx, i: usize) -> Task<Message> {
+    /// Before reading the series in tab `i` the first time while logged in, asks which
+    /// AniList entry it is, as the terminal app does, and reads once that's answered.
+    /// `None` when there's nothing to ask: reading goes ahead.
+    fn ask_first(&mut self, ctx: &Ctx, i: usize, reading: Reading) -> Option<Task<Message>> {
+        let t = ctx.tracking.as_ref()?;
+        let view = &self.tabs[i].series;
+        let unpicked = matches!(ctx.db.link(view.series.id, ANILIST, &t.account()), Ok(None));
+        if !unpicked || view.group.is_none() || self.not_now.contains(&view.series.id) {
+            return None;
+        }
+        self.tabs[i].series.pending = Some(reading);
+        Some(self.ask_link(ctx, i, false))
+    }
+
+    /// Reads what was waiting on the AniList question in tab `i`, if anything.
+    fn read_on(&mut self, i: usize) -> Task<Message> {
+        match self.tabs[i].series.pending.take() {
+            Some(Reading::Continue) => self.continue_in(i),
+            Some(Reading::At(index, page)) => self.open_reader_in(i, index, page),
+            None => Task::none(),
+        }
+    }
+
+    /// Asks which AniList entry the series in tab `i` is, when logged in: when it was
+    /// never picked, as the terminal app does the first time a series opens, or always with
+    /// `change`.
+    fn ask_link(&mut self, ctx: &Ctx, i: usize, change: bool) -> Task<Message> {
         let view = &mut self.tabs[i].series;
-        let (Some(t), Some(group)) = (&ctx.tracking, &view.group) else {
+        let Some(t) = &ctx.tracking else {
             return Task::none();
         };
-        let unpicked = matches!(ctx.db.link(view.series.id, ANILIST, &t.account()), Ok(None));
-        if !unpicked || view.linking.is_some() {
+        view.link = ctx
+            .db
+            .link(view.series.id, ANILIST, &t.account())
+            .ok()
+            .flatten();
+        let Some(group) = &view.group else {
+            return Task::none();
+        };
+        if view.linking.is_some() || (view.link.is_some() && !change) {
             return Task::none();
         }
         let (series, title) = (view.series.id, group.title.clone());
-        view.linking = Some(anilist::Picking {
+        view.linking = Some(tracking::Picking {
             series,
             title: title.clone(),
             matches: None,
@@ -1973,10 +2041,10 @@ impl App {
         let Some(t) = &ctx.tracking else {
             return Task::none();
         };
-        if self.anilist.syncing {
+        if self.tracking.syncing {
             return Task::none();
         }
-        self.anilist.syncing = true;
+        self.tracking.syncing = true;
         let (tracker, account) = (t.tracker.clone(), t.account());
         let job = self.rt.spawn(async move {
             match tokio::time::timeout(LIST_TIMEOUT, tracker.list(&account)).await {
@@ -1993,7 +2061,7 @@ impl App {
     /// series it doesn't have on it.
     fn took_in_list(&mut self, ctx: &Ctx, listed: Result<Vec<Listed>, String>) -> Task<Message> {
         let Some(t) = &ctx.tracking else {
-            self.anilist.syncing = false;
+            self.tracking.syncing = false;
             return Task::none();
         };
         let account = t.account();
@@ -2022,15 +2090,14 @@ impl App {
         let missing = match missing {
             Ok(missing) => missing,
             Err(e) => {
-                self.anilist.syncing = false;
-                self.anilist.error = Some(e);
+                self.tracking.syncing = false;
+                self.tracking.error = Some(e);
                 return Task::none();
             }
         };
         let after = ctx.db.library_series().map(|l| l.len()).unwrap_or(0);
-        self.anilist.joined = after.saturating_sub(before);
+        self.tracking.joined = after.saturating_sub(before);
         let library = self.refresh_library();
-        self.refresh_anilist(ctx);
         let tracker = t.tracker.clone();
         let job = self.rt.spawn(async move {
             let mut sent = 0;
@@ -2078,22 +2145,13 @@ impl App {
         })
     }
 
-    /// The library's series for Settings → Tracking, by title.
-    pub fn anilist_series(&self) -> Vec<&Series> {
-        let mut series: Vec<&Series> = self.library.iter().map(|e| &e.series).collect();
-        series.extend(&self.saved);
-        series.sort_by_cached_key(|s| (s.title.to_lowercase(), s.id));
-        series.dedup_by_key(|s| s.id);
-        series
+    pub fn tracking(&self) -> &tracking::Page {
+        &self.tracking
     }
 
-    fn refresh_anilist(&mut self, ctx: &Ctx) {
-        let ids: Vec<i64> = self.anilist_series().iter().map(|s| s.id).collect();
-        self.anilist.refresh(ctx, ids);
-    }
-
-    pub fn anilist(&self) -> &anilist::Page {
-        &self.anilist
+    /// Whether AniList is logged in to.
+    pub fn logged_in(&self) -> bool {
+        self.ctx.as_ref().is_ok_and(|c| c.tracking.is_some())
     }
 
     /// The library folders as the config file should list them.
@@ -3239,7 +3297,7 @@ mod tests {
         assert_eq!(library, ["Bleach", "Dandadan"]);
         assert_eq!(*fake.saves.lock().unwrap(), [(2, 0, Status::Planning)]);
         assert_eq!(
-            h.app.anilist.notice.as_deref(),
+            h.app.tracking.notice.as_deref(),
             Some(
                 "1 series from your AniList list joined the library, and 1 series went on \
                  the list."
@@ -3252,13 +3310,34 @@ mod tests {
         let id = view.series.id;
         h.app.show(view);
         h.send(Message::Known(id, false, Some(Box::new(group(&["title"])))));
+        assert!(
+            h.app.tabs[0].series.linking.is_none(),
+            "opening the page doesn't ask"
+        );
+
+        // Starting to read asks first, and "Not now" reads.
+        h.send(Message::Continue);
         let asking = h.app.tabs[0].series.linking.as_ref().unwrap();
         assert_eq!(asking.matches.as_ref().unwrap().as_ref().unwrap()[0].id, 3);
-
+        assert!(
+            h.app.tabs[0].reader.is_none(),
+            "reading waits on the answer"
+        );
         h.send(Message::LinkLater(id));
         assert!(h.app.tabs[0].series.linking.is_none());
+        assert!(h.app.tabs[0].reader.is_some());
+        h.app.tabs[0].reader = None;
+        h.send(Message::Continue);
+        assert!(
+            h.app.tabs[0].series.linking.is_none() && h.app.tabs[0].reader.is_some(),
+            "not asked again until hon restarts"
+        );
 
-        h.send(Message::Known(id, false, Some(Box::new(group(&["title"])))));
+        // Picking an entry reads the chapter asked for.
+        h.app.tabs[0].reader = None;
+        h.app.not_now.clear();
+        h.send(Message::Read(1, 4));
+        assert_eq!(h.app.tabs[0].series.pending, Some(Reading::At(1, 4)));
         let picked = h.app.tabs[0]
             .series
             .linking
@@ -3269,13 +3348,47 @@ mod tests {
         let picked = picked.unwrap().unwrap()[0].clone();
         h.send(Message::Link(id, LinkChoice::Link(picked)));
         assert!(h.app.tabs[0].series.linking.is_none());
+        assert!(h.app.tabs[0].reader.is_some());
         let link = ctx.db.link(id, ANILIST, "8").unwrap().unwrap();
         assert_eq!(link.remote_id, Some(3));
-        h.send(Message::Known(id, false, Some(Box::new(group(&["title"])))));
+        assert_eq!(
+            h.app.tabs[0].series.link.as_ref().unwrap().remote_id,
+            Some(3)
+        );
+        h.app.tabs[0].reader = None;
+        h.send(Message::Continue);
         assert!(
             h.app.tabs[0].series.linking.is_none(),
             "a linked series isn't asked about"
         );
+
+        // Changing it from the page: asked again with the entry shown, and not tracking it.
+        h.send(Message::ChangeLink(id));
+        assert!(
+            h.app.tabs[0]
+                .series
+                .linking
+                .as_ref()
+                .unwrap()
+                .matches
+                .is_some()
+        );
+        h.send(Message::Link(id, LinkChoice::DontTrack));
+        let link = ctx.db.link(id, ANILIST, "8").unwrap().unwrap();
+        assert_eq!(link.remote_id, None);
+        assert_eq!(h.app.tabs[0].series.link.as_ref().unwrap().remote_id, None);
+        h.send(Message::ChangeLink(id));
+        let picked = h.app.tabs[0]
+            .series
+            .linking
+            .as_ref()
+            .unwrap()
+            .matches
+            .clone();
+        h.send(Message::Link(
+            id,
+            LinkChoice::Link(picked.unwrap().unwrap()[0].clone()),
+        ));
 
         // Added to the library once linked, it goes on the list.
         h.send(Message::ToggleLibrary(id));
