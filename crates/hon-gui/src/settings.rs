@@ -1,8 +1,7 @@
 //! Preferences, kept in `gui.json` next to hon's database: how the reader shows pages, how
-//! the library is sorted and shown, which series are favorites, bookmarked pages, and how hon
-//! looks.
+//! the library is sorted and shown, bookmarked pages, and how hon looks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -197,8 +196,6 @@ pub struct Prefs {
     pub reader: Settings,
     pub sort: Sort,
     pub view: View,
-    /// Series ids.
-    pub favorites: BTreeSet<i64>,
     /// Look covers up on AniList.
     pub covers: bool,
     /// Bookmarked pages by series id.
@@ -245,7 +242,6 @@ impl Default for Prefs {
             reader: Settings::default(),
             sort: Sort::Recent,
             view: View::Covers,
-            favorites: BTreeSet::new(),
             covers: true,
             bookmarks: BTreeMap::new(),
             tabs: true,
@@ -308,7 +304,6 @@ mod tests {
         changed.reader.zones = Zones::LShape;
         changed.reader.fit = Fit::Original;
         changed.sort = Sort::Title;
-        changed.favorites.insert(7);
         changed.tabs = false;
         changed.open_tabs = vec![OpenTab {
             series: 7,

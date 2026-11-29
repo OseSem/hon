@@ -56,6 +56,12 @@ a `theme.toml` that matugen, wallust or Stylix write. See
 [contrib/themes](../../contrib/themes/README.md). A theme that changes on disk changes in hon
 at once. On macOS the sidebar can show Liquid Glass (frosted on macOS before 26).
 
+## Library
+
+As in Mihon, the library holds what you add with "Add to library" on a series' page, and the
+same button takes it out again. Reading a series doesn't add it; what you read shows under
+Recently read and on Home either way. It's kept in `hon.db`, so it starts empty.
+
 ## Tabs
 
 Each series opens in a tab of its own, and the library is the first tab. Tabs close with

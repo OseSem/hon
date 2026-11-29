@@ -67,6 +67,13 @@ const SOURCE_TABLES: &str = "
       PRIMARY KEY (series_id, source));
 ";
 
+/// The series added to the library, as Mihon's library is: only what's added, reading alone
+/// doesn't. Not a migration, for the same reason as `PLUGIN_TABLES`.
+const LIBRARY_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS library (
+      series_id INTEGER PRIMARY KEY REFERENCES series(id), added_at INTEGER NOT NULL);
+";
+
 /// A series' entry on a source, as `Db::series_sources` returns it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceEntry {
@@ -188,6 +195,7 @@ impl Db {
         conn.execute_batch(PLUGIN_TABLES)?;
         conn.execute_batch(TRACK_TABLES)?;
         conn.execute_batch(SOURCE_TABLES)?;
+        conn.execute_batch(LIBRARY_TABLE)?;
         Ok(Db { conn })
     }
 
@@ -293,7 +301,39 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Every series with reading progress, most recently read first.
+    /// Adds `series` to the library; adding it again changes nothing.
+    pub fn add_to_library(&self, series: i64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO library (series_id, added_at) VALUES (?1, ?2)",
+            params![series, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Takes `series` out of the library. Its reading progress stays.
+    pub fn remove_from_library(&self, series: i64) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM library WHERE series_id = ?1", [series])?;
+        Ok(())
+    }
+
+    /// The series in the library, most recently added first.
+    pub fn library_series(&self) -> anyhow::Result<Vec<Series>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.title FROM library l JOIN series s ON s.id = l.series_id
+             ORDER BY l.added_at DESC, s.id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Series {
+                id: r.get(0)?,
+                title: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every series with reading progress, most recently read first: what was read, whether
+    /// or not it's in the library.
     pub fn library(&self) -> anyhow::Result<Vec<LibraryEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.title, c.chapter, c.read, c.last_page, c.page_count, c.source,
@@ -757,6 +797,31 @@ mod tests {
             id + 1,
             "finding learned no keys"
         );
+    }
+
+    #[test]
+    fn the_library_holds_what_was_added_and_reading_alone_adds_nothing() {
+        let db = Db::open_in_memory().unwrap();
+        let a = sid(&db, "a");
+        let b = sid(&db, "b");
+        db.set_read(a, ch("1"), true).unwrap();
+        assert!(
+            db.library_series().unwrap().is_empty(),
+            "reading doesn't add"
+        );
+        db.add_to_library(b).unwrap();
+        db.add_to_library(b).unwrap();
+        let ids = |db: &Db| {
+            db.library_series()
+                .unwrap()
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&db), [b]);
+        db.remove_from_library(b).unwrap();
+        assert!(ids(&db).is_empty());
+        assert_eq!(db.library().unwrap().len(), 1, "progress stays");
     }
 
     #[test]

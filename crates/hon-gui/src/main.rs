@@ -309,10 +309,10 @@ pub enum Screen {
 /// Which library series a library screen shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shelf {
+    /// Everything added to the library.
     All,
-    /// Series with a chapter left partly read.
+    /// Library series with a chapter left partly read.
     Reading,
-    Favorites,
     /// Series in the library folders and the downloads.
     Local,
 }
@@ -320,6 +320,8 @@ pub enum Shelf {
 /// A series a library screen shows: one with progress, or one on disk not opened yet.
 pub enum Item<'a> {
     Entry(&'a LibraryEntry),
+    /// Added to the library and never read.
+    Saved(&'a Series),
     Local(&'a LocalItem),
 }
 
@@ -377,7 +379,10 @@ pub enum Message {
     ReaderEscape(window::Mode),
     /// Goes through the welcome again, from Settings.
     RunWelcome,
-    ToggleFavorite(i64),
+    /// Adds the series to the library, or takes it out when it's in.
+    ToggleLibrary(i64),
+    /// The library's search, as it's typed.
+    LibrarySearch(String),
     UnreadOnly(bool),
     Help,
     Query(String),
@@ -476,7 +481,11 @@ pub struct App {
     help: bool,
     /// The series page lists unread chapters only.
     unread_only: bool,
+    /// Every series read, most recently first, in the library or not.
     library: Vec<LibraryEntry>,
+    /// The series added to the library, most recently first.
+    saved: Vec<Series>,
+    library_search: String,
     query: String,
     searching: bool,
     generation: u64,
@@ -764,6 +773,8 @@ impl App {
             help: false,
             unread_only: false,
             library: Vec::new(),
+            saved: Vec::new(),
+            library_search: String::new(),
             query: String::new(),
             searching: false,
             generation: 0,
@@ -907,6 +918,10 @@ impl App {
             Ok(library) => self.library = library,
             Err(e) => self.notes.push(format!("{e:#}")),
         }
+        match ctx.db.library_series() {
+            Ok(saved) => self.saved = saved,
+            Err(e) => self.notes.push(format!("{e:#}")),
+        }
         for item in &mut self.shelf_local {
             if item.id.is_none() {
                 item.id = ctx.db.find_series(&item.series.keys()).ok().flatten();
@@ -915,7 +930,9 @@ impl App {
         let wanted: Vec<(String, Option<i64>)> = self
             .library
             .iter()
-            .map(|e| (e.series.title.clone(), Some(e.series.id)))
+            .map(|e| &e.series)
+            .chain(&self.saved)
+            .map(|s| (s.title.clone(), Some(s.id)))
             .collect();
         let covers = self.want_covers(wanted);
         match self.featured() {
@@ -1056,46 +1073,60 @@ impl App {
         self.screen
     }
 
-    pub fn is_favorite(&self, id: i64) -> bool {
-        self.prefs.favorites.contains(&id)
+    pub fn in_library(&self, id: i64) -> bool {
+        self.saved.iter().any(|s| s.id == id)
     }
 
-    /// The series a shelf shows, in the chosen order. Series on disk that were never opened
-    /// come after the rest, by title.
+    pub fn library_search(&self) -> &str {
+        &self.library_search
+    }
+
+    /// The series a shelf shows, in the chosen order and narrowed by the library's search.
+    /// All and Reading hold what was added to the library; On disk, the library folders.
     pub fn shelf(&self, shelf: Shelf) -> Vec<Item<'_>> {
         let entry = |id: Option<i64>| {
             let id = id?;
             self.library.iter().find(|e| e.series.id == id)
         };
+        let query = self.library_search.trim().to_lowercase();
+        let wanted = |title: &str| query.is_empty() || title.to_lowercase().contains(&query);
         if shelf == Shelf::Local {
             return self
                 .shelf_local
                 .iter()
+                .filter(|l| wanted(&l.series.title))
                 .map(|l| entry(l.id).map_or(Item::Local(l), Item::Entry))
                 .collect();
         }
-        let mut entries: Vec<&LibraryEntry> = self
-            .library
+        let mut items: Vec<Item<'_>> = self
+            .saved
             .iter()
-            .filter(|e| match shelf {
-                Shelf::All | Shelf::Local => true,
-                Shelf::Reading => !e.progress.read && e.progress.last_page.is_some(),
-                Shelf::Favorites => self.is_favorite(e.series.id),
+            .filter(|s| wanted(&s.title))
+            .map(|s| entry(Some(s.id)).map_or(Item::Saved(s), Item::Entry))
+            .filter(|item| match (shelf, item) {
+                (Shelf::Reading, Item::Entry(e)) => {
+                    !e.progress.read && e.progress.last_page.is_some()
+                }
+                (Shelf::Reading, _) => false,
+                _ => true,
             })
             .collect();
+        let title = |item: &Item<'_>| match item {
+            Item::Entry(e) => e.series.title.to_lowercase(),
+            Item::Saved(s) => s.title.to_lowercase(),
+            Item::Local(l) => l.series.title.to_lowercase(),
+        };
         match self.prefs.sort {
-            Sort::Recent => {}
-            Sort::Title => entries.sort_by_key(|e| e.series.title.to_lowercase()),
-            Sort::Progress => entries.sort_by_key(|e| std::cmp::Reverse(e.read)),
-        }
-        let mut items: Vec<Item<'_>> = entries.into_iter().map(Item::Entry).collect();
-        if shelf == Shelf::All {
-            items.extend(
-                self.shelf_local
-                    .iter()
-                    .filter(|l| entry(l.id).is_none())
-                    .map(Item::Local),
-            );
+            // Last read first; added and never read after, most recently added first.
+            Sort::Recent => items.sort_by_key(|item| match item {
+                Item::Entry(e) => std::cmp::Reverse(e.progress.updated_at),
+                _ => std::cmp::Reverse(i64::MIN),
+            }),
+            Sort::Title => items.sort_by_key(title),
+            Sort::Progress => items.sort_by_key(|item| match item {
+                Item::Entry(e) => std::cmp::Reverse(e.read),
+                _ => std::cmp::Reverse(0),
+            }),
         }
         items
     }
@@ -1277,11 +1308,19 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ToggleFavorite(id) => {
-                if !self.prefs.favorites.remove(&id) {
-                    self.prefs.favorites.insert(id);
+            Message::ToggleLibrary(id) => {
+                let changed = if self.in_library(id) {
+                    ctx.db.remove_from_library(id)
+                } else {
+                    ctx.db.add_to_library(id)
+                };
+                if let Err(e) = changed {
+                    self.notes.push(format!("{e:#}"));
                 }
-                self.save_prefs();
+                self.refresh_library()
+            }
+            Message::LibrarySearch(query) => {
+                self.library_search = query;
                 Task::none()
             }
             Message::UnreadOnly(on) => {

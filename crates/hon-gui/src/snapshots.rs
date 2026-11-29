@@ -306,3 +306,45 @@ fn two_pages() {
     h.send(Message::Reader(tab, R::Seek(2)));
     h.shot("two-pages");
 }
+
+/// The library as Mihon keeps it: empty until a series is added from its page, searchable,
+/// and the same button taking it out again. Adds and removes in the copy's database.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn library() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let ids: Vec<i64> = h
+        .app
+        .library_entries()
+        .iter()
+        .map(|e| e.series.id)
+        .collect();
+    for &id in &ids {
+        if h.app.in_library(id) {
+            h.send(Message::ToggleLibrary(id));
+        }
+    }
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.shot("library-empty");
+    h.send(Message::OpenEntry {
+        id: ids[0],
+        read: false,
+    });
+    h.shot("series-add");
+    h.send(Message::ToggleLibrary(ids[0]));
+    assert!(h.app.in_library(ids[0]));
+    h.shot("series-in-library");
+    h.send(Message::ToggleLibrary(ids[1]));
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.shot("library-two");
+    let title = h.app.library_entries()[1].series.title.clone();
+    h.send(Message::LibrarySearch(title[..4].to_string()));
+    assert_eq!(h.app.shelf(Shelf::All).len(), 1, "the search narrows it");
+    h.shot("library-search");
+    h.send(Message::LibrarySearch(String::new()));
+    h.send(Message::ToggleLibrary(ids[0]));
+    assert!(!h.app.in_library(ids[0]), "the same button takes it out");
+}

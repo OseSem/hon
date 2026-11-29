@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use hon::commands::Ctx;
 use hon::config::{Reader, Setting};
-use hon_core::db::{LibraryEntry, resume_page};
+use hon_core::db::{LibraryEntry, Series, resume_page};
 use hon_core::download::Format;
 use hon_core::model::SourceId;
 use hon_core::search::TitleGroup;
@@ -712,7 +712,7 @@ fn hero<'a>(app: &'a App, e: &'a LibraryEntry) -> Element<'a, Message> {
             })
             .padding([12, 22])
             .style(theme::secondary),
-        favorite_button(app, e.series.id),
+        library_button(app, e.series.id),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -738,11 +738,20 @@ fn hero<'a>(app: &'a App, e: &'a LibraryEntry) -> Element<'a, Message> {
     backdrop(app, title, content)
 }
 
-fn favorite_button(app: &App, id: i64) -> Element<'_, Message> {
-    let on = app.is_favorite(id);
-    let heart = button(icon(icon::HEART, 18.0))
-        .on_press(Message::ToggleFavorite(id))
-        .padding(13)
+/// Adds the series to the library, as Mihon's button does, or takes it out when it's in.
+fn library_button(app: &App, id: i64) -> Element<'_, Message> {
+    let on = app.in_library(id);
+    let label = row![
+        icon(icon::HEART, 16.0),
+        text(if on { "In library" } else { "Add to library" })
+            .font(theme::BOLD)
+            .size(15),
+    ]
+    .spacing(9)
+    .align_y(Alignment::Center);
+    let button = button(label)
+        .on_press(Message::ToggleLibrary(id))
+        .padding([12, 22])
         .style(move |theme, status| {
             if on {
                 theme::round_icon(true)(theme, status)
@@ -750,15 +759,11 @@ fn favorite_button(app: &App, id: i64) -> Element<'_, Message> {
                 theme::secondary(theme, status)
             }
         });
-    tip(
-        heart,
-        if on {
-            "In your favorites"
-        } else {
-            "Add to favorites"
-        },
-        tooltip::Position::Top,
-    )
+    if on {
+        tip(button, "Remove from library", tooltip::Position::Top)
+    } else {
+        button.into()
+    }
 }
 
 /// A wide card for a series in progress: cover, where reading is, and a meter.
@@ -952,9 +957,9 @@ fn result_card<'a>(app: &'a App, g: &'a TitleGroup, i: usize) -> Element<'a, Mes
 pub fn library(app: &App, shelf: Shelf) -> Element<'_, Message> {
     let entries = app.shelf(shelf);
     let empty = match shelf {
-        Shelf::All => "Series you start reading show up here.",
+        _ if !app.library_search().trim().is_empty() => "Nothing here matches the search.",
+        Shelf::All => "Add a series with Add to library on its page to keep it here.",
         Shelf::Reading => "Nothing half read. Every chapter you opened, you finished.",
-        Shelf::Favorites => "Tap the heart on a series to keep it here.",
         Shelf::Local => "Add a folder of comics in Settings. Downloaded chapters show up here too.",
     };
     let tab = |label: &'static str, to: Shelf| {
@@ -998,7 +1003,6 @@ pub fn library(app: &App, shelf: Shelf) -> Element<'_, Message> {
     let mut toolbar = row![
         tab("All", Shelf::All),
         tab("Reading", Shelf::Reading),
-        tab("Favorites", Shelf::Favorites),
         tab("On disk", Shelf::Local),
         space().width(Length::Fill),
     ]
@@ -1030,14 +1034,35 @@ pub fn library(app: &App, shelf: Shelf) -> Element<'_, Message> {
                 .into_iter()
                 .map(|item| match item {
                     Item::Entry(e) => entry_card(app, e),
+                    Item::Saved(s) => saved_card(app, s),
                     Item::Local(l) => local_card(app, l),
                 })
                 .collect(),
         )
     };
+    let search = text_input("Search your library", app.library_search())
+        .on_input(Message::LibrarySearch)
+        .icon(text_input::Icon {
+            font: theme::ICONS,
+            code_point: icon::SEARCH,
+            size: Some(15.0.into()),
+            spacing: 10.0,
+            side: text_input::Side::Left,
+        })
+        .padding([9, 16])
+        .size(14)
+        .width(320)
+        .style(theme::search);
     scroll_page(
         column![
-            text("Library").font(theme::BLACK).size(38),
+            row![
+                text("Library")
+                    .font(theme::BLACK)
+                    .size(38)
+                    .width(Length::Fill),
+                search
+            ]
+            .align_y(Alignment::Center),
             toolbar,
             space().height(4),
             body
@@ -1075,6 +1100,10 @@ fn list_rows<'a>(app: &'a App, items: Vec<Item<'a>>) -> Element<'a, Message> {
     for item in items {
         let e = match item {
             Item::Entry(e) => e,
+            Item::Saved(s) => {
+                rows = rows.push(saved_row(app, s));
+                continue;
+            }
             Item::Local(l) => {
                 rows = rows.push(local_row(app, l));
                 continue;
@@ -1085,14 +1114,6 @@ fn list_rows<'a>(app: &'a App, items: Vec<Item<'a>>) -> Element<'a, Message> {
         let progress: Element<'a, Message> = match entry_progress(e) {
             Some((done, total)) => container(meter(done, total, color, 4.0)).width(150).into(),
             None => space().width(150).into(),
-        };
-        let heart: Element<'a, Message> = if app.is_favorite(e.series.id) {
-            icon(icon::HEART, 14.0)
-                .color(colors().accent)
-                .width(18)
-                .into()
-        } else {
-            space().width(18).into()
         };
         let line = row![
             cover(
@@ -1118,7 +1139,6 @@ fn list_rows<'a>(app: &'a App, items: Vec<Item<'a>>) -> Element<'a, Message> {
                 .size(12)
                 .color(colors().faint)
                 .width(110),
-            heart,
         ]
         .spacing(18)
         .align_y(Alignment::Center);
@@ -1138,6 +1158,52 @@ fn list_rows<'a>(app: &'a App, items: Vec<Item<'a>>) -> Element<'a, Message> {
 }
 
 /// A series on disk that was never opened, as a list row.
+/// A library series never read, as a list row.
+fn saved_row<'a>(app: &'a App, s: &'a Series) -> Element<'a, Message> {
+    let line = row![
+        cover(
+            app,
+            &s.title,
+            46.0.into(),
+            (46.0 * COVER_RATIO).into(),
+            16.0,
+            5.0
+        ),
+        column![
+            text(&s.title).font(theme::BOLD).size(16),
+            text("Not started").size(12).color(colors().muted),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+    ]
+    .spacing(18)
+    .align_y(Alignment::Center);
+    button(line)
+        .on_press(Message::OpenEntry {
+            id: s.id,
+            read: false,
+        })
+        .width(Length::Fill)
+        .padding([8, 12])
+        .clip(true)
+        .style(theme::row)
+        .into()
+}
+
+/// A library series never read, as a card.
+fn saved_card<'a>(app: &'a App, s: &'a Series) -> Element<'a, Message> {
+    card(
+        app,
+        &s.title,
+        "Not started".into(),
+        None,
+        Message::OpenEntry {
+            id: s.id,
+            read: false,
+        },
+    )
+}
+
 fn local_row<'a>(app: &'a App, l: &'a LocalItem) -> Element<'a, Message> {
     let title = &l.series.title;
     let line = row![
@@ -1203,13 +1269,11 @@ fn cover_grid(cards: Vec<Element<'_, Message>>) -> Element<'_, Message> {
 }
 
 fn entry_card<'a>(app: &'a App, e: &'a LibraryEntry) -> Element<'a, Message> {
-    let favorite = app.is_favorite(e.series.id);
-    card_with(
+    card(
         app,
         &e.series.title,
         entry_status(e),
         entry_progress(e),
-        favorite,
         Message::OpenEntry {
             id: e.series.id,
             read: false,
@@ -1225,6 +1289,8 @@ fn entry_progress(e: &LibraryEntry) -> Option<(u32, u32)> {
     }
 }
 
+/// A cover with the series' name and a line about it, and a meter under the cover when a
+/// chapter is in progress.
 fn card<'a>(
     app: &'a App,
     title: &'a str,
@@ -1232,34 +1298,8 @@ fn card<'a>(
     progress: Option<(u32, u32)>,
     msg: Message,
 ) -> Element<'a, Message> {
-    card_with(app, title, note, progress, false, msg)
-}
-
-/// A cover with the series' name and a line about it; a meter under the cover when a
-/// chapter is in progress, and a heart on it for favorites.
-fn card_with<'a>(
-    app: &'a App,
-    title: &'a str,
-    note: String,
-    progress: Option<(u32, u32)>,
-    favorite: bool,
-    msg: Message,
-) -> Element<'a, Message> {
     let picture = container(cover(app, title, Length::Fill, Length::Fill, 34.0, 8.0))
         .style(theme::shadow(8.0));
-    let picture: Element<'a, Message> = if favorite {
-        let heart = container(
-            container(icon(icon::HEART, 12.0).color(theme::colors().on_accent))
-                .center(24)
-                .style(theme::fill(colors().accent, 100.0)),
-        )
-        .padding(8)
-        .width(Length::Fill)
-        .align_x(Alignment::End);
-        stack![picture, heart].into()
-    } else {
-        picture.into()
-    };
     let mut body = column![picture].spacing(8);
     let line: Element<'a, Message> = match progress {
         Some((done, total)) => meter(done, total, theme::vivid(cover_color(app, title)), 3.0),
@@ -1476,7 +1516,7 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
             .style(theme::primary),
         );
     }
-    actions = actions.push(favorite_button(app, view.series.id));
+    actions = actions.push(library_button(app, view.series.id));
     if let (Some(group), Some(source)) = (&view.group, &view.source) {
         let choices: Vec<SourceChoice> = group
             .sources
