@@ -588,7 +588,6 @@ impl Reader {
     /// Esc inside the reader: leaves zoom, the magnifier, then the settings panel. `None`
     /// when there's none of those to leave; the app then leaves full screen, or closes the
     /// reader when the window isn't full screen.
-
     pub fn escape(&mut self) -> Option<Task<Msg>> {
         if self.zoomed {
             self.zoomed = false;

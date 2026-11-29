@@ -3136,12 +3136,12 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         let args = |a: &[&str]| Launch::parse(a.iter().map(|s| s.to_string()));
         let launch = args(&[file.to_str().unwrap(), "--page", "5"]);
-        assert_eq!(launch.paths, [file.clone()]);
+        assert_eq!(launch.paths, std::slice::from_ref(&file));
         assert_eq!(launch.page, Some(4), "counted from 0");
         assert!(launch.query.is_empty());
         // Unquoted, a path with spaces arrives as words.
         let words: Vec<&str> = file.to_str().unwrap().split(' ').collect();
-        assert_eq!(args(&words).paths, [file.clone()]);
+        assert_eq!(args(&words).paths, std::slice::from_ref(&file));
         // A file manager hands over several files at once.
         let other = dir.path().join("Other.cbr");
         std::fs::write(&other, b"x").unwrap();
