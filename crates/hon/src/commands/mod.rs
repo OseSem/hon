@@ -10,7 +10,7 @@ use anyhow::{Context, anyhow, bail};
 use crate::cli::ChapterRange;
 use crate::config::{Config, Reader};
 use crate::tui::{self, Start};
-use crate::viewer::{open_chapter, opencomic};
+use crate::viewer::{is_hon_gui, open_chapter, open_in_hon_gui, opencomic};
 use hon_core::db::{Db, Progress, Series, resume_chapter};
 use hon_core::download::Format;
 use hon_core::download::{chapter_of, chapter_path, existing_download, fetch_pages, write_chapter};
@@ -338,6 +338,24 @@ pub async fn read(
 ) -> anyhow::Result<()> {
     need_sources(&ctx)?;
     let source = source.map(|s| resolve_source(&ctx, s)).transpose()?;
+    if ctx.config.reader == Reader::Viewer
+        && let Some(viewer) = ctx.config.viewer.as_deref().filter(|v| is_hon_gui(Some(v)))
+    {
+        // hon-gui reads from the source and saves progress itself: nothing to download.
+        let Start::Read {
+            group,
+            chapter: Some(n),
+            ..
+        } = read_start(&ctx, title, chapter, source, Linking::Here(None)).await?
+        else {
+            unreachable!("read_start picks a chapter unless the TUI does");
+        };
+        let series = ctx.db.series(&group.keys, &group.title)?;
+        open_in_hon_gui(viewer, &series.title, n)?;
+        println!("opened {} Ch {n} in hon-gui", series.title);
+        ctx.finish_tracking().await;
+        return Ok(());
+    }
     if ctx.config.reader == Reader::Viewer {
         let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
         let mut ask = ask_on_terminal;

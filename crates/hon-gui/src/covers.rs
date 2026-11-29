@@ -138,7 +138,10 @@ impl Covers {
         }
         let first = series.chapters.first()?.path.clone();
         let made = tokio::task::spawn_blocking(move || {
-            let page = hon_core::download::read_chapter(&first).ok()?.into_iter().next()?;
+            let page = hon_core::download::read_chapter(&first)
+                .ok()?
+                .into_iter()
+                .next()?;
             cover_from_page(&page)
         });
         let bytes = made.await.ok()??;

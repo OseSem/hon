@@ -366,7 +366,10 @@ mod tests {
         save(&paths, &Setting::Library(vec!["~/Comics".into()])).unwrap();
         save(&paths, &Setting::Suggestions(false)).unwrap();
         let text = std::fs::read_to_string(&paths.config_file).unwrap();
-        assert!(text.starts_with("# mine\nviewer = \"open -a YACReader\" # app\n"), "{text}");
+        assert!(
+            text.starts_with("# mine\nviewer = \"open -a YACReader\" # app\n"),
+            "{text}"
+        );
         let config = Config::load(&paths).unwrap();
         assert_eq!(config.format, Format::Cbz);
         assert_eq!(config.library, [dirs::home_dir().unwrap().join("Comics")]);

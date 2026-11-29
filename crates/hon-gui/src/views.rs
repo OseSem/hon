@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use hon::commands::Ctx;
 use hon::config::{Reader, Setting};
-use hon_core::download::Format;
 use hon_core::db::{LibraryEntry, resume_page};
+use hon_core::download::Format;
 use hon_core::model::SourceId;
 use hon_core::search::TitleGroup;
 use iced::widget::{
@@ -18,9 +18,7 @@ use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 use crate::covers::Cover;
 use crate::settings::{Backdrop, Fit, Mode, Sort, View};
 use crate::theme::{self, ACCENT, FAINT, MUTED, TEXT, icon};
-use crate::{
-    App, Folder, Item, LocalItem, Message, Pref, SEARCH_INPUT, Screen, SeriesView, Shelf,
-};
+use crate::{App, Folder, Item, LocalItem, Message, Pref, SEARCH_INPUT, Screen, SeriesView, Shelf};
 
 /// A source in the series' source picker.
 #[derive(Debug, Clone, PartialEq)]
@@ -203,15 +201,21 @@ pub fn tab_strip(app: &App) -> Element<'_, Message> {
         .style(theme::nav(on));
         strip = strip.push(mouse_area(body).on_middle_press(Message::CloseTab(i)));
     }
-    let bar = container(scrollable(strip).direction(scrollable::Direction::Horizontal(
-        scrollable::Scrollbar::new().width(0).scroller_width(0),
-    )))
+    let bar = container(
+        scrollable(strip).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(0).scroller_width(0),
+        )),
+    )
     .padding(Padding {
         top: 6.0,
         right: 12.0,
         bottom: 6.0,
         // Clear of the window buttons on macOS.
-        left: if cfg!(target_os = "macos") { 84.0 } else { 12.0 },
+        left: if cfg!(target_os = "macos") {
+            84.0
+        } else {
+            12.0
+        },
     })
     .width(Length::Fill)
     .style(theme::sidebar);
@@ -1953,11 +1957,7 @@ fn library_settings<'a>(app: &'a App, setting: &SettingRow<'a>) -> Vec<Element<'
     .style(theme::secondary);
     let format = config.format;
     let choose = |label: &'a str, f: Format| {
-        seg_text(
-            label,
-            format == f,
-            Message::Config(Setting::Format(f)),
-        )
+        seg_text(label, format == f, Message::Config(Setting::Format(f)))
     };
     let change = button(text("Change").font(theme::SEMI).size(13))
         .on_press(Message::PickFolder(Folder::Downloads))

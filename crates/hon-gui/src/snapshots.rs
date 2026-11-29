@@ -76,7 +76,11 @@ impl Harness {
         let snapshot = ui.snapshot(&self.app.theme()).unwrap();
         let path = self.out.join(format!("{name}.png"));
         for old in std::fs::read_dir(&self.out).into_iter().flatten().flatten() {
-            if old.file_name().to_string_lossy().starts_with(&format!("{name}-")) {
+            if old
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{name}-"))
+            {
                 let _ = std::fs::remove_file(old.path());
             }
         }
@@ -121,14 +125,20 @@ fn snapshots() {
         assert_eq!(h.app.tabs().len(), 2);
         h.shot("tabs");
         h.send(Message::SelectTab(Some(0)));
-        assert!(h.app.tab().unwrap().reader.is_some(), "the first tab still reads");
+        assert!(
+            h.app.tab().unwrap().reader.is_some(),
+            "the first tab still reads"
+        );
 
         // Opening hon again brings the tabs back, reading where it was.
         drop(h);
         h = Harness::boot(&out, Launch::default());
         assert_eq!(h.app.tabs().len(), 2, "tabs restored");
         assert_eq!(h.app.active(), Some(0));
-        assert!(h.app.tab().unwrap().reader.is_some(), "the shown tab reads again");
+        assert!(
+            h.app.tab().unwrap().reader.is_some(),
+            "the shown tab reads again"
+        );
         h.shot("tabs-restored");
         h.send(Message::CloseTab(1));
         h.send(Message::CloseTab(0));
@@ -142,12 +152,20 @@ fn snapshots() {
         .find(|l| l.series.chapters.len() > 1 && l.series.title != "Field Notes")
         .map(|l| l.series.chapters[1].path.clone());
     if let Some(file) = harbor {
-        let args = [file.to_string_lossy().into_owned(), "--page".into(), "2".into()];
+        let args = [
+            file.to_string_lossy().into_owned(),
+            "--page".into(),
+            "2".into(),
+        ];
         h.send(Message::Launched(Launch::parse(args.into_iter())));
         let tab = h.app.tab().expect("a tab for the file");
         let reader = tab.reader.as_ref().expect("reading the file");
         assert_eq!(reader.chapter().id, file.to_string_lossy());
-        assert_eq!(tab.series.chapters().len(), 2, "the other volume is there too");
+        assert_eq!(
+            tab.series.chapters().len(),
+            2,
+            "the other volume is there too"
+        );
         h.shot("opened-file");
         h.send(Message::CloseTab(h.app.active().unwrap()));
     }
@@ -164,7 +182,10 @@ fn snapshots() {
     if let Some(first) = folders.first().cloned() {
         let before = h.app.local_series().len();
         h.send(Message::RemoveFolder(0));
-        assert!(h.app.local_series().len() < before, "the folder's series went");
+        assert!(
+            h.app.local_series().len() < before,
+            "the folder's series went"
+        );
         h.send(Message::Picked(crate::Folder::Library, Some(first)));
         assert_eq!(h.app.local_series().len(), before);
         assert_eq!(h.app.config().unwrap().library.len(), folders.len());

@@ -148,13 +148,17 @@ impl Launch {
                 _ => words.push(arg),
             }
         }
-        // A path with spaces may come unquoted, as several words.
+        // A path with spaces may come unquoted, as several words. With `--read` they're a
+        // title, even when a folder of that name is where hon-gui started.
         let joined = words.join(" ");
-        let path = [words.first().cloned().filter(|_| words.len() == 1), Some(joined.clone())]
-            .into_iter()
-            .flatten()
-            .map(PathBuf::from)
-            .find(|p| !joined.is_empty() && p.exists());
+        let path = [
+            words.first().cloned().filter(|_| words.len() == 1),
+            Some(joined.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .find(|p| !launch.read && !joined.is_empty() && p.exists());
         match path {
             Some(path) => launch.path = std::path::absolute(&path).ok().or(Some(path)),
             None => launch.query = joined,
@@ -1399,7 +1403,9 @@ impl App {
         series: LocalSeries,
         at: Option<(usize, Option<u32>)>,
     ) -> Task<Message> {
-        let number = at.and_then(|(i, _)| series.chapters.get(i)).map(|c| c.number);
+        let number = at
+            .and_then(|(i, _)| series.chapters.get(i))
+            .map(|c| c.number);
         let view = match open_series(&ctx.db, local_group(&series), &self.download_dir()) {
             Ok(view) => view,
             Err(e) => {
@@ -1532,8 +1538,10 @@ impl App {
         match hon_core::local::locate(path, &roots) {
             Some((series, at)) => self.open_local(ctx, series, at.map(|i| (i, page))),
             None => {
-                self.notes
-                    .push(format!("There's nothing hon can read at {}.", path.display()));
+                self.notes.push(format!(
+                    "There's nothing hon can read at {}.",
+                    path.display()
+                ));
                 Task::none()
             }
         }
@@ -1906,9 +1914,7 @@ impl App {
         };
         match action {
             Some(Do::Send(msg)) => self.update(Message::Reader(id, msg)),
-            Some(Do::Scroll(dy)) => reader
-                .scroll_by(dy)
-                .map(move |m| Message::Reader(id, m)),
+            Some(Do::Scroll(dy)) => reader.scroll_by(dy).map(move |m| Message::Reader(id, m)),
             None => Task::none(),
         }
     }
@@ -1993,9 +1999,7 @@ impl App {
 
     /// Tabs are on and open, and no reader wants the whole window.
     pub fn tab_strip_shown(&self) -> bool {
-        self.prefs.tabs
-            && !self.tabs.is_empty()
-            && !self.reader().is_some_and(Reader::immersive)
+        self.prefs.tabs && !self.tabs.is_empty() && !self.reader().is_some_and(Reader::immersive)
     }
 
     /// The open series' description is unfolded.
@@ -2136,6 +2140,8 @@ mod tests {
         let words: Vec<&str> = file.to_str().unwrap().split(' ').collect();
         assert_eq!(args(&words).path.as_deref(), Some(file.as_path()));
         assert_eq!(args(&["missing.cbz"]).query, "missing.cbz");
+        let title = file.to_str().unwrap();
+        assert_eq!(args(&["--read", title]).query, title, "a title, not a path");
     }
 
     #[test]

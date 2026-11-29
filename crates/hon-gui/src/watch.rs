@@ -66,8 +66,7 @@ fn watch(roots: Vec<PathBuf>, out: mpsc::UnboundedSender<Change>) {
 
 /// Changes to what's there, not reads, and not to files hon hides (`.part`, dotfiles).
 fn matters(event: &notify::Event) -> bool {
-    !matches!(event.kind, EventKind::Access(_))
-        && event.paths.iter().any(|p| !hidden_or_partial(p))
+    !matches!(event.kind, EventKind::Access(_)) && event.paths.iter().any(|p| !hidden_or_partial(p))
 }
 
 fn hidden_or_partial(path: &Path) -> bool {
