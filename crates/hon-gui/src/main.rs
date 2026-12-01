@@ -2930,7 +2930,7 @@ impl App {
         } else if let Some((id, reader)) = reading {
             let view = reader.view().map(move |m| Message::Reader(id, m));
             if theme::glass() {
-                iced::widget::container(view).style(theme::opaque).into()
+                iced::widget::container(view).style(theme::page).into()
             } else {
                 view
             }

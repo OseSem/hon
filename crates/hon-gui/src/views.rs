@@ -38,6 +38,8 @@ const CARD_W: f32 = 172.0;
 /// Covers are drawn at AniList's 1:1.42 ratio.
 const COVER_RATIO: f32 = 1.42;
 const HERO_H: f32 = 430.0;
+/// How tall the band under a header's artwork is, over glass.
+const GLASS_BLEND: f32 = 90.0;
 /// Room for the window buttons, which sit over the content on macOS.
 const TITLEBAR: f32 = if cfg!(target_os = "macos") { 30.0 } else { 0.0 };
 /// How much of a description shows before "More".
@@ -170,19 +172,21 @@ pub fn opening<'a>(app: &'a App, tab: &'a crate::Tab) -> Element<'a, Message> {
         .align_x(Alignment::Center),
     )
     .center(Length::Fill)
-    .style(theme::opaque)
+    .style(theme::page)
     .into()
 }
 
 /// The sidebar and top bar around a screen.
 pub fn shell<'a>(app: &'a App, main: Element<'a, Message>) -> Element<'a, Message> {
-    // Over glass only the sidebar shows it: the top bar sits on the page, as in Finder, so
-    // the page doesn't start below a band of another color.
-    let page = container(column![topbar(app), main])
+    // The top bar shares the sidebar's color, framing the page in one piece.
+    let bar = container(topbar(app))
+        .width(Length::Fill)
+        .style(theme::sidebar);
+    let page = container(main)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::opaque);
-    row![sidebar(app), page].into()
+        .style(theme::page);
+    row![sidebar(app), column![bar, page]].into()
 }
 
 /// The tabs along the window's top: the library, then each open series.
@@ -533,16 +537,26 @@ fn backdrop<'a>(app: &'a App, title: &str, content: Element<'a, Message>) -> Ele
     )
     .center_x(Length::Fill)
     .height(Length::Fill);
-    container(stack![
-        wash,
-        fade(theme::fade_side),
-        fade(theme::fade_down),
-        content
-    ])
-    .width(Length::Fill)
-    .height(HERO_H)
-    .clip(true)
-    .into()
+    let art = stack![wash, fade(theme::fade_side), fade(theme::fade_down)];
+    // Artwork can't fade to see-through, so over glass it stops short and a band below
+    // takes its solid edge down to the page's tint.
+    let art: Element<'a, Message> = if theme::glass() {
+        column![
+            container(art).height(Length::Fill),
+            container(space())
+                .width(Length::Fill)
+                .height(GLASS_BLEND)
+                .style(theme::fade_out),
+        ]
+        .into()
+    } else {
+        art.into()
+    };
+    container(stack![art, content])
+        .width(Length::Fill)
+        .height(HERO_H)
+        .clip(true)
+        .into()
 }
 
 fn heading<'a>(glyph: Option<char>, label: &'a str) -> Row<'a, Message> {

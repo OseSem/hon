@@ -593,6 +593,9 @@ pub fn set_glass(on: bool) {
 /// How much of the sidebar's color sits over the glass.
 const GLASS_TINT: f32 = 0.2;
 
+/// How much of the page's color sits over the glass.
+const PAGE_TINT: f32 = 0.2;
+
 /// The top bar's buttons: on glass, a faint pill like Finder's toolbar items.
 pub fn bar_icon(theme: &Theme, status: button::Status) -> button::Style {
     let style = round_icon(false)(theme, status);
@@ -606,9 +609,14 @@ pub fn bar_icon(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-pub fn opaque(_: &Theme) -> container::Style {
+/// The page's color: over glass, a tint of it, so the glass shows through the whole window.
+fn page_alpha() -> f32 {
+    if glass() { PAGE_TINT } else { 1.0 }
+}
+
+pub fn page(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(colors().bg.into()),
+        background: Some(alpha(colors().bg, page_alpha()).into()),
         ..container::Style::default()
     }
 }
@@ -651,6 +659,18 @@ pub fn fade_down(_: &Theme) -> container::Style {
         .add_stop(0.45, alpha(colors().bg, 0.55))
         .add_stop(0.85, alpha(colors().bg, 0.94))
         .add_stop(1.0, colors().bg);
+    container::Style {
+        background: Some(Background::Gradient(Gradient::Linear(gradient))),
+        ..container::Style::default()
+    }
+}
+
+/// Under faded artwork over glass: solid at the top, clear at the bottom, so the
+/// artwork's solid edge melts into the page's tint.
+pub fn fade_out(_: &Theme) -> container::Style {
+    let gradient = gradient::Linear::new(std::f32::consts::PI)
+        .add_stop(0.0, colors().bg)
+        .add_stop(1.0, alpha(colors().bg, 0.0));
     container::Style {
         background: Some(Background::Gradient(Gradient::Linear(gradient))),
         ..container::Style::default()
