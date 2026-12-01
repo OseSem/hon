@@ -38,7 +38,7 @@ pub fn view<'a>(app: &'a App, w: &'a Welcome) -> Element<'a, Message> {
     )
 }
 
-/// The welcome fills the window, opaque even over glass, its content centered.
+/// The welcome fills the window, its content centered.
 fn framed(content: Element<'_, Message>) -> Element<'_, Message> {
     container(content)
         .center(Length::Fill)
@@ -48,7 +48,7 @@ fn framed(content: Element<'_, Message>) -> Element<'_, Message> {
             bottom: 32.0,
             left: 32.0,
         })
-        .style(theme::opaque)
+        .style(theme::page)
         .into()
 }
 
