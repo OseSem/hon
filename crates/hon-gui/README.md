@@ -119,7 +119,8 @@ Settings → Appearance has hon's own looks (near-black, Finder's graphite and l
 follow your desktop's theme instead: Omarchy, KDE Plasma, pywal, a base16 scheme, the
 system accent colour, or a `theme.toml` from matugen, wallust or Stylix. See
 [contrib/themes](../../contrib/themes/README.md). When the theme file changes, hon changes
-with it. On macOS the sidebar can use Liquid Glass, or a frosted blur before macOS 26.
+with it. On macOS the whole window can sit on Liquid Glass, or a frosted blur before
+macOS 26. The pages you read stay solid.
 
 ## AniList
 
