@@ -17,7 +17,7 @@ jobs:
     # Waits for approval by the environment's required reviewer.
     environment: release
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Set version and checksums
