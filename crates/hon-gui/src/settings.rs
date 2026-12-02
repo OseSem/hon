@@ -91,6 +91,8 @@ pub struct Settings {
     pub zones: Zones,
     /// Swap what the left and right zones do.
     pub invert_zones: bool,
+    /// A click where the layout shows the bars hides or shows them; off, it does nothing.
+    pub click_bars: bool,
     /// How G shows the magnifying glass.
     pub magnifier: Magnifier,
     /// Show the page number over the page while the bars are hidden.
@@ -122,6 +124,7 @@ impl Default for Settings {
             zones: Zones::Edges,
             magnifier: Magnifier::Toggle,
             invert_zones: false,
+            click_bars: true,
             page_number: true,
             brightness: 1.0,
             warmth: 0.0,

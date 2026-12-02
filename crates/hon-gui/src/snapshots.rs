@@ -314,6 +314,34 @@ fn reader_panel() {
     assert!(!reading(&h), "back to the chapters");
 }
 
+/// With "Hide and show the bars" off, a click on the page leaves the bars as they are, and
+/// the panel's key says those parts do nothing. Opens the first library series from its
+/// source, so it needs the network.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn clicks_can_leave_the_bars() {
+    use crate::reader::{Msg as R, Setting};
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let id = h.app.library_entries()[0].series.id;
+    h.send(Message::OpenEntry { id, read: true });
+    let tab = h.app.tab().unwrap().id;
+    let hidden = |h: &Harness| {
+        let reader = h.app.tab().unwrap().reader.as_ref().unwrap();
+        reader.immersive()
+    };
+    h.send(Message::Reader(tab, R::Set(Setting::ClickBars(false))));
+    h.send(Message::Reader(tab, R::Click));
+    assert!(!hidden(&h), "the bars stay with clicks set to leave them");
+    h.send(Message::Reader(tab, R::TogglePanel));
+    h.shot("reader-panel-clicks-leave-bars");
+    h.send(Message::Reader(tab, R::Set(Setting::ClickBars(true))));
+    h.send(Message::Reader(tab, R::Click));
+    assert!(hidden(&h), "a click hides the bars again once it's back on");
+}
+
 /// Two pages side by side, which should meet in the middle.
 #[test]
 #[ignore = "needs HON_HOME and HON_SNAPSHOTS"]

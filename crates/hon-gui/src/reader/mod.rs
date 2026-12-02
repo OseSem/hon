@@ -111,6 +111,7 @@ pub enum Setting {
     Gaps(bool),
     Zones(Zones),
     InvertZones(bool),
+    ClickBars(bool),
     Magnifier(Magnifier),
     PageNumber(bool),
     Brightness(f32),
@@ -652,6 +653,7 @@ impl Reader {
             }
             Setting::Zones(zones) => s.zones = zones,
             Setting::InvertZones(on) => s.invert_zones = on,
+            Setting::ClickBars(on) => s.click_bars = on,
             Setting::Magnifier(m) => {
                 s.magnifier = m;
                 self.magnifier = false;
@@ -694,6 +696,7 @@ impl Reader {
         }
         let step = self.body().1 * 0.85;
         match (self.click_action(), self.mode()) {
+            (Some(Action::Bars) | None, _) if !self.settings.click_bars => (Task::none(), None),
             (Some(Action::Bars) | None, _) => self.update(Msg::ToggleBars, ctx, rt),
             (Some(Action::Back), Mode::Pages) => self.turn(-1, ctx, rt),
             (Some(Action::Forward), Mode::Pages) => self.turn(1, ctx, rt),
