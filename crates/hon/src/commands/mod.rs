@@ -131,6 +131,15 @@ pub(crate) fn distinct_failures(failures: &[(SourceId, String)]) -> Vec<String> 
     lines
 }
 
+/// Whether chapter `n` is downloaded in `fmt`, or in any format with `any_format`.
+fn on_disk(dl: &Path, folder: &str, n: ChapterNo, (fmt, any_format): (Format, bool)) -> bool {
+    if any_format {
+        existing_download(dl, folder, n, fmt).is_some()
+    } else {
+        chapter_path(dl, folder, n, fmt).exists()
+    }
+}
+
 /// The installed source `slug` names, ignoring case.
 pub fn resolve_source(ctx: &Ctx, slug: &str) -> anyhow::Result<SourceId> {
     let ids: Vec<SourceId> = ctx.sources.iter().map(|s| s.id()).collect();
@@ -252,9 +261,12 @@ async fn download_to(
     // Files go under the series' first title, whichever source titles it today.
     let folder = ctx.db.series(&group.keys, &group.title)?.title;
     let fmt = format.unwrap_or(ctx.config.format);
+    // `--format` asks for that format; otherwise a chapter on disk in any format will do.
+    let any_format = format.is_none();
     let chapters: Vec<&ChapterRef> = summary.chapters.iter().filter(in_range).collect();
     let live = term.live;
-    let mut failed = fetch_chapters(ctx, &folder, &on, &chapters, fmt, live, out).await?;
+    let mut failed =
+        fetch_chapters(ctx, &folder, &on, &chapters, (fmt, any_format), live, out).await?;
 
     let dl = &ctx.config.download_dir;
     let mut wanted: Vec<ChapterNo> = group
@@ -262,7 +274,7 @@ async fn download_to(
         .iter()
         .flat_map(|s| s.chapters.iter().filter(in_range))
         .map(|c| c.number)
-        .filter(|&n| existing_download(dl, &folder, n, fmt).is_none())
+        .filter(|&n| !on_disk(dl, &folder, n, (fmt, any_format)))
         .collect();
     wanted.sort();
     wanted.dedup();
@@ -304,7 +316,16 @@ async fn download_to(
             other_id.name()
         );
         if ask(&question)? {
-            failed += fetch_chapters(ctx, &folder, other_id, &chapters, fmt, live, out).await?;
+            failed += fetch_chapters(
+                ctx,
+                &folder,
+                other_id,
+                &chapters,
+                (fmt, any_format),
+                live,
+                out,
+            )
+            .await?;
         }
     }
 
@@ -744,7 +765,7 @@ async fn fetch_missing(
         .copied()
         .filter(|c| existing_download(dl, folder, c.number, fmt).is_none())
         .collect();
-    fetch_chapters(ctx, folder, source, &missing, fmt, false, out).await
+    fetch_chapters(ctx, folder, source, &missing, (fmt, true), false, out).await
 }
 
 /// Who asks which AniList entry a series is, before `hon read` picks where to resume.
@@ -909,7 +930,7 @@ async fn fetch_chapters(
     folder: &str,
     source: &SourceId,
     chapters: &[&ChapterRef],
-    fmt: Format,
+    (fmt, any_format): (Format, bool),
     live: bool,
     out: &mut impl Write,
 ) -> anyhow::Result<usize> {
@@ -921,7 +942,7 @@ async fn fetch_chapters(
     let dl = &ctx.config.download_dir;
     let mut failed = 0;
     for ch in chapters {
-        if existing_download(dl, folder, ch.number, fmt).is_some() {
+        if on_disk(dl, folder, ch.number, (fmt, any_format)) {
             writeln!(out, "Ch {} already downloaded", ch.number)?;
             continue;
         }
@@ -1331,6 +1352,45 @@ pub(crate) mod tests {
             .unwrap()
             .id;
         assert!(ctx.db.progress(series).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_format_downloads_a_chapter_held_in_another() {
+        let mk = Arc::new(Fake::new(beta(), &["Solo Leveling"], nums(1, 1)));
+        let (_dir, ctx) = ctx(vec![mk.clone()]);
+        let range = parse_range("1").unwrap();
+        let (dl, n) = (ctx.config.download_dir.clone(), no("1"));
+        let pdf = chapter_path(&dl, "Solo Leveling", n, Format::Pdf);
+        std::fs::create_dir_all(pdf.parent().unwrap()).unwrap();
+        std::fs::write(&pdf, b"%PDF").unwrap();
+
+        let mut out = Vec::new();
+        download_to(
+            &ctx,
+            "solo leveling",
+            &range,
+            None,
+            None,
+            Interaction::default(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "Ch 1 already downloaded\n");
+
+        let mut out = Vec::new();
+        download_to(
+            &ctx,
+            "solo leveling",
+            &range,
+            None,
+            Some(Format::Cbz),
+            Interaction::default(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(chapter_path(&dl, "Solo Leveling", n, Format::Cbz).is_file());
     }
 
     #[tokio::test]
