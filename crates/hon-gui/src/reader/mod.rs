@@ -1119,8 +1119,8 @@ mod tests {
         };
         // Listing, so no slots yet: a late thumbnail for page 5 used to index past them.
         for g in [old.generation, new.generation] {
-            new.update(Msg::Thumb(g, 5, Err("x".into())), &ctx, rt.handle());
-            new.update(Msg::Decoded(g, 5, Err("x".into())), &ctx, rt.handle());
+            let _ = new.update(Msg::Thumb(g, 5, Err("x".into())), &ctx, rt.handle());
+            let _ = new.update(Msg::Decoded(g, 5, Err("x".into())), &ctx, rt.handle());
         }
         assert!(matches!(new.load, Load::Listing));
     }
