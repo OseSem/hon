@@ -280,19 +280,27 @@ impl Store {
         &self.path
     }
 
-    /// The saved preferences; the defaults when there are none or they don't parse.
+    /// The saved preferences; the defaults when there are none or they don't parse. A file
+    /// that doesn't parse is moved to `gui.json.bak` first, so the next save can't erase
+    /// the bookmarks and tabs in it.
     pub fn load(&self) -> Prefs {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        let Ok(bytes) = std::fs::read(&self.path) else {
+            return Prefs::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            let _ = std::fs::rename(&self.path, self.path.with_extension("json.bak"));
+            Prefs::default()
+        })
     }
 
+    /// Written beside and renamed over, so a crash mid-write leaves the old file whole.
     pub fn save(&self, prefs: &Prefs) -> anyhow::Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&self.path, serde_json::to_vec_pretty(prefs)?)?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(prefs)?)?;
+        std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 }
@@ -353,6 +361,19 @@ mod tests {
             0,
             "a first start shows the welcome"
         );
+    }
+
+    #[test]
+    fn unreadable_prefs_are_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        std::fs::write(store.path(), b"{\"bookmarks\": tru").unwrap();
+        assert_eq!(store.load(), Prefs::default());
+        let kept = std::fs::read(dir.path().join("gui.json.bak")).unwrap();
+        assert_eq!(kept, b"{\"bookmarks\": tru");
+        store.save(&Prefs::default()).unwrap();
+        assert!(dir.path().join("gui.json.bak").exists());
+        assert!(!dir.path().join("gui.json.tmp").exists());
     }
 
     #[test]
