@@ -10,6 +10,7 @@ mod zones;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use futures::{SinkExt, StreamExt};
@@ -346,7 +347,10 @@ impl Reader {
     }
 
     fn list(&mut self, rt: &Handle) -> Task<Msg> {
-        self.generation += 1;
+        // Unique across readers: a reader replaced in the same tab gets the same messages
+        // as the old one's late results, which must not land in this one's pages.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.generation = NEXT.fetch_add(1, Ordering::Relaxed);
         self.load = Load::Listing;
         self.slots.clear();
         self.strip = Strip::new(0, self.page_width());
@@ -377,8 +381,9 @@ impl Reader {
     pub fn update(&mut self, msg: Msg, ctx: &Ctx, rt: &Handle) -> (Task<Msg>, Option<String>) {
         let note = |r: anyhow::Result<()>| r.err().map(|e| format!("{e:#}"));
         match msg {
-            Msg::Listed(g, _) | Msg::Fetched(g, ..) | Msg::Decoded(g, ..) | Msg::Thumb(g, ..)
-                if g != self.generation =>
+            Msg::Listed(g, _) if g != self.generation => (Task::none(), None),
+            Msg::Fetched(g, i, _) | Msg::Decoded(g, i, _) | Msg::Thumb(g, i, _)
+                if g != self.generation || i >= self.slots.len() =>
             {
                 (Task::none(), None)
             }
@@ -1057,4 +1062,66 @@ fn page_size(bytes: &[u8]) -> Result<(u32, u32), String> {
         .map_err(|e| e.to_string())?
         .into_dimensions()
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use hon_core::db::Db;
+    use hon_core::local::LocalSource;
+
+    use super::*;
+
+    #[test]
+    fn a_replaced_readers_late_results_are_dropped() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let source: Arc<dyn Source> = Arc::new(LocalSource::new(Vec::new()));
+        let open = || {
+            let opening = Opening {
+                series: Series {
+                    id: 1,
+                    title: "T".into(),
+                },
+                chapters: vec![ChapterRef {
+                    source: source.id(),
+                    id: "c".into(),
+                    number: hon_core::model::ChapterNo::parse("1").unwrap(),
+                    title: None,
+                    published: None,
+                }],
+                source: source.clone(),
+                index: 0,
+                page: 0,
+                window: (800.0, 600.0),
+                settings: Settings::default(),
+                cover_color: None,
+                bookmarks: Vec::new(),
+                saved_pages: PathBuf::new(),
+            };
+            Reader::open(rt.handle(), opening).0
+        };
+        let old = open();
+        let mut new = open();
+        assert_ne!(old.generation, new.generation);
+
+        let ctx = Ctx {
+            sources: Vec::new(),
+            db: Db::open_in_memory().unwrap(),
+            config: hon::config::Config {
+                format: Default::default(),
+                viewer: None,
+                reader: Default::default(),
+                download_dir: PathBuf::new(),
+                library: Vec::new(),
+                opencomic: None,
+                suggestions: false,
+            },
+            tracking: None,
+        };
+        // Listing, so no slots yet: a late thumbnail for page 5 used to index past them.
+        for g in [old.generation, new.generation] {
+            new.update(Msg::Thumb(g, 5, Err("x".into())), &ctx, rt.handle());
+            new.update(Msg::Decoded(g, 5, Err("x".into())), &ctx, rt.handle());
+        }
+        assert!(matches!(new.load, Load::Listing));
+    }
 }
