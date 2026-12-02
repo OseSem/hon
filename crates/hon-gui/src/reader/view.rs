@@ -44,10 +44,14 @@ impl Reader {
         if self.panel {
             middle = middle.push(self.settings_panel());
         }
-        if !self.bars {
-            return column![self.progress_line(), middle].into();
-        }
-        column![self.bar(), self.progress_line(), middle, self.bottom()].into()
+        // The same four children with the bars hidden, so `middle` keeps its place and
+        // iced keeps the strip's scroll position instead of starting it over at the top.
+        let (bar, bottom): (Element<'_, Msg>, Element<'_, Msg>) = if self.bars {
+            (self.bar(), self.bottom())
+        } else {
+            (space().into(), space().into())
+        };
+        column![bar, self.progress_line(), middle, bottom].into()
     }
 
     /// The pages, what's drawn over them, and the mouse handling for both.
