@@ -80,7 +80,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
     (TAB_PICK, "Show the library, or a tab"),
     ("Ctrl+Tab", "Next tab"),
     ("?", "These shortcuts"),
-    ("Esc", "Back"),
+    ("Esc, mouse back", "Back"),
+    ("Mouse forward", "Forward again, after Back"),
 ];
 
 pub fn failed_to_start(error: &str) -> Element<'_, Message> {

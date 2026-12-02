@@ -40,7 +40,7 @@ use hon_core::sources::Source;
 use hon_core::track::library::{first_status, missing_from_list, take_in_list};
 use hon_core::track::{ANILIST, Listed, Match, local_number};
 use iced::keyboard::{self, Key, key::Named};
-use iced::{Element, Size, Subscription, Task, Theme, window};
+use iced::{Element, Size, Subscription, Task, Theme, mouse, window};
 use tokio::runtime::Handle;
 
 use crate::covers::{Cover, Covers, Trend};
@@ -436,6 +436,10 @@ pub enum Message {
     ToggleRead(ChapterNo),
     SortChapters,
     Back,
+    /// The mouse's back button: what Esc does.
+    MouseBack,
+    /// The mouse's forward button: goes again where Back left.
+    Forward,
     /// A message for the reader in the tab with this id.
     Reader(u64, reader::Msg),
     /// Shows a tab by its index; `None` shows the library screens.
@@ -484,6 +488,26 @@ pub enum Message {
     Pulled(i64, i64, Result<u32, Option<String>>),
 }
 
+impl Message {
+    /// Goes somewhere, which forgets where Forward would go.
+    fn navigates(&self) -> bool {
+        matches!(
+            self,
+            Message::Nav(_)
+                | Message::OpenResult(_)
+                | Message::OpenEntry { .. }
+                | Message::OpenLocal(_)
+                | Message::OpenPath(..)
+                | Message::Launched(_)
+                | Message::SearchFor(_)
+                | Message::Read(..)
+                | Message::Continue
+                | Message::SelectTab(_)
+                | Message::CloseTab(_)
+        )
+    }
+}
+
 pub struct App {
     rt: Handle,
     ctx: Result<Rc<Ctx>, String>,
@@ -525,6 +549,8 @@ pub struct App {
     settings_pane: views::Pane,
     /// Showing the keyboard shortcuts.
     help: bool,
+    /// Where Back left, the latest last, for Forward. Going anywhere else forgets it.
+    ahead: Vec<Ahead>,
     /// The series page lists unread chapters only.
     unread_only: bool,
     /// Every series read, most recently first, in the library or not.
@@ -552,6 +578,15 @@ pub struct App {
     /// The chapter `read_first` opens, instead of where reading left off.
     read_at: Option<ChapterNo>,
     newest_first: bool,
+}
+
+/// A place Back left, and what Forward needs to go there again.
+enum Ahead {
+    Screen(Screen),
+    /// A series page, as it was.
+    Series(Box<SeriesView>),
+    /// The reader of the series with this id, closed in this chapter.
+    Reader(i64, ChapterNo),
 }
 
 /// An open series, and its reader while reading.
@@ -837,6 +872,7 @@ impl App {
             screen: Screen::Home,
             settings_pane: views::Pane::default(),
             help: false,
+            ahead: Vec::new(),
             unread_only: false,
             library: Vec::new(),
             saved: Vec::new(),
@@ -969,6 +1005,12 @@ impl App {
         subs.push(iced::event::listen_with(|event, _, _| match event {
             iced::Event::Window(window::Event::FileDropped(path)) => {
                 Some(Message::OpenPath(path, None))
+            }
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => {
+                Some(Message::MouseBack)
+            }
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => {
+                Some(Message::Forward)
             }
             _ => None,
         }));
@@ -1288,6 +1330,9 @@ impl App {
             Ok(ctx) => ctx.clone(),
             Err(_) => return Task::none(),
         };
+        if message.navigates() {
+            self.ahead.clear();
+        }
         match message {
             Message::Nav(screen) => {
                 self.leave();
@@ -1718,6 +1763,8 @@ impl App {
                 Task::none()
             }
             Message::Back => self.back(),
+            Message::MouseBack => self.mouse_back(),
+            Message::Forward => self.forward(&ctx),
             // The reader's back arrow closes it, full screen or not.
             Message::Reader(_, reader::Msg::Close) => {
                 let full = self
@@ -2756,9 +2803,11 @@ impl App {
         let Some(tab) = self.tab_mut() else {
             return;
         };
-        if tab.reader.take().is_none() {
+        let Some(reader) = tab.reader.take() else {
             return;
-        }
+        };
+        let closed = Ahead::Reader(tab.series.series.id, reader.chapter().number);
+        self.ahead.push(closed);
         // Back to its chapters: a series page now, so no longer a tab.
         if self.prefs.tabs {
             self.drop_browsing(self.active);
@@ -2796,14 +2845,73 @@ impl App {
                     .map(Message::ReaderEscape);
             }
         }
-        if self.active.is_some() {
+        if let Some(i) = self.active {
+            // Not reading, or it'd have stopped above: a series page, which leaving closes.
+            let tab = self.tabs.remove(i);
+            self.active = None;
             self.leave();
+            self.ahead.push(Ahead::Series(Box::new(tab.series)));
             return self.refresh_library();
         }
         if self.screen != Screen::Home {
-            return self.update(Message::Nav(Screen::Home));
+            let mut ahead = std::mem::take(&mut self.ahead);
+            ahead.push(Ahead::Screen(self.screen));
+            let task = self.update(Message::Nav(Screen::Home));
+            self.ahead = ahead;
+            return task;
         }
         Task::none()
+    }
+
+    /// What Esc does, without a key: the welcome's step back, "Not now" to the AniList
+    /// question, then Back.
+    fn mouse_back(&mut self) -> Task<Message> {
+        if self.welcome.is_some() {
+            return self.update(Message::Welcome(welcome::Msg::Back));
+        }
+        if let Some(task) = self.picking_key(&Key::Named(Named::Escape)) {
+            return task;
+        }
+        self.back()
+    }
+
+    /// Goes again where Back last left, while nothing else was gone to since.
+    fn forward(&mut self, ctx: &Ctx) -> Task<Message> {
+        if self.welcome.is_some() || self.help {
+            return Task::none();
+        }
+        let Some(next) = self.ahead.pop() else {
+            return Task::none();
+        };
+        // Going there clears what's ahead, as going anywhere does; the rest stays ahead.
+        let rest = std::mem::take(&mut self.ahead);
+        let task = match next {
+            Ahead::Screen(screen) => self.update(Message::Nav(screen)),
+            Ahead::Series(mut view) => {
+                match ctx.db.progress(view.series.id) {
+                    Ok(progress) => view.progress = progress,
+                    Err(e) => self.notes.push(format!("{e:#}")),
+                }
+                let title = view.series.title.clone();
+                self.show(*view);
+                self.want_banner(&title)
+            }
+            Ahead::Reader(id, n) => {
+                let at = self
+                    .tab()
+                    .filter(|t| t.series.series.id == id && t.reader.is_none());
+                let Some(view) = at.map(|t| &t.series) else {
+                    return Task::none();
+                };
+                let Some(index) = view.chapters().iter().position(|c| c.number == n) else {
+                    return Task::none();
+                };
+                let page = view.progress.get(&n).and_then(|p| p.last_page);
+                self.update(Message::Read(index, page.unwrap_or(0)))
+            }
+        };
+        self.ahead = rest;
+        task
     }
 
     /// Keys while the AniList popup is open: ← → move between the matches, Enter picks one,
@@ -3321,6 +3429,78 @@ mod tests {
             text: None,
             repeat: false,
         }
+    }
+
+    /// The mouse's forward button goes again where back left: the screen, the series page,
+    /// and the reader at its chapter; going anywhere else forgets it.
+    #[test]
+    fn forward_goes_again_where_back_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(dir.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let config = Config::load(&paths).unwrap();
+        let db = Db::open(&paths.db_file).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = Rc::new(Ctx {
+            sources: Vec::new(),
+            db,
+            config: config.clone(),
+            tracking: None,
+        });
+        let data = dir.path().to_path_buf();
+        let started = Started {
+            latest: Rc::new(RefCell::new(ctx.clone())),
+            ctx: ctx.clone(),
+            sources: Vec::new(),
+            sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
+            covers: Covers::new(data.join("covers")),
+            settings: settings::Store::new(&data),
+            paths,
+            local: Arc::new(LocalSource::new(config.local_roots())),
+            config,
+        };
+        let mut h = crate::snapshots::Harness::from(started, rt);
+        h.app.welcome = None;
+
+        h.send(Message::Nav(Screen::History));
+        let view = open_series(&ctx.db, group(&["title"]), Path::new("/nowhere")).unwrap();
+        let id = view.series.id;
+        h.app.show(view);
+        h.send(Message::Known(id, false, Some(Box::new(group(&["title"])))));
+        h.send(Message::Read(1, 0));
+        let two = ChapterNo::parse("2").unwrap();
+        let reading = |h: &crate::snapshots::Harness| h.app.reader().map(|r| r.chapter().number);
+        assert_eq!(reading(&h), Some(two));
+
+        // Back: the reader closes, then the series page, then the screen goes home.
+        h.send(Message::ReaderEscape(window::Mode::Windowed));
+        assert_eq!(reading(&h), None);
+        h.send(Message::MouseBack);
+        assert!(h.app.tab().is_none(), "the series page closed");
+        h.send(Message::MouseBack);
+        assert_eq!(h.app.screen, Screen::Home);
+
+        // Forward: each again, in turn.
+        h.send(Message::Forward);
+        assert_eq!(h.app.screen, Screen::History);
+        h.send(Message::Forward);
+        assert_eq!(h.app.tab().map(|t| t.series.series.id), Some(id));
+        h.send(Message::Forward);
+        assert_eq!(
+            reading(&h),
+            Some(two),
+            "the reader, in the chapter it closed in"
+        );
+        h.send(Message::Forward);
+        assert_eq!(reading(&h), Some(two), "nothing further ahead");
+
+        // Going somewhere else after Back leaves nothing ahead.
+        h.send(Message::ReaderEscape(window::Mode::Windowed));
+        h.send(Message::MouseBack);
+        h.send(Message::Nav(Screen::Discover));
+        h.send(Message::Forward);
+        assert_eq!(h.app.screen, Screen::Discover);
+        assert!(h.app.tab().is_none());
     }
 
     /// Starting while logged in takes the AniList list into the library and puts the
