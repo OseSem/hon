@@ -1095,7 +1095,7 @@ impl App {
         let mut tasks = Vec::new();
         for (title, series) in titles {
             let key = cover_key(title);
-            if self.names.get(&key).is_some_and(Option::is_some) {
+            if self.names.contains_key(&key) {
                 continue;
             }
             self.names.insert(key.clone(), None);
@@ -1623,7 +1623,11 @@ impl App {
             Message::CoverLoaded(key, cover) => {
                 let found = cover.image.is_some();
                 let own = matches!(self.cover_cache.get(&key), Some(Some(c)) if c.own);
-                if !own || cover.own {
+                let empty = !found && cover.info == covers::Info::default();
+                if empty {
+                    // A network error looks like this too: ask again next time it's wanted.
+                    self.cover_cache.remove(&key);
+                } else if !own || cover.own {
                     self.cover_cache.insert(key, Some(*cover));
                 }
                 // A series on disk that AniList had no cover for has its own.
@@ -1638,6 +1642,11 @@ impl App {
                 }
             }
             Message::NamesLoaded(key, names) => {
+                // None may be an error: the next search asks again.
+                if names.is_none() {
+                    self.names.remove(&key);
+                    return Task::none();
+                }
                 self.names.insert(key, names);
                 self.join_results();
                 Task::none()
