@@ -134,7 +134,7 @@ jobs:
           Add-Content $env:GITHUB_PATH 'C:\Program Files\NASM'
         shell: "pwsh"
       - name: "Install cargo-zigbuild"
-        if: "runner.os == 'Linux'"
+        if: "runner.os == 'Linux' && contains(join(matrix.targets, ','), 'musl')"
         run: |
           if ! command -v pip3 > /dev/null 2>&1; then
             sudo apt-get update

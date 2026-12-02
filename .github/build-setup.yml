@@ -10,7 +10,7 @@
 # library, which Luau needs. Installed here, pinned, so the build doesn't depend on whether
 # the runner's pip3 allows dist's own unpinned system-wide `pip3 install cargo-zigbuild`.
 - name: Install cargo-zigbuild
-  if: runner.os == 'Linux'
+  if: runner.os == 'Linux' && contains(join(matrix.targets, ','), 'musl')
   shell: bash
   run: |
     if ! command -v pip3 > /dev/null 2>&1; then
