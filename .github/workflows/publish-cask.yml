@@ -1,4 +1,4 @@
-# Called by release.yml (dist `publish-jobs`) after the GitHub Release exists.
+# Called by release.yml (dist `post-announce-jobs`) after the other publish jobs.
 # Pushes packaging/homebrew/hon-gui.rb, with this release's version and checksum, to the tap.
 name: Publish the hon-gui cask
 
@@ -11,6 +11,8 @@ on:
 
 jobs:
   publish:
+    # dist doesn't skip post-announce jobs for prereleases, and the cask is for stable ones.
+    if: ${{ !fromJson(inputs.plan).announcement_is_prerelease }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

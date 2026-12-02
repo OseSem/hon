@@ -14,7 +14,7 @@ jobs:
     # Off until the repo variable AUR_ENABLED is "true" (needs the AUR_SSH_PRIVATE_KEY secret).
     if: ${{ vars.AUR_ENABLED == 'true' }}
     runs-on: ubuntu-latest
-    # Waits for approval by the environment's required reviewer.
+    # The environment holds the job's secrets.
     environment: release
     steps:
       - uses: actions/checkout@v7

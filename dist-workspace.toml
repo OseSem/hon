@@ -12,7 +12,9 @@ installers = ["shell", "powershell", "homebrew"]
 # A GitHub repo to push Homebrew formulas to
 tap = "OseSem/homebrew-tap"
 # Publish jobs to run in CI
-publish-jobs = ["homebrew", "./publish-crates", "./publish-aur", "./publish-cask"]
+publish-jobs = ["homebrew", "./publish-crates", "./publish-aur"]
+# After the formula job, so the two don't push to the tap at the same time
+post-announce-jobs = ["./publish-cask"]
 # Builds hon.app for macOS (dist only makes bare binaries)
 local-artifacts-jobs = ["./build-macos-app"]
 # Target platforms to build apps for (Rust target-triple syntax)

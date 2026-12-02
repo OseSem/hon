@@ -11,7 +11,7 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    # Waits for approval by the environment's required reviewer.
+    # The environment holds the job's secrets.
     environment: release
     steps:
       - uses: actions/checkout@v7
