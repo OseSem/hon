@@ -38,6 +38,10 @@ cargo install --locked --path crates/hon-gui
 That puts `hon-gui` on your `PATH`. A plain `cargo build` at the top of the repo skips it.
 So far it has only been run on macOS. Linux and Windows builds haven't been tried.
 
+On macOS, [packaging/macos/bundle.sh](../../packaging/macos/bundle.sh) builds hon-gui and
+puts it in `~/Applications` as `hon.app`, so Spotlight, Launchpad and the Dock start it. Pass
+a folder to put it somewhere else, such as `/Applications`. Run it again to update.
+
 The first start walks you through a look, how you read, your comic folders and a source
 repo, one step at a time. `hon-gui --welcome` or Settings → About → Run setup shows it again.
 
@@ -112,6 +116,9 @@ set. Check a type with `xdg-mime query default application/vnd.comicbook+zip`. T
 your reader, set it again, for example
 `xdg-mime default YACReader.desktop application/vnd.comicbook+zip`. Put `hon-gui.desktop`
 there instead to make hon the default on purpose.
+
+On macOS, `hon.app` isn't in Finder's "Open with" yet, because hon-gui doesn't read the
+files Finder hands an app. Drop them on the window instead.
 
 ## Looks
 
