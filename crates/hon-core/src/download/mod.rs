@@ -264,13 +264,15 @@ pub async fn fetch_pages(
     let total = pages.len();
     let done = AtomicUsize::new(0);
     let (done, on_progress) = (&done, &on_progress);
-    futures::stream::iter(pages.iter().enumerate())
+    // Owned pages, so the future is `Send` for a spawned task: a closure taking `&PageRef`
+    // isn't general enough for that.
+    futures::stream::iter(pages.into_iter().enumerate())
         .map(|(i, page)| async move {
-            let bytes = match source.fetch_page(page).await {
+            let bytes = match source.fetch_page(&page).await {
                 Ok(bytes) => bytes,
                 Err(first) => {
                     tokio::time::sleep(RETRY_DELAY).await;
-                    source.fetch_page(page).await.with_context(|| {
+                    source.fetch_page(&page).await.with_context(|| {
                         format!(
                             "downloading page {} of {total} ({}); first attempt: {first:#}",
                             i + 1,
@@ -317,6 +319,16 @@ fn part_path(dest: &Path) -> PathBuf {
     let mut name = dest.file_name().map(OsString::from).unwrap_or_default();
     name.push(".part");
     dest.with_file_name(name)
+}
+
+/// Deletes a downloaded chapter: its file, or its folder of images.
+pub fn delete_chapter(path: &Path) -> anyhow::Result<()> {
+    if path.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+    .with_context(|| format!("deleting {}", path.display()))
 }
 
 fn remove_path(path: &Path) {

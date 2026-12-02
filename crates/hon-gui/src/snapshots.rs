@@ -12,7 +12,7 @@ use futures::StreamExt;
 use iced::{Size, Task};
 use iced_test::runtime::Action;
 
-use crate::{App, Launch, Message, Screen, Shelf, start};
+use crate::{App, Launch, Message, Screen, Shelf, start, views};
 
 /// The palette is one global, so two harnesses at once would draw in each other's colours.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -78,6 +78,22 @@ impl Harness {
             while let Some(action) = self.rt.block_on(stream.next()) {
                 if let Action::Output(message) = action {
                     queue.push(self.app.update(message));
+                }
+            }
+        }
+    }
+
+    /// As `run`, calling `watch` after each message the app takes, to look at it midway.
+    pub fn run_watching(&mut self, task: Task<Message>, mut watch: impl FnMut(&mut Harness)) {
+        let mut queue = vec![task];
+        while let Some(task) = queue.pop() {
+            let Some(mut stream) = iced_test::runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = self.rt.block_on(stream.next()) {
+                if let Action::Output(message) = action {
+                    queue.push(self.app.update(message));
+                    watch(self);
                 }
             }
         }
@@ -843,4 +859,109 @@ fn continuous() {
     h.send(Message::Reader(tab, R::TogglePanel));
     h.shot("continuous-panel");
     h.send(Message::CloseTab(h.app.active().unwrap()));
+}
+
+/// Looks for new chapters of the library's series. Run it twice, taking the newest
+/// chapters out of `series_chapter` in between, to see chapters turn up as new.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn updates() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    h.send(Message::CheckUpdates);
+    assert!(h.app.checking.is_none(), "every series answered");
+    eprintln!(
+        "new chapters: {}, unread: {:?}, unseen: {}",
+        h.app.updates.len(),
+        h.app.unread,
+        h.app.unseen
+    );
+    h.shot("updates-sidebar");
+    h.send(Message::Nav(Screen::Updates));
+    assert_eq!(h.app.unseen, 0, "seen once shown");
+    h.shot("updates");
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.shot("library-unread");
+}
+
+/// Downloads three chapters of a library series from its source, shooting the series page
+/// and the Downloads screen midway, then deletes one.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn downloads() {
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let saved: Vec<i64> = h.app.saved_series().iter().map(|s| s.id).collect();
+    let id = saved
+        .into_iter()
+        .find(|&id| {
+            h.send(Message::OpenEntry { id, read: false });
+            h.app
+                .series()
+                .is_some_and(|v| v.to_download(views::Batch::Next(3)).len() == 3)
+        })
+        .expect("a library series with three chapters to download");
+    let view = h.app.series().unwrap();
+    let title = view.series.title.clone();
+    let wanted: Vec<_> = view
+        .to_download(views::Batch::Next(3))
+        .iter()
+        .map(|c| c.number)
+        .collect();
+    eprintln!("downloading {title} chapters {wanted:?}");
+    // Oldest first and unread only, so the chapters downloading are at the top.
+    if h.app.newest_first() {
+        h.send(Message::SortChapters);
+    }
+    h.send(Message::UnreadOnly(true));
+    h.shot("series-before-download");
+
+    let task = h.app.update(Message::DownloadMany(views::Batch::Next(3)));
+    let (mut series_shot, mut queue_shot) = (false, false);
+    h.run_watching(task, |h| {
+        let Some(r) = &h.app.downloads.running else {
+            return;
+        };
+        let half = r.total > 0 && r.done * 2 >= r.total;
+        if half && !series_shot && h.app.series().is_some() {
+            series_shot = true;
+            h.shot("series-downloading");
+        } else if half && series_shot && !queue_shot && h.app.downloads.waiting.is_empty() {
+            queue_shot = true;
+            h.send(Message::Nav(Screen::Downloads));
+            h.shot("downloads-screen");
+        }
+    });
+    assert!(series_shot && queue_shot, "shot midway");
+    assert_eq!(h.app.downloads.pending(), 0);
+    assert!(
+        h.app.downloads.failed.is_empty(),
+        "{:?}",
+        h.app.downloads.failed
+    );
+    let dir = h.app.config().unwrap().download_dir.clone();
+    let on_disk = hon_core::download::downloaded(&dir, &title);
+    let numbers: Vec<_> = on_disk.iter().map(|(n, _)| *n).collect();
+    assert_eq!(numbers, wanted, "the three chapters are on disk");
+    for (n, path) in &on_disk {
+        let pages = hon_core::download::read_chapter(path).unwrap();
+        eprintln!("chapter {n}: {} pages in {}", pages.len(), path.display());
+    }
+
+    h.send(Message::OpenEntry { id, read: false });
+    h.shot("series-downloaded");
+    h.send(Message::DeleteDownload(wanted[0]));
+    let left = hon_core::download::downloaded(&dir, &title);
+    assert_eq!(left.len(), 2, "one deleted");
+    assert!(!h.app.series().unwrap().downloaded(wanted[0]));
+
+    // The smallest window hon-gui allows.
+    h.size = Size::new(940.0, 620.0);
+    h.shot("series-downloaded-narrow");
+    h.send(Message::Nav(Screen::Updates));
+    h.shot("updates-narrow");
 }

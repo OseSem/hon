@@ -233,6 +233,10 @@ pub struct Prefs {
     /// The tracker entries already taken into the library, by `tracker:account`: one
     /// taken out of the library afterwards stays out.
     pub tracked_lists: BTreeMap<String, BTreeSet<i64>>,
+    /// Look for new chapters of the library's series when hon starts.
+    pub check_on_start: bool,
+    /// Unix seconds of the last finished look for new chapters.
+    pub checked_at: Option<i64>,
 }
 
 /// Bumped when the welcome gains a step everyone should see.
@@ -268,6 +272,8 @@ impl Default for Prefs {
             onboarded: 0,
             welcome_step: 0,
             tracked_lists: BTreeMap::new(),
+            check_on_start: true,
+            checked_at: None,
         }
     }
 }

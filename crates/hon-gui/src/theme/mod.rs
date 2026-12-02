@@ -85,6 +85,9 @@ pub mod icon {
     pub const BOOK: char = '\u{e063}';
     pub const BOOKMARK: char = '\u{e064}';
     pub const DOWNLOADED: char = '\u{e0b6}';
+    pub const DOWNLOAD: char = '\u{e07c}';
+    pub const BELL: char = '\u{e05d}';
+    pub const CLOCK: char = '\u{e08b}';
     pub const BOOKMARKED: char = '\u{e523}';
     pub const ZOOM: char = '\u{e1b5}';
     pub const MAGNIFIER: char = '\u{e53b}';
@@ -506,6 +509,17 @@ pub fn search(_: &Theme, status: text_input::Status) -> text_input::Style {
         placeholder: colors().faint,
         value: colors().text,
         selection: alpha(colors().accent, 0.4),
+    }
+}
+
+/// A menu that acts, as the Download one on a series' page: a pill like the buttons
+/// beside it, its label as bright as theirs.
+pub fn action_picker(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    pick_list::Style {
+        placeholder_color: colors().text,
+        handle_color: colors().text,
+        border: round(100.0),
+        ..picker(theme, status)
     }
 }
 

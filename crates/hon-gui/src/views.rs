@@ -8,7 +8,7 @@ use hon::commands::track::Choice;
 use hon::config::{Reader, Setting};
 use hon_core::db::{LibraryEntry, Series, resume_page};
 use hon_core::download::Format;
-use hon_core::model::SourceId;
+use hon_core::model::{ChapterRef, SourceId};
 use hon_core::search::TitleGroup;
 use iced::widget::{
     Column, Row, button, center, column, container, grid, image, mouse_area, opaque, pick_list,
@@ -17,10 +17,41 @@ use iced::widget::{
 use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 
 use crate::covers::Cover;
+use crate::downloads::{Msg as DownloadMsg, State as DownloadState};
 use crate::settings::{Backdrop, Fit, Mode, Sort, View};
 use crate::theme::{self, Palette, colors, icon};
 use crate::tracking::Msg as TrackingMsg;
 use crate::{App, Folder, Item, LocalItem, Message, Pref, SEARCH_INPUT, Screen, SeriesView, Shelf};
+
+/// Chapters the Download menu on a series' page queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Batch {
+    /// The next this many unread chapters, from where reading is.
+    Next(usize),
+    Unread,
+    All,
+}
+
+impl Batch {
+    const MENU: [Batch; 5] = [
+        Batch::Next(1),
+        Batch::Next(5),
+        Batch::Next(10),
+        Batch::Unread,
+        Batch::All,
+    ];
+}
+
+impl std::fmt::Display for Batch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Batch::Next(1) => write!(f, "Next chapter"),
+            Batch::Next(n) => write!(f, "Next {n} chapters"),
+            Batch::Unread => write!(f, "Unread chapters"),
+            Batch::All => write!(f, "All chapters"),
+        }
+    }
+}
 
 /// A source in the series' source picker.
 #[derive(Debug, Clone, PartialEq)]
@@ -315,24 +346,26 @@ fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
         (None, Screen::Library(_)) => Some(Screen::Library(Shelf::All)),
         (None, screen) => Some(screen),
     };
-    let item = |glyph: char, label: &'a str, screen: Screen| {
+    let item = |glyph: char, label: &'a str, screen: Screen, count: usize| {
         let active = current == Some(screen);
-        button(
-            row![
-                icon(glyph, 18.0).color(if active {
-                    colors().accent
-                } else {
-                    colors().muted
-                }),
-                text(label).font(theme::SEMI).size(14),
-            ]
-            .spacing(14)
-            .align_y(Alignment::Center),
-        )
-        .on_press(Message::Nav(screen))
-        .width(Length::Fill)
-        .padding([10, 14])
-        .style(theme::nav(active))
+        let mut line = row![
+            icon(glyph, 18.0).color(if active {
+                colors().accent
+            } else {
+                colors().muted
+            }),
+            text(label).font(theme::SEMI).size(14).width(Length::Fill),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+        if count > 0 {
+            line = line.push(count_badge(count));
+        }
+        button(line)
+            .on_press(Message::Nav(screen))
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(theme::nav(active))
     };
     let brand = mouse_area(
         container(text("hon").font(theme::BLACK).size(26))
@@ -346,14 +379,19 @@ fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
             .width(Length::Fill),
     )
     .on_press(Message::Drag);
-    let nav = column![
-        item(icon::HOME, "Home", Screen::Home),
-        item(icon::COMPASS, "Discover", Screen::Discover),
-        item(icon::LIBRARY, "Library", Screen::Library(Shelf::All)),
-        item(icon::HISTORY, "History", Screen::History),
-        item(icon::PUZZLE, "Sources", Screen::Sources),
+    let mut nav = column![
+        item(icon::HOME, "Home", Screen::Home, 0),
+        item(icon::COMPASS, "Discover", Screen::Discover, 0),
+        item(icon::LIBRARY, "Library", Screen::Library(Shelf::All), 0),
+        item(icon::BELL, "Updates", Screen::Updates, app.unseen),
+        item(icon::HISTORY, "History", Screen::History, 0),
     ]
     .spacing(2);
+    if !app.downloads.is_empty() {
+        let count = app.downloads.pending();
+        nav = nav.push(item(icon::DOWNLOAD, "Downloads", Screen::Downloads, count));
+    }
+    nav = nav.push(item(icon::PUZZLE, "Sources", Screen::Sources, 0));
 
     let body = column![nav].spacing(22);
     let settings = button(
@@ -385,6 +423,19 @@ fn sidebar<'a>(app: &'a App) -> Element<'a, Message> {
     .width(SIDEBAR_W)
     .height(Length::Fill)
     .style(theme::sidebar)
+    .into()
+}
+
+/// A count on the accent, as the sidebar and covers show unread and new chapters.
+fn count_badge<'a>(n: usize) -> Element<'a, Message> {
+    container(
+        text(n.to_string())
+            .font(theme::BOLD)
+            .size(11)
+            .color(colors().on_accent),
+    )
+    .padding([2, 7])
+    .style(theme::fill(colors().accent, 100.0))
     .into()
 }
 
@@ -786,6 +837,7 @@ fn trending_row(app: &App) -> Element<'_, Message> {
             trend_note(app, &t.title),
             None,
             Message::SearchFor(t.title.clone()),
+            None,
         ))
         .width(CARD_W + 16.0)
         .height(card_height())
@@ -859,6 +911,7 @@ pub fn discover(app: &App) -> Element<'_, Message> {
                     trend_note(app, &t.title),
                     None,
                     Message::SearchFor(t.title.clone()),
+                    None,
                 )
             })
             .collect();
@@ -915,7 +968,7 @@ fn result_card<'a>(app: &'a App, g: &'a TitleGroup, i: usize) -> Element<'a, Mes
         Some(latest) => format!("Up to chapter {latest} on {}", names.join(", ")),
         None => format!("No chapters on {}", names.join(", ")),
     };
-    card(app, &g.title, chapters, None, Message::OpenResult(i))
+    card(app, &g.title, chapters, None, Message::OpenResult(i), None)
 }
 
 pub fn library(app: &App, shelf: Shelf) -> Element<'_, Message> {
@@ -1099,10 +1152,13 @@ fn list_rows<'a>(app: &'a App, items: Vec<Item<'a>>) -> Element<'a, Message> {
             .spacing(3)
             .width(Length::Fill),
             progress,
-            text(format!("{} read", e.read))
-                .size(12)
-                .color(colors().muted)
-                .width(80),
+            text(match app.unread.get(&e.series.id) {
+                Some(&n) if n > 0 => format!("{n} unread"),
+                _ => format!("{} read", e.read),
+            })
+            .size(12)
+            .color(colors().muted)
+            .width(80),
             text(relative(e.progress.updated_at))
                 .size(12)
                 .color(colors().faint)
@@ -1168,6 +1224,7 @@ fn saved_card<'a>(app: &'a App, s: &'a Series) -> Element<'a, Message> {
             id: s.id,
             read: false,
         },
+        app.unread.get(&s.id).copied(),
     )
 }
 
@@ -1214,6 +1271,7 @@ fn local_card<'a>(app: &'a App, l: &'a LocalItem) -> Element<'a, Message> {
         chapter_count(l.series.chapters.len()),
         None,
         Message::OpenLocal(l.series.path.clone()),
+        l.id.and_then(|id| app.unread.get(&id).copied()),
     )
 }
 
@@ -1246,6 +1304,7 @@ fn entry_card<'a>(app: &'a App, e: &'a LibraryEntry) -> Element<'a, Message> {
             id: e.series.id,
             read: false,
         },
+        app.unread.get(&e.series.id).copied(),
     )
 }
 
@@ -1265,9 +1324,22 @@ fn card<'a>(
     note: String,
     progress: Option<(u32, u32)>,
     msg: Message,
+    unread: Option<u32>,
 ) -> Element<'a, Message> {
     let picture = container(cover(app, title, Length::Fill, Length::Fill, 34.0, 8.0))
         .style(theme::shadow(8.0));
+    let picture: Element<'a, Message> = match unread.filter(|&n| n > 0) {
+        Some(n) => stack![
+            picture,
+            tip(
+                container(count_badge(n as usize)).padding(7),
+                "Unread chapters",
+                tooltip::Position::Bottom,
+            )
+        ]
+        .into(),
+        None => picture.into(),
+    };
     let mut body = column![picture].spacing(8);
     let line: Element<'a, Message> = match progress {
         Some((done, total)) => meter(done, total, theme::vivid(cover_color(app, title)), 3.0),
@@ -1520,10 +1592,15 @@ fn synopsis(description: &str) -> (String, bool) {
 }
 
 fn pill<'a>(label: String, c: Color, solid: bool) -> Element<'a, Message> {
-    container(text(label).font(theme::SEMI).size(12))
-        .padding([4, 9])
-        .style(theme::badge(c, solid))
-        .into()
+    container(
+        text(label)
+            .font(theme::SEMI)
+            .size(12)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([4, 9])
+    .style(theme::badge(c, solid))
+    .into()
 }
 
 pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
@@ -1567,7 +1644,7 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
     }
     let mut info = column![
         text(title).font(theme::BLACK).size(48).line_height(1.02),
-        facts
+        facts.wrap().vertical_spacing(8)
     ]
     .spacing(14)
     .max_width(820);
@@ -1598,6 +1675,17 @@ pub fn series<'a>(app: &'a App, view: &'a SeriesView) -> Element<'a, Message> {
     actions = actions.push(library_button(app, view.series.id));
     if let Some(anilist) = anilist_button(app, view) {
         actions = actions.push(anilist);
+    }
+    if view.group.is_some() {
+        actions = actions.push(
+            pick_list(Batch::MENU, None::<Batch>, Message::DownloadMany)
+                .placeholder("Download")
+                .font(theme::BOLD)
+                .text_size(15)
+                .padding([12, 22])
+                .style(theme::action_picker)
+                .menu_style(theme::menu),
+        );
     }
     if let (Some(group), Some(source)) = (&view.group, &view.source) {
         let choices: Vec<SourceChoice> = group
@@ -1854,7 +1942,12 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
             },
             tooltip::Position::Left,
         );
-        list = list.push(row![mark, open].spacing(4).align_y(Alignment::Center));
+        let fetch = download_control(app, view, ch, i, here);
+        list = list.push(
+            row![mark, open, fetch]
+                .spacing(4)
+                .align_y(Alignment::Center),
+        );
     }
     if shown == 0 {
         list = list.push(
@@ -1908,6 +2001,332 @@ fn chapter_list<'a>(app: &'a App, view: &'a SeriesView, color: Color) -> Element
     ]
     .spacing(14)
     .into()
+}
+
+/// A chapter's download button: download, queued, how far, failed, or delete.
+fn download_control<'a>(
+    app: &'a App,
+    view: &'a SeriesView,
+    ch: &'a ChapterRef,
+    i: usize,
+    here: bool,
+) -> Element<'a, Message> {
+    let round = |glyph: char, ink: Color, msg: Message| {
+        button(icon(glyph, 17.0).color(ink))
+            .on_press(msg)
+            .padding(9)
+            .style(theme::round_icon(false))
+    };
+    let control: Element<'a, Message> = match app.downloads.state(view.series.id, ch.number) {
+        _ if here => tip(
+            round(
+                icon::TRASH,
+                colors().faint,
+                Message::DeleteDownload(ch.number),
+            ),
+            "Delete download",
+            tooltip::Position::Left,
+        ),
+        Some((id, DownloadState::Running(done, total))) => tip(
+            button(
+                text(percent(done, total))
+                    .font(theme::BOLD)
+                    .size(11)
+                    .color(colors().accent),
+            )
+            .on_press(Message::Download(DownloadMsg::Cancel(id)))
+            .padding([10, 4])
+            .style(theme::round_icon(false)),
+            "Downloading. Click to stop",
+            tooltip::Position::Left,
+        ),
+        Some((id, DownloadState::Waiting)) => tip(
+            round(
+                icon::CLOCK,
+                colors().muted,
+                Message::Download(DownloadMsg::Cancel(id)),
+            ),
+            "Waiting to download. Click to cancel",
+            tooltip::Position::Left,
+        ),
+        Some((_, DownloadState::Failed)) => tip(
+            round(icon::ALERT, colors().accent, Message::DownloadChapter(i)),
+            "Download failed. Click to try again",
+            tooltip::Position::Left,
+        ),
+        None if crate::downloadable(ch) => tip(
+            round(icon::DOWNLOAD, colors().muted, Message::DownloadChapter(i)),
+            "Download",
+            tooltip::Position::Left,
+        ),
+        None => space().into(),
+    };
+    container(control).width(40).center_x(40).into()
+}
+
+fn percent(done: usize, total: usize) -> String {
+    format!("{}%", (done * 100).checked_div(total).unwrap_or(0))
+}
+
+/// New chapters of the library's series, by the day they were found.
+pub fn updates(app: &App) -> Element<'_, Message> {
+    let c = colors();
+    let status = match app.checking {
+        Some(check) => format!(
+            "Looking for new chapters: {} of {} series",
+            check.done, check.total
+        ),
+        None => match app.prefs.checked_at {
+            Some(at) => format!("Last looked {}", relative(at)),
+            None => "Not looked for new chapters yet".to_string(),
+        },
+    };
+    let refresh = button(
+        row![
+            icon(icon::REFRESH, 14.0),
+            text("Check now").font(theme::SEMI).size(13)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .on_press_maybe(app.checking.is_none().then_some(Message::CheckUpdates))
+    .padding([8, 16])
+    .style(theme::secondary);
+    let header = row![
+        column![
+            text("Updates").font(theme::BLACK).size(38),
+            text(status).size(13).color(c.muted),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+        refresh,
+    ]
+    .align_y(Alignment::End);
+
+    let mut list = Column::new().spacing(2);
+    let mut day = None;
+    for (i, (new, here)) in app.updates.iter().enumerate() {
+        let this = day_of(new.found_at);
+        if day.as_ref() != Some(&this) {
+            list = list.push(
+                container(
+                    text(day_label(&this))
+                        .font(theme::BOLD)
+                        .size(14)
+                        .color(c.muted),
+                )
+                .padding(Padding {
+                    top: if day.is_some() { 18.0 } else { 0.0 },
+                    bottom: 6.0,
+                    left: 12.0,
+                    right: 0.0,
+                }),
+            );
+            day = Some(this);
+        }
+        let title = &new.series.title;
+        let ink = if new.read { c.faint } else { c.text };
+        let mut chapter = format!("Chapter {}", new.chapter);
+        if let Some(name) = new
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            chapter = format!("{chapter} · {name}");
+        }
+        let fetch: Element<'_, Message> = match app.downloads.state(new.series.id, new.chapter) {
+            _ if *here => tip(
+                container(icon(icon::DOWNLOADED, 16.0).color(c.faint)).padding(10),
+                "Downloaded",
+                tooltip::Position::Left,
+            ),
+            Some((_, DownloadState::Running(done, total))) => container(
+                text(percent(done, total))
+                    .font(theme::BOLD)
+                    .size(11)
+                    .color(c.accent),
+            )
+            .padding([10, 4])
+            .into(),
+            Some((_, DownloadState::Waiting)) => tip(
+                container(icon(icon::CLOCK, 16.0).color(c.muted)).padding(10),
+                "Waiting to download",
+                tooltip::Position::Left,
+            ),
+            _ => tip(
+                button(icon(icon::DOWNLOAD, 17.0).color(c.muted))
+                    .on_press(Message::DownloadNew(i))
+                    .padding(9)
+                    .style(theme::round_icon(false)),
+                "Download",
+                tooltip::Position::Left,
+            ),
+        };
+        let line = row![
+            cover(
+                app,
+                title,
+                46.0.into(),
+                (46.0 * COVER_RATIO).into(),
+                16.0,
+                5.0
+            ),
+            column![
+                text(title).font(theme::BOLD).size(16).color(ink),
+                text(chapter)
+                    .size(13)
+                    .color(if new.read { c.faint } else { c.muted })
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            text(time_of(new.found_at)).size(12).color(c.faint),
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center);
+        let open = button(line)
+            .on_press(Message::ReadChapter(new.series.id, new.chapter))
+            .width(Length::Fill)
+            .padding([8, 12])
+            .clip(true)
+            .style(theme::row);
+        list = list.push(
+            row![open, container(fetch).width(40).center_x(40)]
+                .spacing(4)
+                .align_y(Alignment::Center),
+        );
+    }
+    let body: Element<'_, Message> = if app.updates.is_empty() {
+        text("New chapters of the series in your library show up here.")
+            .size(15)
+            .color(c.muted)
+            .into()
+    } else {
+        list.into()
+    };
+    scroll_page(column![header, body].spacing(22))
+}
+
+/// The chapter downloading, the ones waiting, and the ones that failed.
+pub fn downloads(app: &App) -> Element<'_, Message> {
+    let c = colors();
+    let q = &app.downloads;
+    let line = |job: &'_ crate::downloads::Job,
+                detail: Element<'static, Message>,
+                end: Vec<Element<'static, Message>>| {
+        let mut r = row![
+            cover(
+                app,
+                &job.title,
+                40.0.into(),
+                (40.0 * COVER_RATIO).into(),
+                14.0,
+                5.0
+            ),
+            column![text(job.title.clone()).font(theme::BOLD).size(15), detail,]
+                .spacing(5)
+                .width(Length::Fill),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .padding([8, 12]);
+        for e in end {
+            r = r.push(e);
+        }
+        r
+    };
+    let cancel = |id: u64, label: &'static str| -> Element<'static, Message> {
+        tip(
+            button(icon(icon::CLOSE, 15.0))
+                .on_press(Message::Download(DownloadMsg::Cancel(id)))
+                .padding(9)
+                .style(theme::round_icon(false)),
+            label,
+            tooltip::Position::Left,
+        )
+    };
+    let mut list = Column::new().spacing(2);
+    if let Some(r) = &q.running {
+        let color = theme::vivid(cover_color(app, &r.job.title));
+        let pages = if r.total == 0 {
+            "Finding its pages".to_string()
+        } else {
+            format!("Page {} of {}", r.done, r.total)
+        };
+        let detail = column![
+            row![
+                text(format!("Chapter {}", r.job.chapter.number))
+                    .size(13)
+                    .color(c.muted),
+                text(pages).size(12).color(c.faint),
+            ]
+            .spacing(12),
+            container(meter(r.done as u32, r.total.max(1) as u32, color, 4.0)).max_width(420),
+        ]
+        .spacing(8)
+        .into();
+        list = list.push(line(&r.job, detail, vec![cancel(r.job.id, "Stop")]));
+    }
+    for job in &q.waiting {
+        let detail = text(format!("Chapter {} · waiting", job.chapter.number))
+            .size(13)
+            .color(c.muted)
+            .into();
+        list = list.push(line(
+            job,
+            detail,
+            vec![cancel(job.id, "Take off the queue")],
+        ));
+    }
+    let mut failed = Column::new().spacing(2);
+    for (job, error) in &q.failed {
+        let detail = column![
+            text(format!("Chapter {}", job.chapter.number))
+                .size(13)
+                .color(c.muted),
+            text(error.clone()).size(12).color(c.faint),
+        ]
+        .spacing(3)
+        .into();
+        let retry: Element<'static, Message> = tip(
+            button(icon(icon::REFRESH, 15.0))
+                .on_press(Message::Download(DownloadMsg::Retry(job.id)))
+                .padding(9)
+                .style(theme::round_icon(false)),
+            "Try again",
+            tooltip::Position::Left,
+        );
+        failed = failed.push(line(job, detail, vec![retry, cancel(job.id, "Forget it")]));
+    }
+    let mut body = column![text("Downloads").font(theme::BLACK).size(38)].spacing(22);
+    if q.pending() > 0 {
+        body = body.push(list);
+    } else {
+        body = body.push(
+            text("Nothing is downloading. Downloaded chapters are under Library, Downloaded.")
+                .size(15)
+                .color(c.muted),
+        );
+    }
+    if !q.failed.is_empty() {
+        let clear = button(text("Clear").font(theme::SEMI).size(13))
+            .on_press(Message::Download(DownloadMsg::ClearFailed))
+            .padding([7, 16])
+            .style(theme::secondary);
+        body = body.push(
+            column![
+                row![
+                    heading(Some(icon::ALERT), "Failed").width(Length::Fill),
+                    clear
+                ]
+                .align_y(Alignment::Center),
+                failed
+            ]
+            .spacing(12),
+        );
+    }
+    scroll_page(body)
 }
 
 /// A part of the settings screen, picked in its list on the left.
@@ -2459,6 +2878,16 @@ fn library_settings(app: &App) -> Vec<Element<'_, Message>> {
             ],
         ));
     }
+    out.push(group(
+        Some("Updates"),
+        vec![setting(
+            "Look for new chapters when hon starts",
+            "At most once an hour. Updates can look any time.",
+            switch(app.prefs.check_on_start, |on| {
+                Message::Pref(Pref::CheckOnStart(on))
+            }),
+        )],
+    ));
     out.push(group(
         Some("Artwork"),
         vec![setting(
