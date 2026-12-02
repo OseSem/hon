@@ -17,7 +17,7 @@ use iced::{
 use super::zones::{Action, action};
 use super::{
     BAR_H, BOTTOM_H, ChapterRef, Edge, LENS, LENS_ZOOM, Load, Msg, PAGE_ID, PANEL_W, Reader,
-    STRIP_ID, Setting, Side, THUMB_W, THUMBS_W,
+    STRIP_ID, Section, Setting, Side, THUMB_W, THUMBS_W,
 };
 use crate::settings::{Backdrop, Fit, Magnifier, Mode, Zones};
 use crate::strip::{ASSUMED_RATIO, FOOTER_H};
@@ -62,7 +62,7 @@ impl Reader {
             Backdrop::Gray => GREY,
             Backdrop::Paper => theme::colors().paper,
         };
-        let content: Element<'_, Msg> = match &self.load {
+        let content: Element<'_, Msg> = match &self.sec.load {
             Load::Listing => center(text("Loading pages").size(14).color(colors().muted)).into(),
             Load::Failed(e) => center(
                 column![
@@ -161,7 +161,7 @@ impl Reader {
         if !self.ready() {
             return None;
         }
-        let total = self.slots.len();
+        let total = self.sec.slots.len();
         let current = self.current.unwrap_or(0);
         if self.mode() == Mode::Pages {
             let spread = self.spread_of(current);
@@ -172,28 +172,50 @@ impl Reader {
         Some(format!("{} of {total}", current + 1))
     }
 
+    /// Every chapter in the strip, each after the break between it and the one before, and
+    /// under the last the card for the end of it. Only pages near the view are drawn; the
+    /// rest are space of their height.
     fn strip_view(&self) -> Element<'_, Msg> {
-        let window = self.strip.window(self.offset, self.body().1);
-        let width = self.strip.width();
-        let gap = self.strip.gap();
-        let mut pages = Column::new()
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .push(space().height(self.strip.top(window.start)));
-        for i in window.clone() {
-            pages = pages.push(self.page_element(
-                i,
-                Length::Fixed(width),
-                Length::Fixed(self.strip.height(i)),
-                false,
-            ));
-            if i + 1 < self.strip.len() && gap > 0.0 {
-                pages = pages.push(space().height(gap));
+        let h = self.body().1;
+        let mut pages = Column::new().width(Length::Fill).align_x(Alignment::Center);
+        let laid_out = self.laid_out();
+        for (n, &(s, top)) in laid_out.iter().enumerate() {
+            let lead = self.lead(s.index);
+            if lead > 0.0 {
+                // At the top, the chapter before isn't in the strip yet.
+                let way = (n == 0).then(|| self.way_back(s.index - 1)).flatten();
+                pages = pages.push(
+                    container(self.boundary(s.index - 1, way))
+                        .center_x(Length::Fill)
+                        .height(lead)
+                        .align_y(Alignment::Center)
+                        .clip(true),
+                );
             }
+            let strip = &s.strip;
+            let window = strip.window(self.offset - top, h);
+            if window.is_empty() {
+                pages = pages.push(space().height(s.height()));
+                continue;
+            }
+            pages = pages.push(space().height(strip.top(window.start)));
+            for i in window.clone() {
+                pages = pages.push(self.page_element(
+                    s,
+                    i,
+                    Length::Fixed(strip.width()),
+                    Length::Fixed(strip.height(i)),
+                    false,
+                ));
+                if i + 1 < strip.len() && strip.gap() > 0.0 {
+                    pages = pages.push(space().height(strip.gap()));
+                }
+            }
+            pages = pages.push(space().height((s.height() - strip.top(window.end)).max(0.0)));
         }
-        let below = self.strip.top(self.strip.len()) - self.strip.top(window.end);
-        pages = pages.push(space().height(below)).push(
-            container(self.transition_card(Edge::End))
+        let last = laid_out.last().map_or(self.sec.index, |(s, _)| s.index);
+        pages = pages.push(
+            container(self.boundary(last, self.way_on(last)))
                 .center_x(Length::Fill)
                 .height(FOOTER_H)
                 .padding(Padding::default().top(40.0)),
@@ -221,7 +243,7 @@ impl Reader {
     /// A page's size in pixels: the decoded size once decoded, else the header's, else a
     /// guess from the usual page shape.
     fn pixels(&self, i: usize) -> (f32, f32) {
-        match self.strip.size(i) {
+        match self.sec.strip.size(i) {
             Some((w, h)) => (w as f32, h as f32),
             None => (1000.0, 1000.0 * ASSUMED_RATIO),
         }
@@ -234,7 +256,7 @@ impl Reader {
         let shown = self.shown();
         if self.zoomed {
             let i = self.page_under_pointer().unwrap_or(self.page);
-            if let Some(handle) = self.slots.get(i).and_then(|s| s.image.clone()) {
+            if let Some(handle) = self.sec.slots.get(i).and_then(|s| s.image.clone()) {
                 return picture::viewer(handle)
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -262,6 +284,7 @@ impl Reader {
                     let height = ah.min(aw / aspects.iter().sum::<f32>()).max(1.0);
                     let sides = shown.iter().zip(&aspects).map(|(&i, &aspect)| {
                         self.page_element(
+                            &self.sec,
                             i,
                             Length::Fixed(height * aspect),
                             Length::Fixed(height),
@@ -282,7 +305,7 @@ impl Reader {
                         (true, 0) => Alignment::End,
                         (true, _) => Alignment::Start,
                     };
-                    container(self.page_element(i, Length::Fill, Length::Fill, true))
+                    container(self.page_element(&self.sec, i, Length::Fill, Length::Fill, true))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .align_x(align)
@@ -297,7 +320,7 @@ impl Reader {
             Fit::Width => {
                 let sides = shown
                     .iter()
-                    .map(|&i| self.page_element(i, Length::Fill, Length::Shrink, true));
+                    .map(|&i| self.page_element(&self.sec, i, Length::Fill, Length::Shrink, true));
                 scrollable(
                     container(Row::with_children(sides).align_y(Alignment::Start))
                         .padding([0.0, MARGIN])
@@ -324,7 +347,7 @@ impl Reader {
                 let content_w: f32 = sizes.iter().map(|s| s.0).sum();
                 let content_h = sizes.iter().map(|s| s.1).fold(0.0, f32::max);
                 let sides = shown.iter().zip(&sizes).map(|(&i, &(w, h))| {
-                    self.page_element(i, Length::Fixed(w), Length::Fixed(h), true)
+                    self.page_element(&self.sec, i, Length::Fixed(w), Length::Fixed(h), true)
                 });
                 // Centered while it fits; scrolled from its corner when it doesn't.
                 let pad = Padding {
@@ -347,14 +370,15 @@ impl Reader {
         }
     }
 
-    fn page_element(
-        &self,
+    fn page_element<'a>(
+        &'a self,
+        section: &'a Section,
         i: usize,
         width: Length,
         height: Length,
         turnable: bool,
-    ) -> Element<'_, Msg> {
-        let slot = &self.slots[i];
+    ) -> Element<'a, Msg> {
+        let slot = &section.slots[i];
         // A placeholder has no size of its own to shrink to.
         let (width, height) = match (slot.image.is_some(), width, height) {
             (false, Length::Shrink, _) | (false, _, Length::Shrink) => (
@@ -363,8 +387,8 @@ impl Reader {
             ),
             _ => (width, height),
         };
-        let marked = self.bookmarked(i);
-        let page: Element<'_, Msg> = match (&slot.image, &slot.error) {
+        let marked = self.bookmarked(section.index, i);
+        let page: Element<'a, Msg> = match (&slot.image, &slot.error) {
             (Some(handle), _) => {
                 let mut image = iced::widget::image(handle.clone())
                     .width(width)
@@ -448,29 +472,36 @@ impl Reader {
         if !self.magnifier || !self.ready() || self.zoomed || self.transition.is_some() {
             return None;
         }
-        let (i, rect) = match self.mode() {
+        let (section, i, rect) = match self.mode() {
             Mode::Strip => {
                 let (bw, _) = self.body();
-                let width = self.strip.width();
-                let i = self.strip.page_at(self.offset + p.y);
+                let y = self.offset + p.y;
+                let (s, top) = self
+                    .laid_out()
+                    .into_iter()
+                    .rev()
+                    .find(|&(_, top)| top <= y)?;
+                let width = s.strip.width();
+                let i = s.strip.page_at(y - top);
                 let rect = Rectangle {
                     x: (bw - width) / 2.0,
-                    y: self.strip.top(i) - self.offset,
+                    y: top + s.strip.top(i) - self.offset,
                     width,
-                    height: self.strip.height(i),
+                    height: s.strip.height(i),
                 };
-                (i, rect)
+                (s, i, rect)
             }
             Mode::Pages if self.settings.fit == Fit::Page && self.rotation == 0 => {
-                self.page_rects().into_iter().find(|(_, r)| r.contains(p))?
+                let (i, rect) = self.page_rects().into_iter().find(|(_, r)| r.contains(p))?;
+                (&self.sec, i, rect)
             }
             Mode::Pages => return None,
         };
         if !rect.contains(p) {
             return None;
         }
-        let handle = self.slots.get(i)?.image.clone()?;
-        let (iw, ih) = self.strip.size(i)?;
+        let handle = section.slots.get(i)?.image.clone()?;
+        let (iw, ih) = section.strip.size(i)?;
         let crop = lens_region((iw, ih), rect, p);
         let glass = container(
             iced::widget::image(handle)
@@ -496,116 +527,124 @@ impl Reader {
         )
     }
 
-    /// Between chapters: what was just read, what's next (or before), and the way on.
+    /// The screen between chapters in page mode.
     fn transition_card(&self, edge: Edge) -> Element<'_, Msg> {
-        let current = self.chapter();
-        let line = |label: &'static str, ch: &ChapterRef| -> Element<'_, Msg> {
-            let mut col = column![
-                text(label).font(theme::SEMI).size(13).color(colors().muted),
-                text(format!("Chapter {}", ch.number))
-                    .font(theme::BLACK)
-                    .size(30),
-            ]
-            .spacing(2);
-            if let Some(title) = ch.title.as_deref().filter(|t| !t.trim().is_empty()) {
-                col = col.push(
-                    text(title.trim().to_string())
-                        .size(14)
-                        .color(colors().muted),
-                );
-            }
-            col.into()
-        };
-        let rule = || {
-            container(space())
-                .width(Length::Fill)
-                .height(1)
-                .style(theme::fill(theme::alpha(colors().text, 0.1), 0.0))
-        };
-        let mut col = Column::new().spacing(18).max_width(440);
         match edge {
             Edge::End => {
-                col = col.push(line("Finished", current));
-                match self.next() {
-                    Some(i) => {
-                        let next = &self.chapters[i];
-                        col = col.push(rule()).push(line("Next", next));
-                        if let Some(missing) = missing(current, next) {
-                            let words = if missing == 1 {
-                                "1 chapter in between isn't on this source".to_string()
-                            } else {
-                                format!("{missing} chapters in between aren't on this source")
-                            };
-                            col = col.push(
-                                container(text(words).font(theme::SEMI).size(12))
-                                    .padding([5, 10])
-                                    .style(theme::badge(theme::colors().danger, false)),
-                            );
-                        }
-                        col = col.push(
-                            button(
-                                row![
-                                    icon(icon::PLAY, 15.0),
-                                    text(format!("Read chapter {}", next.number))
-                                        .font(theme::BOLD)
-                                        .size(15)
-                                ]
-                                .spacing(9)
-                                .align_y(Alignment::Center),
-                            )
-                            .on_press(Msg::Chapter(i))
-                            .padding([12, 24])
-                            .style(theme::primary),
-                        );
-                    }
-                    None => {
-                        col = col.push(
-                            text(format!(
-                                "That's the newest chapter on {} for now.",
-                                self.source_id.name()
-                            ))
-                            .size(14)
-                            .color(colors().muted),
-                        );
-                    }
+                let way = self
+                    .next()
+                    .map(|i| read_button(&self.chapters[i], Msg::Chapter(i)));
+                self.boundary(self.sec.index, way)
+            }
+            Edge::Start => self.start_card(),
+        }
+    }
+
+    /// The way on under the last chapter in the strip: the button to the next chapter,
+    /// or with continuous reading on, how it's coming along below.
+    fn way_on(&self, after: usize) -> Option<Element<'_, Msg>> {
+        let next = after + 1;
+        let chapter = self.chapters.get(next)?;
+        if !self.continuous() {
+            return Some(read_button(chapter, Msg::Chapter(next)));
+        }
+        match self.below.as_ref().map(|s| &s.load) {
+            Some(Load::Listing) => Some(status(format!("Loading chapter {}", chapter.number))),
+            Some(Load::Failed(e)) => Some(failed(chapter, e, Msg::Chapter(next))),
+            _ => Some(read_button(chapter, Msg::Chapter(next))),
+        }
+    }
+
+    /// Over the first chapter in a continuous strip: how the one before is coming along,
+    /// once scrolled up to.
+    fn way_back(&self, before: usize) -> Option<Element<'_, Msg>> {
+        let chapter = &self.chapters[before];
+        match self.above.as_ref().map(|s| &s.load) {
+            Some(Load::Listing) => Some(status(format!("Loading chapter {}", chapter.number))),
+            Some(Load::Failed(e)) => Some(failed(chapter, e, Msg::ChapterFromEnd(before))),
+            _ => None,
+        }
+    }
+
+    /// Between a chapter and the next: the one finished, the one next and whether chapters
+    /// in between are missing, then `way` (the way on, or how it's loading).
+    fn boundary<'a>(&'a self, finished: usize, way: Option<Element<'a, Msg>>) -> Element<'a, Msg> {
+        let current = &self.chapters[finished];
+        let mut col = Column::new()
+            .spacing(18)
+            .max_width(440)
+            .push(chapter_line("Finished", current));
+        match self.chapters.get(finished + 1) {
+            Some(next) => {
+                col = col.push(rule()).push(chapter_line("Next", next));
+                if let Some(missing) = missing(current, next) {
+                    let words = if missing == 1 {
+                        "1 chapter in between isn't on this source".to_string()
+                    } else {
+                        format!("{missing} chapters in between aren't on this source")
+                    };
+                    col = col.push(
+                        container(text(words).font(theme::SEMI).size(12))
+                            .padding([5, 10])
+                            .style(theme::badge(theme::colors().danger, false)),
+                    );
+                }
+                if let Some(way) = way {
+                    col = col.push(way);
                 }
             }
-            Edge::Start => {
-                match self.previous() {
-                    Some(i) => {
-                        let previous = &self.chapters[i];
-                        col = col.push(line("Previous", previous)).push(
-                            button(
-                                text(format!("Read chapter {}", previous.number))
-                                    .font(theme::BOLD)
-                                    .size(15),
-                            )
-                            .on_press(Msg::ChapterFromEnd(i))
-                            .padding([12, 24])
-                            .style(theme::secondary),
-                        );
-                    }
-                    None => {
-                        col = col.push(
-                            text(format!(
-                                "This is the first chapter on {}.",
-                                self.source_id.name()
-                            ))
-                            .size(14)
-                            .color(colors().muted),
-                        );
-                    }
-                }
-                col = col.push(rule()).push(line("Current", current));
+            None => {
+                col = col.push(
+                    text(format!(
+                        "That's the newest chapter on {} for now.",
+                        self.source_id.name()
+                    ))
+                    .size(14)
+                    .color(colors().muted),
+                );
             }
         }
         col.into()
     }
 
+    /// Before the first page in page mode: the chapter before, and the way back to it.
+    fn start_card(&self) -> Element<'_, Msg> {
+        let current = self.chapter();
+        let mut col = Column::new().spacing(18).max_width(440);
+        match self.previous() {
+            Some(i) => {
+                let previous = &self.chapters[i];
+                col = col.push(chapter_line("Previous", previous)).push(
+                    button(
+                        text(format!("Read chapter {}", previous.number))
+                            .font(theme::BOLD)
+                            .size(15),
+                    )
+                    .on_press(Msg::ChapterFromEnd(i))
+                    .padding([12, 24])
+                    .style(theme::secondary),
+                );
+            }
+            None => {
+                col = col.push(
+                    text(format!(
+                        "This is the first chapter on {}.",
+                        self.source_id.name()
+                    ))
+                    .size(14)
+                    .color(colors().muted),
+                );
+            }
+        }
+        col.push(rule())
+            .push(chapter_line("Current", current))
+            .into()
+    }
+
     fn bar(&self) -> Element<'_, Msg> {
         let chapter = pick_list(
             self.choices.as_slice(),
-            self.choices.get(self.index).cloned(),
+            self.choices.get(self.sec.index).cloned(),
             Msg::PickChapter,
         )
         .text_size(13)
@@ -627,7 +666,7 @@ impl Reader {
                 Msg::Set(Setting::Mode(Mode::Pages)),
             ),
         ]);
-        let marked = self.ready() && self.bookmarked(self.current_page());
+        let marked = self.ready() && self.bookmarked(self.sec.index, self.current_page());
         let mut tools = row![
             modes,
             space().width(6),
@@ -736,9 +775,9 @@ impl Reader {
     }
 
     fn progress_line(&self) -> Element<'_, Msg> {
-        let total = self.slots.len().max(1) as u16;
+        let total = self.sec.slots.len().max(1) as u16;
         let done = match self.current {
-            Some(p) if !self.slots.is_empty() => (p + 1) as u16,
+            Some(p) if !self.sec.slots.is_empty() => (p + 1) as u16,
             _ => 0,
         };
         row![
@@ -755,7 +794,7 @@ impl Reader {
     }
 
     fn bottom(&self) -> Element<'_, Msg> {
-        let total = self.slots.len();
+        let total = self.sec.slots.len();
         let current = self.current.unwrap_or(0);
         let seek: Element<'_, Msg> = if total > 1 {
             slider(0..=(total - 1) as u16, current as u16, Msg::Seek)
@@ -853,8 +892,9 @@ impl Reader {
             .spacing(8)
             .padding([4, 10])
             .align_x(Alignment::Center);
-        for (i, slot) in self.slots.iter().enumerate() {
-            let height = THUMB_W * self.strip.height(i) / self.strip.width();
+        let strip = &self.sec.strip;
+        for (i, slot) in self.sec.slots.iter().enumerate() {
+            let height = THUMB_W * strip.height(i) / strip.width();
             let image: Element<'_, Msg> = match &slot.thumb {
                 Some(handle) => iced::widget::image(handle.clone())
                     .width(THUMB_W)
@@ -867,7 +907,7 @@ impl Reader {
                     .style(theme::fill(theme::colors().surface, 2.0))
                     .into(),
             };
-            let image: Element<'_, Msg> = if self.bookmarked(i) {
+            let image: Element<'_, Msg> = if self.bookmarked(self.sec.index, i) {
                 stack![
                     image,
                     container(icon(icon::BOOKMARKED, 13.0).color(colors().accent))
@@ -912,7 +952,7 @@ impl Reader {
                 .chapters
                 .iter()
                 .position(|c| c.number.to_string() == mark.chapter);
-            let here = index == Some(self.index) && self.current_page() == mark.page as usize;
+            let here = index == Some(self.sec.index) && self.current_page() == mark.page as usize;
             let mut words = column![
                 text(format!("Chapter {}", mark.chapter))
                     .font(theme::BOLD)
@@ -1040,6 +1080,13 @@ impl Reader {
             }
         }
         col = col
+            .push(labeled(
+                "At the end of a chapter",
+                segments(vec![
+                    choice("Go on to the next", s.continuous, Setting::Continuous(true)),
+                    choice("Stop", !s.continuous, Setting::Continuous(false)),
+                ]),
+            ))
             .push(heading("Clicking the page"))
             .push(labeled(
                 "Layout",
@@ -1180,8 +1227,67 @@ impl Reader {
     }
 }
 
+/// A chapter's number over "Finished", "Next" and the like, and its title under it.
+fn chapter_line<'a>(label: &'static str, ch: &'a ChapterRef) -> Element<'a, Msg> {
+    let mut col = column![
+        text(label).font(theme::SEMI).size(13).color(colors().muted),
+        text(format!("Chapter {}", ch.number))
+            .font(theme::BLACK)
+            .size(30),
+    ]
+    .spacing(2);
+    if let Some(title) = ch.title.as_deref().filter(|t| !t.trim().is_empty()) {
+        col = col.push(
+            text(title.trim().to_string())
+                .size(14)
+                .color(colors().muted),
+        );
+    }
+    col.into()
+}
+
+fn rule<'a>() -> Element<'a, Msg> {
+    container(space())
+        .width(Length::Fill)
+        .height(1)
+        .style(theme::fill(theme::alpha(colors().text, 0.1), 0.0))
+        .into()
+}
+
+fn read_button<'a>(chapter: &ChapterRef, msg: Msg) -> Element<'a, Msg> {
+    button(
+        row![
+            icon(icon::PLAY, 15.0),
+            text(format!("Read chapter {}", chapter.number))
+                .font(theme::BOLD)
+                .size(15)
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center),
+    )
+    .on_press(msg)
+    .padding([12, 24])
+    .style(theme::primary)
+    .into()
+}
+
+fn status<'a>(words: String) -> Element<'a, Msg> {
+    text(words).size(14).color(colors().muted).into()
+}
+
+/// A chapter above or below that didn't load, and a button to open it on its own, where a
+/// failed chapter shows why and can be tried again.
+fn failed<'a>(chapter: &ChapterRef, error: &str, open: Msg) -> Element<'a, Msg> {
+    column![
+        status(format!("Chapter {} didn't load: {error}", chapter.number)),
+        read_button(chapter, open),
+    ]
+    .spacing(12)
+    .into()
+}
+
 /// How many whole chapters lie between `current` and `next`, when any.
-fn missing(current: &ChapterRef, next: &ChapterRef) -> Option<u32> {
+pub(super) fn missing(current: &ChapterRef, next: &ChapterRef) -> Option<u32> {
     let gap = next.number.value().floor() - current.number.value().floor() - 1.0;
     (gap >= 1.0).then_some(gap as u32)
 }

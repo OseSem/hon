@@ -88,6 +88,9 @@ pub struct Settings {
     pub fit: Fit,
     /// Space between pages in the strip.
     pub gaps: bool,
+    /// Read on into the next chapter, and back into the one before: in the strip by
+    /// scrolling past a break between them, in page mode by turning past the last page.
+    pub continuous: bool,
     pub zones: Zones,
     /// Swap what the left and right zones do.
     pub invert_zones: bool,
@@ -121,6 +124,7 @@ impl Default for Settings {
             backdrop: Backdrop::Ink,
             fit: Fit::Page,
             gaps: false,
+            continuous: true,
             zones: Zones::Edges,
             magnifier: Magnifier::Toggle,
             invert_zones: false,
@@ -351,6 +355,10 @@ mod tests {
         assert_eq!(partial.reader.mode, Mode::Pages);
         assert!(partial.reader.right_to_left);
         assert!(partial.reader.page_number);
+        assert!(
+            partial.reader.continuous,
+            "chapters follow on unless turned off"
+        );
         assert_eq!(partial.reader.brightness, 1.0);
         assert_eq!(partial.view, View::List);
         assert!(partial.covers);

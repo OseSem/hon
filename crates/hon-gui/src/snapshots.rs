@@ -90,12 +90,53 @@ impl Harness {
 
     /// Writes the screen as `<name>-<renderer>.png`.
     pub fn shot(&self, name: &str) {
+        self.shot_after(name, Vec::new());
+    }
+
+    /// Scrolls the reader's strip, simulated, to `y`, and hands the app what it says.
+    /// The simulation starts at the top each time, so the wheel goes all the way at once.
+    pub fn scroll_reader(&mut self, y: f32) {
+        let messages: Vec<Message> = {
+            let mut ui = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                self.size,
+                self.app.view(),
+            );
+            ui.point_at(self.middle());
+            ui.simulate([wheel(y)]);
+            ui.into_messages().collect()
+        };
+        for message in messages {
+            self.send(message);
+        }
+    }
+
+    /// The reader's strip as it is now: scrolled where the reader has it.
+    pub fn shot_reader(&self, name: &str) {
+        let y = self
+            .app
+            .tab()
+            .and_then(|t| t.reader.as_ref())
+            .unwrap()
+            .offset();
+        self.shot_after(name, vec![wheel(y)]);
+    }
+
+    fn middle(&self) -> iced::Point {
+        iced::Point::new(self.size.width / 2.0, self.size.height / 2.0)
+    }
+
+    fn shot_after(&self, name: &str, events: Vec<iced::Event>) {
         let settings = iced::Settings {
             fonts: crate::theme::FONTS.iter().map(|f| (*f).into()).collect(),
             default_font: crate::theme::BODY,
             ..iced::Settings::default()
         };
         let mut ui = iced_test::Simulator::with_size(settings, self.size, self.app.view());
+        if !events.is_empty() {
+            ui.point_at(self.middle());
+            ui.simulate(events);
+        }
         // Images decode in the background; the first frame draws without them.
         let _ = ui.snapshot(&self.app.theme()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(400));
@@ -113,6 +154,13 @@ impl Harness {
         }
         snapshot.matches_image(&path).unwrap();
     }
+}
+
+/// The mouse wheel scrolling down by `y` points.
+fn wheel(y: f32) -> iced::Event {
+    iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -y },
+    })
 }
 
 fn out_dir() -> Option<PathBuf> {
@@ -567,6 +615,8 @@ fn settings_short() {
     h.send(Message::Nav(Screen::Settings));
     h.send(Message::SettingsPane(crate::views::Pane::Appearance));
     h.shot("settings-short");
+    h.send(Message::SettingsPane(crate::views::Pane::Reading));
+    h.shot("settings-short-reading");
 }
 
 /// Settings → Tracking logged out, pasting a token, then logged in with a made-up login (in
@@ -714,4 +764,64 @@ fn readme() {
     h.send(Message::CloseTab(h.app.active().unwrap()));
     h.send(Message::Nav(Screen::Home));
     h.shot("readme-home");
+}
+
+/// Reading on from one chapter into the next in the strip, and back. `HON_HOME` holds a
+/// library folder whose first series has three chapters or more, and a `gui.json` with
+/// `"covers": false`.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn continuous() {
+    use crate::reader::{Msg as R, Setting};
+    use crate::settings::Mode;
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    let path = h.app.local_series()[0].series.path.clone();
+    h.send(Message::OpenLocal(path));
+    h.send(Message::Continue);
+    let tab = h.app.tab().unwrap().id;
+    let chapter = |h: &Harness| {
+        let reader = h.app.tab().unwrap().reader.as_ref().unwrap();
+        reader.chapter().number.to_string()
+    };
+    h.send(Message::Reader(tab, R::Set(Setting::Mode(Mode::Strip))));
+    h.send(Message::Reader(tab, R::Chapter(1)));
+    assert_eq!(chapter(&h), "2");
+
+    // Down the strip until chapter 3 is the one being read.
+    let mut y = 0.0;
+    while chapter(&h) == "2" {
+        y += 400.0;
+        assert!(y < 20_000.0, "never reached chapter 3");
+        h.scroll_reader(y);
+    }
+    assert_eq!(chapter(&h), "3");
+    h.shot_reader("continuous-next");
+    h.scroll_reader(y - 700.0);
+    h.shot_reader("continuous-break");
+
+    // Back up into chapter 2.
+    h.scroll_reader(y - 1600.0);
+    assert_eq!(chapter(&h), "2");
+
+    // Up past its first page, chapter 1 loads above.
+    h.scroll_reader(60.0);
+    h.shot_reader("continuous-previous");
+    let up = h.app.tab().unwrap().reader.as_ref().unwrap().offset();
+    assert!(up > 60.0, "chapter 1's pages went in above: {up}");
+
+    // Pages turn straight into the next chapter.
+    h.send(Message::Reader(tab, R::Set(Setting::Mode(Mode::Pages))));
+    h.send(Message::Reader(tab, R::Seek(u16::MAX)));
+    h.send(Message::Reader(tab, R::Turn(1)));
+    assert_eq!(chapter(&h), "3");
+    h.shot("continuous-pages");
+    h.send(Message::Reader(tab, R::Turn(-1)));
+    assert_eq!(chapter(&h), "2");
+    h.send(Message::Reader(tab, R::Set(Setting::Mode(Mode::Strip))));
+    h.send(Message::Reader(tab, R::TogglePanel));
+    h.shot("continuous-panel");
+    h.send(Message::CloseTab(h.app.active().unwrap()));
 }
