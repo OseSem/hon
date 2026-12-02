@@ -1,0 +1,47 @@
+# Called by release.yml (dist `publish-jobs`) after the GitHub Release exists.
+# Pushes packaging/homebrew/hon-gui.rb, with this release's version and checksum, to the tap.
+name: Publish the hon-gui cask
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: hon
+      - uses: actions/checkout@v7
+        with:
+          repository: OseSem/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-build-macos-app
+          path: app
+      - name: Commit the cask
+        shell: bash
+        env:
+          PLAN: ${{ inputs.plan }}
+        run: |
+          set -euo pipefail
+          tag=$(jq -r .announcement_tag <<<"$PLAN")
+          sum=$(cut -d' ' -f1 app/hon-gui-macos.zip.sha256)
+          [[ $sum =~ ^[0-9a-f]{64}$ ]] || { echo "bad checksum: '$sum'" >&2; exit 1; }
+          mkdir -p tap/Casks
+          sed -e "s/VERSION/${tag#v}/" -e "s/SHA256/$sum/" -e '/^# publish-cask.yml/d' \
+            hon/packaging/homebrew/hon-gui.rb > tap/Casks/hon-gui.rb
+          cat tap/Casks/hon-gui.rb
+          cd tap
+          git config user.name Sem
+          git config user.email sem@noach.dev
+          git add Casks/hon-gui.rb
+          git commit -m "hon-gui ${tag#v}"
+          git push

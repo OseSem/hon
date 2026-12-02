@@ -1,0 +1,44 @@
+# Called by release.yml (dist `local-artifacts-jobs`). Builds hon-gui for Apple silicon and
+# Intel, joins them into one binary, and wraps it in hon.app. dist's host job uploads every
+# `artifacts-*` artifact to the GitHub Release, so hon-gui-macos.zip ends up there too.
+name: Build hon.app
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build hon-gui
+        run: |
+          cargo build --locked --profile dist -p hon-gui --target aarch64-apple-darwin
+          cargo build --locked --profile dist -p hon-gui --target x86_64-apple-darwin
+      - name: Make hon.app
+        run: |
+          set -eu
+          mkdir -p out
+          lipo -create -output out/hon-gui \
+            target/aarch64-apple-darwin/dist/hon-gui \
+            target/x86_64-apple-darwin/dist/hon-gui
+          packaging/macos/app.sh out/hon-gui out
+          codesign --verify --strict out/hon.app
+          mkdir dist
+          # ditto keeps the signature; a plain zip can break it.
+          ditto -c -k --keepParent out/hon.app dist/hon-gui-macos.zip
+          (cd dist && shasum -a 256 hon-gui-macos.zip > hon-gui-macos.zip.sha256)
+          cat dist/hon-gui-macos.zip.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-build-macos-app
+          path: dist/*

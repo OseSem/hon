@@ -10,7 +10,12 @@
 
 ### hon-gui
 
-hon-gui still isn't in the release downloads. Build it from source as described under 0.2.0.
+hon-gui is in the release downloads now: `hon-gui-macos.zip` holds `hon.app` for Apple
+silicon and Intel, and there are builds for Linux (x86_64 and aarch64, glibc 2.35 or newer)
+and Windows (x86_64). On macOS, `brew install --cask OseSem/tap/hon-gui` installs it too.
+The app isn't notarized, so the zip needs one Open Anyway click the first time; the
+[install notes](https://github.com/OseSem/hon/tree/main/crates/hon-gui#macos) explain it. The Linux and Windows builds are new, so
+please report what goes wrong there.
 
 - Download chapters from a series page: one at a time, the next 1, 5 or 10 unread, or all
   of them. A Downloads screen shows what's running and lets you stop or retry.

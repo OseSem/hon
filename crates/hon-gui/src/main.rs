@@ -2,6 +2,10 @@
 //! that shows chapters as a long strip or page by page. Progress goes to the same database
 //! as the terminal app, so either one picks up where the other left off.
 
+// Without this, Windows opens a console window next to the app. Debug builds keep it, for
+// the warnings.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod covers;
 mod downloads;
 #[cfg(target_os = "macos")]

@@ -26,11 +26,11 @@ in the other.
 <p align="center">
   <a href="crates/hon#install"><img src="docs/images/install-terminal.svg" alt="Terminal: hon for macOS, Linux and Windows" height="76"></a>
   &nbsp;
-  <a href="crates/hon-gui#install"><img src="docs/images/install-desktop.svg" alt="Desktop: hon-gui, build it from source" height="76"></a>
+  <a href="crates/hon-gui#install"><img src="docs/images/install-desktop.svg" alt="Desktop: hon-gui for Mac, Linux and Windows" height="76"></a>
 </p>
 
 The terminal app is one binary on Homebrew, Scoop, crates.io and the releases page. The
-desktop app isn't released yet, so for now you build it from source.
+desktop app is a Homebrew cask and on the releases page.
 
 ## What it does
 
