@@ -25,6 +25,9 @@ pub enum Format {
 }
 
 const MAX_NAME_CHARS: usize = 120;
+/// Linux and macOS cap a file name at 255 bytes, and the chapter's file name adds
+/// " - Ch <n>.pdf.part" to the title.
+const MAX_NAME_BYTES: usize = 220;
 const PAGES_IN_FLIGHT: usize = 4;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -42,7 +45,10 @@ pub fn sanitize(name: &str) -> String {
         .collect();
     let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
     let unreserved = escape_reserved(&collapsed);
-    let capped: String = unreserved.chars().take(MAX_NAME_CHARS).collect();
+    let mut capped: String = unreserved.chars().take(MAX_NAME_CHARS).collect();
+    while capped.len() > MAX_NAME_BYTES {
+        capped.pop();
+    }
     let trimmed = capped.trim_end_matches(['.', ' ']);
     if trimmed.is_empty() {
         "untitled".to_string()
@@ -455,6 +461,14 @@ mod tests {
         assert_eq!(sanitize("COM0"), "COM0");
         assert_eq!(sanitize("CONAN"), "CONAN");
         assert_eq!(sanitize("Con Man"), "Con Man");
+    }
+
+    #[test]
+    fn sanitize_caps_long_cjk_titles_in_bytes() {
+        let name = sanitize(&"漫".repeat(120));
+        assert!(name.len() <= MAX_NAME_BYTES);
+        assert_eq!(name, "漫".repeat(MAX_NAME_BYTES / 3));
+        assert_eq!(sanitize(&"a".repeat(200)), "a".repeat(MAX_NAME_CHARS));
     }
 
     #[test]

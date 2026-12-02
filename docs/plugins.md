@@ -328,7 +328,7 @@ How requests behave:
 
 - Every status comes back as a response, 404 and 500 included, except throttling. Check
   `r.status` yourself.
-- On 429 or 503, and on a 2xx whose body is empty or only whitespace, hon waits and tries
+- On 429 or 503, and on a 2xx other than 204 whose body is empty or only whitespace, hon waits and tries
   again, up to 3 times: after 2 s, 4 s and 8 s. A `Retry-After` header (seconds) or an
   `X-RateLimit-Retry-After` header (a Unix time) replaces the wait, up to 60 s. Out of
   retries, the call fails with `<Name>: the site is rate limiting; try again in a few
@@ -583,7 +583,9 @@ reinstalled.
 
 `hon source update` refreshes every added repo and reinstalls each installed source whose
 version or file changed. Raise `version` with every change anyway: `hon source list` shows
-an update as `v1 → v2`.
+an update as `v1 → v2`. An index that lists an installed source at a lower `version` than
+the one installed is refused, so a stale mirror can't roll a source back. To undo a bad
+release, publish the old code under a higher `version`.
 
 ## Testing and indexing
 

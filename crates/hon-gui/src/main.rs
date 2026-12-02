@@ -390,6 +390,9 @@ pub enum Message {
     /// Esc in the reader with nothing of its own to leave, and whether the window is full
     /// screen.
     ReaderEscape(window::Mode),
+    /// The window's mode after a resize, which is how leaving full screen with the window's
+    /// own button or the window manager shows.
+    WindowMode(window::Mode),
     /// Goes through the welcome again, from Settings.
     RunWelcome,
     /// Adds the series to the library, or takes it out when it's in.
@@ -1030,7 +1033,7 @@ impl App {
             .get(&key)
             .and_then(Option::as_ref)
             .is_some_and(Cover::wants_banner);
-        let Some(covers) = self.covers.clone().filter(|_| wanted) else {
+        let Some(covers) = self.covers.clone().filter(|_| wanted && self.prefs.covers) else {
             return Task::none();
         };
         if !self.banners.insert(key.clone()) {
@@ -1092,7 +1095,7 @@ impl App {
         let mut tasks = Vec::new();
         for (title, series) in titles {
             let key = cover_key(title);
-            if self.names.get(&key).is_some_and(Option::is_some) {
+            if self.names.contains_key(&key) {
                 continue;
             }
             self.names.insert(key.clone(), None);
@@ -1129,7 +1132,6 @@ impl App {
             .and_then(Option::as_ref)
     }
 
-    /// Takes in the reader's settings, which change as you read.
     /// Takes in the reader's settings and bookmarks, which change as you read.
     fn save_settings(&mut self, tab: usize) {
         let Some(reader) = self.tabs.get(tab).and_then(|t| t.reader.as_ref()) else {
@@ -1191,10 +1193,6 @@ impl App {
 
     pub fn prefs(&self) -> &Prefs {
         &self.prefs
-    }
-
-    pub fn screen(&self) -> Screen {
-        self.screen
     }
 
     pub fn in_library(&self, id: i64) -> bool {
@@ -1343,7 +1341,26 @@ impl App {
                 if matches!(change, Pref::Covers(true)) {
                     return Task::batch([self.refresh_library(), self.load_trending()]);
                 }
-                Task::none()
+                // Open readers read the new way too. Strip or pages stays each series' own.
+                let setting = match change {
+                    Pref::RightToLeft(on) => Some(reader::Setting::RightToLeft(on)),
+                    Pref::TwoPages(on) => Some(reader::Setting::TwoPages(on)),
+                    Pref::Fit(f) => Some(reader::Setting::Fit(f)),
+                    Pref::Backdrop(b) => Some(reader::Setting::Backdrop(b)),
+                    _ => None,
+                };
+                let Some(setting) = setting else {
+                    return Task::none();
+                };
+                let mut tasks = Vec::new();
+                for tab in &mut self.tabs {
+                    let id = tab.id;
+                    if let Some(reader) = &mut tab.reader {
+                        let (task, _) = reader.update(reader::Msg::Set(setting), &ctx, &self.rt);
+                        tasks.push(task.map(move |m| Message::Reader(id, m)));
+                    }
+                }
+                Task::batch(tasks)
             }
             Message::Theme(look) => {
                 self.prefs.theme = look;
@@ -1413,7 +1430,7 @@ impl App {
             Message::Ignore => Task::none(),
             Message::ReaderEscape(window::Mode::Fullscreen) => {
                 if let Some(reader) = self.tab_mut().and_then(|t| t.reader.as_mut()) {
-                    reader.windowed();
+                    reader.set_fullscreen(false);
                 }
                 window::latest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
             }
@@ -1466,6 +1483,10 @@ impl App {
                 Task::none()
             }
             Message::Search => {
+                // A search of your own doesn't read its first result; `launch` sets these
+                // again after asking for its search.
+                self.read_first = false;
+                self.read_at = None;
                 let query = self.query.trim().to_string();
                 if query.is_empty() {
                     self.clear_search();
@@ -1505,6 +1526,12 @@ impl App {
                 self.join_results();
                 let covers = Task::batch([self.want_covers(titles), names]);
                 if !std::mem::take(&mut self.read_first) {
+                    return covers;
+                }
+                if self.outcome.as_ref().is_none_or(|o| o.groups.is_empty()) {
+                    self.read_at = None;
+                    self.notes
+                        .push(format!("Nothing found for \"{}\".", self.query.trim()));
                     return covers;
                 }
                 let _ = self.update(Message::OpenResult(0));
@@ -1551,7 +1578,8 @@ impl App {
                     Some(group) => {
                         view.set_group(*group);
                         let pull = self.pull(&ctx, i);
-                        if read || self.resumes(i) {
+                        // `opening` is cleared when Show chapters or Esc cancels the read.
+                        if (read && self.tabs[i].opening) || self.resumes(i) {
                             return Task::batch([pull, self.continue_in(i)]);
                         }
                         pull
@@ -1579,7 +1607,8 @@ impl App {
                         }
                         self.tabs[i].series.set_group(group);
                         let pull = self.pull(&ctx, i);
-                        if read || self.resumes(i) {
+                        // `opening` is cleared when Show chapters or Esc cancels the read.
+                        if (read && self.tabs[i].opening) || self.resumes(i) {
                             return Task::batch([pull, self.continue_in(i)]);
                         }
                         pull
@@ -1593,7 +1622,14 @@ impl App {
             }
             Message::CoverLoaded(key, cover) => {
                 let found = cover.image.is_some();
-                self.cover_cache.insert(key, Some(*cover));
+                let own = matches!(self.cover_cache.get(&key), Some(Some(c)) if c.own);
+                let empty = !found && cover.info == covers::Info::default();
+                if empty {
+                    // A network error looks like this too: ask again next time it's wanted.
+                    self.cover_cache.remove(&key);
+                } else if !own || cover.own {
+                    self.cover_cache.insert(key, Some(*cover));
+                }
                 // A series on disk that AniList had no cover for has its own.
                 let local = if found {
                     Task::none()
@@ -1606,6 +1642,11 @@ impl App {
                 }
             }
             Message::NamesLoaded(key, names) => {
+                // None may be an error: the next search asks again.
+                if names.is_none() {
+                    self.names.remove(&key);
+                    return Task::none();
+                }
                 self.names.insert(key, names);
                 self.join_results();
                 Task::none()
@@ -1694,9 +1735,15 @@ impl App {
                 let Some(reader) = &mut self.tabs[i].reader else {
                     return Task::none();
                 };
+                let before = (reader.settings(), reader.bookmarks().to_vec());
                 let (task, note) = reader.update(msg, &ctx, &self.rt);
+                let changed = (reader.settings(), reader.bookmarks().to_vec()) != before;
                 self.notes.extend(note);
-                self.save_settings(i);
+                // Only what this reader changed: its copy of the settings is from when it
+                // opened, and would undo what was set on the Settings screen since.
+                if changed {
+                    self.save_settings(i);
+                }
                 task.map(move |m| Message::Reader(id, m))
             }
             Message::SelectTab(to) => self.select_tab(to),
@@ -1724,7 +1771,16 @@ impl App {
                             .map(move |m| Message::Reader(id, m)),
                     )
                 });
-                Task::batch(tasks.collect::<Vec<_>>())
+                let mode = window::latest()
+                    .and_then(window::mode)
+                    .map(Message::WindowMode);
+                Task::batch(tasks.chain([mode]).collect::<Vec<_>>())
+            }
+            Message::WindowMode(mode) => {
+                for reader in self.tabs.iter_mut().filter_map(|t| t.reader.as_mut()) {
+                    reader.set_fullscreen(mode == window::Mode::Fullscreen);
+                }
+                Task::none()
             }
             Message::Dismiss => {
                 self.notes.clear();
@@ -2222,10 +2278,12 @@ impl App {
                 Some(None) => true,
                 None => false,
             };
-            if pending_or_found || !self.local_covers.insert(key.clone()) {
+            // A folder's own cover file beats AniList's, even one already showing.
+            let own = item.series.cover.is_some();
+            if (pending_or_found && !own) || !self.local_covers.insert(key.clone()) {
                 continue;
             }
-            self.cover_cache.insert(key.clone(), None);
+            self.cover_cache.entry(key.clone()).or_insert(None);
             let covers = covers.clone();
             let series = item.series.clone();
             let job = self.rt.spawn({
@@ -2375,9 +2433,10 @@ impl App {
             return self.open_by_id(ctx, id, true, chapter);
         }
         self.query = launch.query;
+        let search = self.update(Message::Search);
         self.read_first = launch.read;
         self.read_at = chapter;
-        self.update(Message::Search)
+        search
     }
 
     /// Opens a comic file or folder: as part of its series when it's in a library folder,
@@ -2415,7 +2474,8 @@ impl App {
                 return shown;
             }
             tab.open_at = at;
-            if tab.series.group.is_none() && at.is_some_and(|n| !tab.series.downloaded(n)) {
+            let looking_up = tab.series.group.is_none() && tab.series.failed.is_none();
+            if looking_up && at.is_none_or(|n| !tab.series.downloaded(n)) {
                 // The chapters aren't known yet; the look-up underway opens it.
                 tab.resume = true;
                 tab.opening = true;
@@ -2991,26 +3051,6 @@ impl App {
 
     pub fn library_entries(&self) -> &[LibraryEntry] {
         &self.library
-    }
-
-    pub fn searching(&self) -> bool {
-        self.searching
-    }
-
-    pub fn outcome(&self) -> Option<&SearchOutcome> {
-        self.outcome.as_deref()
-    }
-
-    pub fn query(&self) -> &str {
-        &self.query
-    }
-
-    pub fn newest_first(&self) -> bool {
-        self.newest_first
-    }
-
-    pub fn unread_only(&self) -> bool {
-        self.unread_only
     }
 
     pub fn data_dir(&self) -> Option<&std::path::Path> {

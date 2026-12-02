@@ -24,22 +24,24 @@ HON_HOME=/tmp/hon-dev cargo run
 
 ## Where code goes
 
-The repo is a Cargo workspace with two crates:
+The repo is a Cargo workspace with three crates:
 
 - `crates/hon-core`: the source plugin runtime and repos, search, the library database,
-  downloads and AniList tracking. No terminal or UI code, so a future GUI or server can use
-  it too.
+  downloads and AniList tracking. No terminal or UI code, so every frontend can use it.
 - `crates/hon`: the `hon` binary, meaning the TUI, the commands, the config file and
   external viewers.
+- `crates/hon-gui`: the desktop app, built on iced. It isn't released yet. Plain `cargo`
+  commands at the root skip it, since it pulls in a whole GPU toolkit; add `-p hon-gui`
+  (or `--workspace`) to build, lint or test it.
 
 Anything another frontend would also need belongs in `hon-core`.
 
 ## Before you open a pull request
 
 ```sh
-cargo fmt
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 - Tests must not hit the network. Use [wiremock](https://docs.rs/wiremock) for HTTP, and

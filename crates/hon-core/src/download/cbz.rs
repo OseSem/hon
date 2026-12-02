@@ -33,11 +33,14 @@ pub fn read_zip(archive: impl Read + Seek) -> anyhow::Result<Vec<Vec<u8>>> {
             continue;
         }
         let name = entry.name()?.into_owned();
+        // The header says whether it's an image, so other entries are never inflated.
         let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
-        if image::guess_format(&bytes).is_ok() {
-            pages.push((name, bytes));
+        entry.by_ref().take(16).read_to_end(&mut bytes)?;
+        if image::guess_format(&bytes).is_err() {
+            continue;
         }
+        entry.read_to_end(&mut bytes)?;
+        pages.push((name, bytes));
     }
     pages.sort_by_key(|(name, _)| super::natural(name));
     Ok(pages.into_iter().map(|(_, bytes)| bytes).collect())

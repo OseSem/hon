@@ -223,6 +223,28 @@ fn no_sources_says_how_to_add_one() {
     }
 }
 
+/// A 0.1.0 install has a download folder, which makes a Local source, but no plugins.
+#[test]
+fn upgrade_from_0_1_without_sources_says_how_to_add_one() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("downloads")).unwrap();
+    for args in [
+        &["download", "x", "1"][..],
+        &["download", "x", "1", "--source", "foo"],
+        &["read", "x", "3", "--source", "foo"],
+    ] {
+        let out = hon_in(home.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(stderr(&out), NO_SOURCES, "{args:?}");
+    }
+    let out = hon_in(home.path(), &["search", "x"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!("error: no results for \"x\" on disk. {}", &NO_SOURCES[7..])
+    );
+}
+
 #[test]
 fn interactive_mode_needs_a_terminal() {
     let (_home, out) = hon(&[]);
@@ -247,7 +269,10 @@ fn bad_config_reports_cause() {
 #[test]
 fn man_page_is_current() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../man/hon.1");
-    let committed = std::fs::read(path).unwrap_or_default();
+    // The crates.io package has no man/ folder.
+    let Ok(committed) = std::fs::read(path) else {
+        return;
+    };
     assert!(
         committed == hon::cli::man_page(),
         "man/hon.1 is out of date; run `cargo run -- man > man/hon.1`"

@@ -62,7 +62,7 @@ pub async fn search(ctx: &Ctx, query: &str, out: &mut impl Write) -> anyhow::Res
     let outcome = search_all(&ctx.sources, query).await;
     let now = jiff::Timestamp::now();
     let name_width = source_name_width(&ctx.sources);
-    for group in found(ctx, query, &outcome)? {
+    for group in found(&ctx.sources, query, &outcome)? {
         writeln!(out, "{}", group.title)?;
         for summary in &group.sources {
             writeln!(out, "{}", source_line(summary, name_width, now))?;
@@ -74,8 +74,9 @@ pub async fn search(ctx: &Ctx, query: &str, out: &mut impl Write) -> anyhow::Res
     Ok(())
 }
 
-/// Errors with [`NO_SOURCES`] when no source is installed. `search`, `download` and `read`
-/// check this first, so nothing after them sees an empty source list.
+/// Errors with [`NO_SOURCES`] when there's nothing to search, not even the Local source.
+/// `search`, `download` and `read` check this first, so nothing after them sees an empty
+/// source list.
 fn need_sources(ctx: &Ctx) -> anyhow::Result<()> {
     if ctx.sources.is_empty() {
         bail!(NO_SOURCES);
@@ -83,9 +84,20 @@ fn need_sources(ctx: &Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Prints each source failure once as a warning; errors when nothing was found.
+/// The sources that aren't the Local one: the plugins.
+pub fn online(sources: &[Arc<dyn Source>]) -> Vec<Arc<dyn Source>> {
+    sources
+        .iter()
+        .filter(|s| s.id().slug() != hon_core::local::SLUG)
+        .cloned()
+        .collect()
+}
+
+/// Prints each source failure once as a warning; errors when `searched` found nothing.
+/// With no plugin among them, the error says how to add one: hon 0.1.0's built-in
+/// sources are gone, and its download folder alone makes a Local source.
 fn found<'a>(
-    ctx: &Ctx,
+    searched: &[Arc<dyn Source>],
     query: &str,
     outcome: &'a SearchOutcome,
 ) -> anyhow::Result<&'a [TitleGroup]> {
@@ -95,8 +107,10 @@ fn found<'a>(
     if !outcome.groups.is_empty() {
         return Ok(&outcome.groups);
     }
-    let all_failed = ctx
-        .sources
+    if online(searched).is_empty() {
+        bail!("no results for \"{query}\" on disk. {NO_SOURCES}");
+    }
+    let all_failed = searched
         .iter()
         .all(|s| outcome.failures.iter().any(|(id, _)| *id == s.id()));
     if all_failed {
@@ -117,13 +131,22 @@ pub(crate) fn distinct_failures(failures: &[(SourceId, String)]) -> Vec<String> 
     lines
 }
 
+/// Whether chapter `n` is downloaded in `fmt`, or in any format with `any_format`.
+fn on_disk(dl: &Path, folder: &str, n: ChapterNo, (fmt, any_format): (Format, bool)) -> bool {
+    if any_format {
+        existing_download(dl, folder, n, fmt).is_some()
+    } else {
+        chapter_path(dl, folder, n, fmt).exists()
+    }
+}
+
 /// The installed source `slug` names, ignoring case.
 pub fn resolve_source(ctx: &Ctx, slug: &str) -> anyhow::Result<SourceId> {
     let ids: Vec<SourceId> = ctx.sources.iter().map(|s| s.id()).collect();
     if let Some(id) = ids.iter().find(|id| id.slug().eq_ignore_ascii_case(slug)) {
         return Ok(id.clone());
     }
-    if ids.is_empty() {
+    if online(&ctx.sources).is_empty() {
         bail!(NO_SOURCES);
     }
     let slugs: Vec<&str> = ids.iter().map(SourceId::slug).collect();
@@ -220,14 +243,12 @@ async fn download_to(
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     // What's on disk already needn't download again.
-    let online: Vec<Arc<dyn Source>> = ctx
-        .sources
-        .iter()
-        .filter(|s| s.id().slug() != hon_core::local::SLUG)
-        .cloned()
-        .collect();
+    let online = online(&ctx.sources);
+    if online.is_empty() {
+        bail!(NO_SOURCES);
+    }
     let outcome = search_all(&online, title).await;
-    let (group, on) = resolve_title(ctx, title, source.as_ref(), &outcome)?;
+    let (group, on) = resolve_title(&online, title, source.as_ref(), &outcome)?;
     let summary = group.source(&on).expect("resolve_title checks the source");
     let in_range = |c: &&ChapterRef| range.contains(c.number);
     if !group
@@ -240,9 +261,12 @@ async fn download_to(
     // Files go under the series' first title, whichever source titles it today.
     let folder = ctx.db.series(&group.keys, &group.title)?.title;
     let fmt = format.unwrap_or(ctx.config.format);
+    // `--format` asks for that format; otherwise a chapter on disk in any format will do.
+    let any_format = format.is_none();
     let chapters: Vec<&ChapterRef> = summary.chapters.iter().filter(in_range).collect();
     let live = term.live;
-    let mut failed = fetch_chapters(ctx, &folder, &on, &chapters, fmt, live, out).await?;
+    let mut failed =
+        fetch_chapters(ctx, &folder, &on, &chapters, (fmt, any_format), live, out).await?;
 
     let dl = &ctx.config.download_dir;
     let mut wanted: Vec<ChapterNo> = group
@@ -250,7 +274,7 @@ async fn download_to(
         .iter()
         .flat_map(|s| s.chapters.iter().filter(in_range))
         .map(|c| c.number)
-        .filter(|&n| existing_download(dl, &folder, n, fmt).is_none())
+        .filter(|&n| !on_disk(dl, &folder, n, (fmt, any_format)))
         .collect();
     wanted.sort();
     wanted.dedup();
@@ -292,7 +316,16 @@ async fn download_to(
             other_id.name()
         );
         if ask(&question)? {
-            failed += fetch_chapters(ctx, &folder, other_id, &chapters, fmt, live, out).await?;
+            failed += fetch_chapters(
+                ctx,
+                &folder,
+                other_id,
+                &chapters,
+                (fmt, any_format),
+                live,
+                out,
+            )
+            .await?;
         }
     }
 
@@ -306,12 +339,12 @@ async fn download_to(
 /// The one title group `title` names, and the source to use: `source`, else the one with
 /// the newest chapter.
 fn resolve_title<'a>(
-    ctx: &Ctx,
+    searched: &[Arc<dyn Source>],
     title: &str,
     source: Option<&SourceId>,
     outcome: &'a SearchOutcome,
 ) -> anyhow::Result<(&'a TitleGroup, SourceId)> {
-    let groups = found(ctx, title, outcome)?;
+    let groups = found(searched, title, outcome)?;
     let group = resolve(title, groups, source).map_err(|_| ambiguous(title, groups))?;
     let on = source.cloned().unwrap_or_else(|| group.best_source());
     if group.source(&on).is_none() {
@@ -492,7 +525,10 @@ async fn read_in_viewer_with(
     };
     let series = ctx.db.series(&group.keys, &group.title)?;
     let (dl, fmt) = (&ctx.config.download_dir, ctx.config.format);
-    let path = match existing_download(dl, &series.title, n, fmt) {
+    // A comic on disk opens as it is, not copied into the download folder.
+    let path = match hon_core::local::chapter_file(ch)
+        .or_else(|| existing_download(dl, &series.title, n, fmt))
+    {
         Some(path) => path,
         None => {
             let src = ctx
@@ -729,7 +765,7 @@ async fn fetch_missing(
         .copied()
         .filter(|c| existing_download(dl, folder, c.number, fmt).is_none())
         .collect();
-    fetch_chapters(ctx, folder, source, &missing, fmt, false, out).await
+    fetch_chapters(ctx, folder, source, &missing, (fmt, true), false, out).await
 }
 
 /// Who asks which AniList entry a series is, before `hon read` picks where to resume.
@@ -753,7 +789,7 @@ async fn read_start(
         .map(|c| ChapterNo::parse(c).ok_or_else(|| anyhow!("{c:?} isn't a chapter number")))
         .transpose()?;
     let outcome = search_all(&ctx.sources, title).await;
-    let (group, on) = resolve_title(ctx, title, source.as_ref(), &outcome)?;
+    let (group, on) = resolve_title(&ctx.sources, title, source.as_ref(), &outcome)?;
     let on_any_source = |n: ChapterNo| {
         group
             .sources
@@ -894,7 +930,7 @@ async fn fetch_chapters(
     folder: &str,
     source: &SourceId,
     chapters: &[&ChapterRef],
-    fmt: Format,
+    (fmt, any_format): (Format, bool),
     live: bool,
     out: &mut impl Write,
 ) -> anyhow::Result<usize> {
@@ -906,7 +942,7 @@ async fn fetch_chapters(
     let dl = &ctx.config.download_dir;
     let mut failed = 0;
     for ch in chapters {
-        if existing_download(dl, folder, ch.number, fmt).is_some() {
+        if on_disk(dl, folder, ch.number, (fmt, any_format)) {
             writeln!(out, "Ch {} already downloaded", ch.number)?;
             continue;
         }
@@ -1316,6 +1352,45 @@ pub(crate) mod tests {
             .unwrap()
             .id;
         assert!(ctx.db.progress(series).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_format_downloads_a_chapter_held_in_another() {
+        let mk = Arc::new(Fake::new(beta(), &["Solo Leveling"], nums(1, 1)));
+        let (_dir, ctx) = ctx(vec![mk.clone()]);
+        let range = parse_range("1").unwrap();
+        let (dl, n) = (ctx.config.download_dir.clone(), no("1"));
+        let pdf = chapter_path(&dl, "Solo Leveling", n, Format::Pdf);
+        std::fs::create_dir_all(pdf.parent().unwrap()).unwrap();
+        std::fs::write(&pdf, b"%PDF").unwrap();
+
+        let mut out = Vec::new();
+        download_to(
+            &ctx,
+            "solo leveling",
+            &range,
+            None,
+            None,
+            Interaction::default(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "Ch 1 already downloaded\n");
+
+        let mut out = Vec::new();
+        download_to(
+            &ctx,
+            "solo leveling",
+            &range,
+            None,
+            Some(Format::Cbz),
+            Interaction::default(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(chapter_path(&dl, "Solo Leveling", n, Format::Cbz).is_file());
     }
 
     #[tokio::test]

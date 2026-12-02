@@ -48,9 +48,10 @@ repo, one step at a time. `hon-gui --welcome` or Settings → About → Run setu
 ## Reading
 
 - Read a long strip or turn pages, one at a time or two side by side, left to right or
-  right to left. Each series remembers which.
-- Fit to the window, its width or its height. Zoom with the wheel, or hold G for a
-  magnifying glass.
+  right to left. Each series remembers whether it's a strip or pages.
+- Fit to the window, its width or its height. In page mode, Z or a double-click zooms in
+  and the wheel zooms from there; in the strip, + and − change the width. G shows a
+  magnifying glass, or shows it while held if you choose that in the reading settings.
 - Click the page to turn it. The reading settings draw each click layout, so you can see
   which part goes back and which goes on.
 - Crop white borders and change brightness, warmth or contrast. Greyscale and invert are

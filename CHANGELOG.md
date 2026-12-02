@@ -1,0 +1,45 @@
+# Changelog
+
+## 0.2.0
+
+### Sources moved to plugin repos (breaking)
+
+hon no longer has sources built in. Each source is now a signed Lua plugin, and other
+people publish them in source repos. After upgrading, `hon search` finds nothing until you
+add a repo and install its sources:
+
+```sh
+hon repo add <url>
+hon source list
+hon source install <id>
+```
+
+hon says so when no source is installed. Your reading progress and downloads stay as they
+were. [docs/plugins.md](docs/plugins.md) explains how to write a source or publish a repo.
+
+### New
+
+- AniList sync: `hon login anilist`, then hon and AniList keep the same chapter count.
+  Mihon reads that count too, so you can read on your phone and carry on in hon.
+- hon reads comics you already have: CBZ, ZIP, PDF and image folders, plus CBR, CB7 and
+  CBT through `bsdtar`. List their folders under `library` in the config.
+- `reader = "viewer"` opens chapters in your own viewer. With OpenComic, hon follows along
+  as you read and keeps the next chapters downloaded.
+- Title suggestions as you type a search.
+- hon-gui, a desktop app built on the same library. It isn't in the release downloads
+  yet: build it with `cargo install --locked --path crates/hon-gui`, or as a macOS app
+  with `packaging/macos/bundle.sh`.
+
+### Fixed
+
+- Webtoon strips fit the terminal's width, and the arrow keys don't skip most of a strip.
+- Titles from different sources are grouped even when their Unicode is written differently.
+- Chapter numbers like `1e3`, `+5` and `.5` are rejected.
+- `--source` picks between two series with the same title.
+- A failing source shows as unavailable instead of disappearing from the results.
+- `hon download --format cbz` downloads even when the chapter is already there as a PDF.
+- A title too long for the file system, such as a long Japanese one, is shortened.
+- Image PDFs made by other tools open, not only hon's own, and a page with no image (a
+  credits page) is skipped instead of failing the chapter.
+- An empty `HON_HOME` counts as unset, and `download_dir = "~"` means your home folder.
+- A source update can't install an older version of a source than the one you have.

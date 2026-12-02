@@ -437,6 +437,26 @@ impl<'a> Store<'a> {
         }
         let index = index::verify(&fetched.index_bytes, &fetched.minisig, &repo.pubkey)
             .map_err(|e| anyhow!("{at}: {e:#}"))?;
+        // A validly signed but older index (a stale mirror, a force-pushed remote) must not
+        // take an installed source back to an earlier version.
+        for row in self
+            .db
+            .plugin_sources()?
+            .iter()
+            .filter(|r| r.repo_id == repo.id)
+        {
+            if let Some(e) = index.sources.iter().find(|s| s.id == row.id)
+                && e.version < row.version
+            {
+                bail!(
+                    "{at} lists {} at version {}, older than the installed {}; \
+                     refusing to downgrade it",
+                    row.id,
+                    e.version,
+                    row.version
+                );
+            }
+        }
 
         let mut refusal = None;
         let mut added = None;

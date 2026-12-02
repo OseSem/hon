@@ -208,7 +208,8 @@ impl Http {
             if !throttled {
                 let resp = self.read(resp, url).await?;
                 let empty = resp.body.iter().all(u8::is_ascii_whitespace);
-                if !(status.is_success() && empty && opts.retry_empty) {
+                let no_content = status == StatusCode::NO_CONTENT;
+                if !(status.is_success() && !no_content && empty && opts.retry_empty) {
                     return Ok(resp);
                 }
             }
@@ -658,6 +659,19 @@ mod tests {
         let rt = runtime(&getter("{ retry_empty = false }"));
         let (status, _, body) = get(&rt, format!("{}/empty", server.uri())).await.unwrap();
         assert_eq!((status, body.as_str()), (200, ""));
+    }
+
+    #[tokio::test]
+    async fn no_content_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(path("/gone"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let rt = runtime(&getter("nil"));
+        let (status, _, body) = get(&rt, format!("{}/gone", server.uri())).await.unwrap();
+        assert_eq!((status, body.as_str()), (204, ""));
     }
 
     #[tokio::test]

@@ -57,7 +57,14 @@ pub async fn run(ctx: Ctx, start: Start) -> anyhow::Result<()> {
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let result = event_loop(&mut terminal, ctx, start, picker).await;
     ratatui::restore();
-    result
+    // Queued progress goes out with the terminal back, so a slow AniList shows as a note
+    // rather than a frozen screen.
+    if let Ok(Some(tracking)) = &result {
+        for note in tracking.finish().await {
+            eprintln!("{note}");
+        }
+    }
+    result.map(drop)
 }
 
 async fn event_loop(
@@ -65,7 +72,7 @@ async fn event_loop(
     ctx: Ctx,
     start: Start,
     picker: Picker,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Tracking>> {
     let reader_mode = ctx.config.reader;
     let viewer_reports_progress = opencomic::is_opencomic(ctx.config.viewer.as_deref());
     let viewer_is_gui = is_hon_gui(ctx.config.viewer.as_deref());
@@ -90,6 +97,7 @@ async fn event_loop(
     app.suggest = runtime.config.suggestions;
     app.source_name_width = source_name_width(&runtime.sources);
     app.has_sources = !runtime.sources.is_empty();
+    app.online_sources = !crate::commands::online(&runtime.sources).is_empty();
     app.tracking = runtime.tracking.is_some();
     loop {
         // DB effects run right here and answer with events, which may ask for more effects.
@@ -97,8 +105,7 @@ async fn event_loop(
             let mut events = Vec::new();
             for effect in std::mem::take(&mut effects) {
                 if effect == Effect::Quit {
-                    runtime.finish_tracking().await;
-                    return Ok(());
+                    return Ok(runtime.tracking.take());
                 }
                 events.extend(runtime.execute(effect, &app));
             }
@@ -129,8 +136,7 @@ async fn event_loop(
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => return Err(e.into()),
                 None => {
-                    runtime.finish_tracking().await;
-                    return Ok(());
+                    return Ok(runtime.tracking.take());
                 }
             },
         };
@@ -304,13 +310,6 @@ impl Runtime {
         }
     }
 
-    /// Sends what's queued before hon exits, waiting a moment at most.
-    async fn finish_tracking(&self) {
-        if let Some(t) = &self.tracking {
-            t.syncer.finish(track::FINISH_TIMEOUT).await;
-        }
-    }
-
     /// The open series' AniList link, when logged in.
     fn current_link(&self) -> Option<(i64, &Tracking, Option<hon_core::db::Link>)> {
         let t = self.tracking.as_ref()?;
@@ -367,7 +366,11 @@ impl Runtime {
         let mut events = match track::record(&self.db, t, *series, title, &choice) {
             Ok(said) if said.is_empty() => Vec::new(),
             Ok(said) => vec![AppEvent::Error(said)],
-            Err(e) => return vec![AppEvent::Error(format!("couldn't save the link: {e:#}"))],
+            // As a failed pull, so `hon read` stops waiting on AniList and opens the chapter.
+            Err(e) => {
+                let note = format!("couldn't save the link: {e:#}");
+                return vec![AppEvent::Pulled(0, Err(note))];
+            }
         };
         if matches!(choice, Choice::Link(_)) {
             events.extend(self.pull());
@@ -386,9 +389,11 @@ impl Runtime {
             .and_then(|()| self.db.progress(*series))
         {
             Ok(progress) => vec![AppEvent::Progress(progress)],
-            Err(e) => vec![AppEvent::Error(format!(
-                "couldn't take in AniList's progress: {e:#}"
-            ))],
+            // As a failed pull, so `hon read` still opens the chapter it was waiting on.
+            Err(e) => vec![AppEvent::Pulled(
+                id,
+                Err(format!("couldn't take in AniList's progress: {e:#}")),
+            )],
         }
     }
 
@@ -502,7 +507,10 @@ impl Runtime {
         let (dir, fmt) = (&self.config.download_dir, self.config.format);
         let viewer = self.config.viewer.clone();
         let storage = self.config.opencomic.clone();
-        if let Some(path) = existing_download(dir, title, n, fmt) {
+        // A comic on disk opens as it is, not copied into the download folder.
+        if let Some(path) =
+            hon_core::local::chapter_file(&ch).or_else(|| existing_download(dir, title, n, fmt))
+        {
             return finished(n, path, then_open, viewer.as_deref(), storage.as_deref());
         }
         let src = match self.source(source) {
@@ -778,6 +786,39 @@ mod tests {
         runtime.execute(load("A"), &app);
         runtime.execute(download(3), &app);
         assert!(runtime.current(next(&mut rx).await).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_local_chapter_opens_its_own_file() {
+        let (dir, mut runtime, _rx) = fake_runtime();
+        let app = App::new(Start::Search, Reader::Terminal).0;
+        let file = dir.path().join("Berserk 012.cbz");
+        std::fs::write(&file, b"x").unwrap();
+        runtime.execute(
+            Effect::LoadProgress {
+                keys: vec!["berserk".into()],
+                title: "Berserk".into(),
+            },
+            &app,
+        );
+        let ch = ChapterRef {
+            source: hon_core::local::id(),
+            id: file.to_string_lossy().into_owned(),
+            ..chapter(12)
+        };
+        let done = runtime.execute(
+            Effect::Download {
+                source: ch.source.clone(),
+                ch,
+                then_open: false,
+            },
+            &app,
+        );
+        assert!(
+            matches!(&done[..], [AppEvent::Downloaded(_, Ok(path))] if *path == file),
+            "{done:?}"
+        );
+        assert!(!dir.path().join("downloads").join("Berserk").exists());
     }
 
     fn page(url: &str) -> PageRef {
@@ -1210,7 +1251,7 @@ mod tests {
                 .execute(Effect::SetRead(n(2), true), &app)
                 .is_empty()
         );
-        runtime.finish_tracking().await;
+        runtime.tracking.take().unwrap().finish().await;
         assert_eq!(
             *tracker.saves.lock().unwrap(),
             [(105398, 2, Status::Current)]

@@ -47,8 +47,15 @@ pub fn save(path: &Path, login: &Login) -> anyhow::Result<()> {
     }
     // Written beside and renamed over, so the token is never in a file others can read.
     let tmp = path.with_extension("json.tmp");
+    // A leftover tmp file would keep its own mode, so `create_new` starts from scratch.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("removing {}", tmp.display()));
+        }
+        _ => {}
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options

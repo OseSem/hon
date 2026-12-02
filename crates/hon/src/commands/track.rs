@@ -403,7 +403,7 @@ pub async fn track(
     need_sources(ctx)?;
     let source = source.map(|s| resolve_source(ctx, s)).transpose()?;
     let outcome = search_all(&ctx.sources, title).await;
-    let (group, _) = resolve_title(ctx, title, source.as_ref(), &outcome)?;
+    let (group, _) = resolve_title(&ctx.sources, title, source.as_ref(), &outcome)?;
     let series = ctx.db.series(&group.keys, &group.title)?;
     let current = ctx.db.link(series.id, ANILIST, &t.account())?;
     let matches = with_timeout(t.tracker.search(&group.title))

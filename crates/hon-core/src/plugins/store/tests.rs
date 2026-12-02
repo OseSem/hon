@@ -425,6 +425,30 @@ async fn update_moves_sources_and_libs_together() {
 }
 
 #[tokio::test]
+async fn update_refuses_an_older_index() {
+    let server = site().await;
+    let env = Env::new();
+    let store = env.store();
+    let mut repo = repo_with_t(&server.uri());
+    let bumped = format!("-- v2\n{}", plugin("t", &server.uri()));
+    repo.source("t", 2, &bumped, json!({}));
+    repo.publish();
+    store.add_repo(repo.path(), false, None).await.unwrap();
+    store.install("t").await.unwrap();
+
+    repo.source("t", 1, &plugin("t", &server.uri()), json!({}));
+    repo.publish();
+    let report = store.update(None).await.unwrap();
+    assert!(report.changed.is_empty());
+    assert!(
+        report.failed[0].1.contains("refusing to downgrade"),
+        "{report:?}"
+    );
+    assert_eq!(env.row("t").version, 2);
+    assert_eq!(env.row("t").sha256, sha256_hex(bumped.as_bytes()));
+}
+
+#[tokio::test]
 async fn update_available_shows_after_refresh() {
     let env = Env::new();
     let store = env.store();

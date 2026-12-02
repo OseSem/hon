@@ -45,6 +45,11 @@ pub struct LocalChapter {
     pub path: PathBuf,
 }
 
+/// The file or folder a Local chapter is read from (its id); `None` for another source's.
+pub fn chapter_file(ch: &ChapterRef) -> Option<PathBuf> {
+    (ch.source.slug() == SLUG).then(|| PathBuf::from(&ch.id))
+}
+
 impl LocalSeries {
     pub fn manga(&self) -> MangaRef {
         MangaRef {
@@ -348,11 +353,6 @@ impl ChapterFiles {
                 url: format!("{SCHEME}{i}:{}", path.display()),
             })
             .collect())
-    }
-
-    /// Whether `page` is one of a chapter file's.
-    pub fn is_local(page: &PageRef) -> bool {
-        page.url.starts_with(SCHEME)
     }
 
     pub async fn fetch(&self, page: &PageRef) -> anyhow::Result<Vec<u8>> {

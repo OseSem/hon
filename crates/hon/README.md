@@ -97,7 +97,7 @@ Ctrl-C quits from any screen.
 | m | mark read or unread |
 | s | switch source |
 | t | pick the series' AniList entry (when logged in) |
-| Esc | back to search |
+| Esc | back to search; after `hon read`, Esc or q quits |
 
 **Reader**
 
