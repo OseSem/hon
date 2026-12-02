@@ -1129,7 +1129,6 @@ impl App {
             .and_then(Option::as_ref)
     }
 
-    /// Takes in the reader's settings, which change as you read.
     /// Takes in the reader's settings and bookmarks, which change as you read.
     fn save_settings(&mut self, tab: usize) {
         let Some(reader) = self.tabs.get(tab).and_then(|t| t.reader.as_ref()) else {
@@ -1343,7 +1342,26 @@ impl App {
                 if matches!(change, Pref::Covers(true)) {
                     return Task::batch([self.refresh_library(), self.load_trending()]);
                 }
-                Task::none()
+                // Open readers read the new way too. Strip or pages stays each series' own.
+                let setting = match change {
+                    Pref::RightToLeft(on) => Some(reader::Setting::RightToLeft(on)),
+                    Pref::TwoPages(on) => Some(reader::Setting::TwoPages(on)),
+                    Pref::Fit(f) => Some(reader::Setting::Fit(f)),
+                    Pref::Backdrop(b) => Some(reader::Setting::Backdrop(b)),
+                    _ => None,
+                };
+                let Some(setting) = setting else {
+                    return Task::none();
+                };
+                let mut tasks = Vec::new();
+                for tab in &mut self.tabs {
+                    let id = tab.id;
+                    if let Some(reader) = &mut tab.reader {
+                        let (task, _) = reader.update(reader::Msg::Set(setting), &ctx, &self.rt);
+                        tasks.push(task.map(move |m| Message::Reader(id, m)));
+                    }
+                }
+                Task::batch(tasks)
             }
             Message::Theme(look) => {
                 self.prefs.theme = look;
@@ -1694,9 +1712,15 @@ impl App {
                 let Some(reader) = &mut self.tabs[i].reader else {
                     return Task::none();
                 };
+                let before = (reader.settings(), reader.bookmarks().to_vec());
                 let (task, note) = reader.update(msg, &ctx, &self.rt);
+                let changed = (reader.settings(), reader.bookmarks().to_vec()) != before;
                 self.notes.extend(note);
-                self.save_settings(i);
+                // Only what this reader changed: its copy of the settings is from when it
+                // opened, and would undo what was set on the Settings screen since.
+                if changed {
+                    self.save_settings(i);
+                }
                 task.map(move |m| Message::Reader(id, m))
             }
             Message::SelectTab(to) => self.select_tab(to),
