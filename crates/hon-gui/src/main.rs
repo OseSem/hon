@@ -3,6 +3,7 @@
 //! as the terminal app, so either one picks up where the other left off.
 
 mod covers;
+mod downloads;
 #[cfg(target_os = "macos")]
 mod glass;
 mod instance;
@@ -30,8 +31,10 @@ use hon::commands::Ctx;
 use hon::commands::all_chapters;
 use hon::commands::track::{Choice as LinkChoice, Tracking, note, record, take_in, with_timeout};
 use hon::config::{Config, Paths, Setting, collapse_home};
-use hon_core::db::{Db, LibraryEntry, Link, Progress, Series, resume_chapter, resume_page};
-use hon_core::download::downloaded;
+use hon_core::db::{
+    Db, LibraryEntry, Link, NewChapter, Progress, Series, resume_chapter, resume_page,
+};
+use hon_core::download::{delete_chapter, downloaded, existing_download};
 use hon_core::local::{LocalSeries, LocalSource};
 use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
 use hon_core::plugins::store::Store;
@@ -55,6 +58,12 @@ const WINDOW: Size = Size::new(1180.0, 900.0);
 const SEARCH_INPUT: &str = "search";
 /// How long fetching the whole AniList list may take.
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Starting hon looks for new chapters when the last look is older than this, in seconds.
+const CHECK_EVERY: i64 = 60 * 60;
+/// Library series looked up at once when looking for new chapters.
+const CHECKS_AT_ONCE: usize = 4;
+/// New chapters the Updates screen lists.
+const UPDATES_SHOWN: usize = 200;
 
 fn main() -> iced::Result {
     abort_on_panic();
@@ -310,8 +319,12 @@ fn abort_on_panic() {
 pub enum Screen {
     Home,
     Library(Shelf),
+    /// Chapters found since the library's series were first listed.
+    Updates,
     /// Every series read, most recently first, in the library or not.
     History,
+    /// Chapters downloading, waiting to, or failed.
+    Downloads,
     /// Trending manga, and search results.
     Discover,
     /// The repos sources come from, and the sources to install from them.
@@ -368,6 +381,7 @@ pub enum Pref {
     OneWindow(bool),
     CoverColors(bool),
     Glass(bool),
+    CheckOnStart(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -486,6 +500,21 @@ pub enum Message {
     /// AniList's number for a series opened (series id, entry id), or the note to show
     /// when it couldn't be asked and that's worth saying.
     Pulled(i64, i64, Result<u32, Option<String>>),
+    Download(downloads::Msg),
+    /// Downloads chapter `index` of the series shown.
+    DownloadChapter(usize),
+    /// Downloads several chapters of the series shown.
+    DownloadMany(views::Batch),
+    /// Downloads the new chapter at this index of the updates.
+    DownloadNew(usize),
+    /// Deletes the download of a chapter of the series shown.
+    DeleteDownload(ChapterNo),
+    /// Opens a series' reader at a chapter.
+    ReadChapter(i64, ChapterNo),
+    /// Looks for new chapters of every library series.
+    CheckUpdates,
+    /// A library series as its sources list it now.
+    Checked(i64, Box<Looked>),
 }
 
 impl Message {
@@ -580,6 +609,33 @@ pub struct App {
     /// The chapter `read_first` opens, instead of where reading left off.
     read_at: Option<ChapterNo>,
     newest_first: bool,
+    pub downloads: downloads::Queue,
+    /// Unread chapters of each series the sources have listed, by series id.
+    pub unread: HashMap<i64, u32>,
+    /// The latest new chapters, and whether each is downloaded.
+    pub updates: Vec<(NewChapter, bool)>,
+    /// Looking for new chapters, this far.
+    pub checking: Option<Checking>,
+    /// New chapters found since the Updates screen was last shown.
+    pub unseen: usize,
+}
+
+/// What looking a library series up for new chapters found.
+#[derive(Debug, Clone)]
+pub enum Looked {
+    /// From the sources it was found on before.
+    Known(Option<TitleGroup>),
+    /// By searching every source, for a series not found on any yet.
+    Searched(Arc<SearchOutcome>),
+}
+
+/// How far a look for new chapters is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checking {
+    pub done: usize,
+    pub total: usize,
+    /// New chapters found so far.
+    pub found: usize,
 }
 
 /// A place Back left, and what Forward needs to go there again.
@@ -734,6 +790,29 @@ impl SeriesView {
         Some((index, p.last_page.unwrap_or(0)))
     }
 
+    /// The chapters `batch` downloads: those not downloaded yet, from a source.
+    pub fn to_download(&self, batch: views::Batch) -> Vec<ChapterRef> {
+        let unread = |c: &&ChapterRef| !self.progress.get(&c.number).is_some_and(|p| p.read);
+        let wanted = |c: &&ChapterRef| downloadable(c) && !self.downloaded(c.number);
+        let pick = |chapters: &[ChapterRef], unread_only: bool, n: usize| -> Vec<ChapterRef> {
+            chapters
+                .iter()
+                .filter(|c| !unread_only || unread(c))
+                .filter(wanted)
+                .take(n)
+                .cloned()
+                .collect()
+        };
+        match batch {
+            views::Batch::Next(n) => {
+                let from = self.resume().map_or(0, |(i, _)| i);
+                pick(&self.chapters[from..], true, n)
+            }
+            views::Batch::Unread => pick(&self.chapters, true, usize::MAX),
+            views::Batch::All => pick(&self.chapters, false, usize::MAX),
+        }
+    }
+
     pub fn read_count(&self) -> usize {
         self.chapters
             .iter()
@@ -806,6 +885,22 @@ fn find_group(db: &Db, id: i64, outcome: &SearchOutcome) -> anyhow::Result<Optio
         }
     }
     Ok(None)
+}
+
+/// Remembers every chapter a series' sources list, the source with the most first.
+/// Returns how many are new.
+fn record_listed(db: &Db, id: i64, group: &TitleGroup) -> anyhow::Result<usize> {
+    let chapters: Vec<ChapterRef> = group
+        .sources
+        .iter()
+        .flat_map(|s| s.chapters.iter().cloned())
+        .collect();
+    db.record_chapters(id, &chapters)
+}
+
+/// Whether a chapter comes from a source it can be downloaded from, not from disk.
+fn downloadable(ch: &ChapterRef) -> bool {
+    ch.source != local::id() && ch.source.slug() != hon_core::local::SLUG
 }
 
 /// The key a cover is cached under.
@@ -894,6 +989,11 @@ impl App {
             read_first: false,
             read_at: None,
             newest_first: true,
+            downloads: downloads::Queue::default(),
+            unread: HashMap::new(),
+            updates: Vec::new(),
+            checking: None,
+            unseen: 0,
         };
         if app.welcome.is_some()
             && let (Some(page), Ok(ctx)) = (&mut app.sources_page, &app.ctx)
@@ -915,6 +1015,9 @@ impl App {
         }
         if let Ok(ctx) = app.ctx.clone() {
             tasks.push(app.launch(&ctx, launch));
+        }
+        if app.welcome.is_none() && app.check_due() {
+            tasks.push(app.update(Message::CheckUpdates));
         }
         (app, Task::batch(tasks))
     }
@@ -1036,11 +1139,16 @@ impl App {
             Ok(saved) => self.saved = saved,
             Err(e) => self.notes.push(format!("{e:#}")),
         }
+        match ctx.db.unread_counts() {
+            Ok(unread) => self.unread = unread,
+            Err(e) => self.notes.push(format!("{e:#}")),
+        }
         for item in &mut self.shelf_local {
             if item.id.is_none() {
                 item.id = ctx.db.find_series(&item.series.keys()).ok().flatten();
             }
         }
+        self.refresh_updates();
         let wanted: Vec<(String, Option<i64>)> = self
             .library
             .iter()
@@ -1380,6 +1488,10 @@ impl App {
                         }
                         Task::none()
                     }
+                    Screen::Updates => {
+                        self.unseen = 0;
+                        self.refresh_library()
+                    }
                     _ => self.refresh_library(),
                 }
             }
@@ -1398,6 +1510,7 @@ impl App {
                     Pref::OneWindow(on) => self.prefs.one_window = on,
                     Pref::CoverColors(on) => self.prefs.cover_colors = on,
                     Pref::Glass(on) => self.prefs.glass = on,
+                    Pref::CheckOnStart(on) => self.prefs.check_on_start = on,
                     Pref::Tabs(on) => {
                         self.prefs.tabs = on;
                         // Without tabs only the one shown stays open.
@@ -1659,6 +1772,9 @@ impl App {
                 let view = &mut self.tabs[i].series;
                 match group {
                     Some(group) => {
+                        if let Err(e) = record_listed(&ctx.db, id, &group) {
+                            self.notes.push(format!("{e:#}"));
+                        }
                         view.set_group(*group);
                         let pull = self.pull(&ctx, i);
                         // `opening` is cleared when Show chapters or Esc cancels the read.
@@ -1685,7 +1801,9 @@ impl App {
                 });
                 match found {
                     Ok(group) => {
-                        if let Err(e) = remember_sources(&ctx.db, id, &group) {
+                        let remembered = remember_sources(&ctx.db, id, &group)
+                            .and_then(|()| record_listed(&ctx.db, id, &group));
+                        if let Err(e) = remembered {
                             self.notes.push(format!("{e:#}"));
                         }
                         self.tabs[i].series.set_group(group);
@@ -1792,6 +1910,106 @@ impl App {
                     Err(e) => self.notes.push(format!("{e:#}")),
                 }
                 Task::none()
+            }
+            Message::Download(msg) => self.on_download(msg),
+            Message::DownloadChapter(i) => {
+                if let Some(view) = self.series()
+                    && let Some(ch) = view.chapters().get(i).cloned()
+                {
+                    let (id, title) = (view.series.id, view.series.title.clone());
+                    self.downloads.push(id, &title, ch);
+                }
+                self.start_download()
+            }
+            Message::DownloadMany(batch) => {
+                if let Some(view) = self.series() {
+                    let (id, title) = (view.series.id, view.series.title.clone());
+                    for ch in view.to_download(batch) {
+                        self.downloads.push(id, &title, ch);
+                    }
+                }
+                self.start_download()
+            }
+            Message::DownloadNew(i) => {
+                let Some((new, _)) = self.updates.get(i) else {
+                    return Task::none();
+                };
+                let source = self
+                    .plugin_sources()
+                    .into_iter()
+                    .find(|s| s.id().slug() == new.source)
+                    .map(|s| s.id());
+                let Some(source) = source else {
+                    let note = format!("{} isn't installed any more", new.source);
+                    self.notes.push(note);
+                    return Task::none();
+                };
+                let chapter = ChapterRef {
+                    source,
+                    id: new.source_chapter.clone(),
+                    number: new.chapter,
+                    title: new.title.clone(),
+                    published: None,
+                };
+                let (id, title) = (new.series.id, new.series.title.clone());
+                self.downloads.push(id, &title, chapter);
+                self.start_download()
+            }
+            Message::DeleteDownload(n) => {
+                let dir = self.download_dir();
+                let Some(i) = self.active else {
+                    return Task::none();
+                };
+                let view = &mut self.tabs[i].series;
+                if let Some((_, path)) = view.downloads.iter().find(|(m, _)| *m == n)
+                    && let Err(e) = delete_chapter(path)
+                {
+                    self.notes.push(format!("{e:#}"));
+                }
+                view.downloads = downloaded(&dir, &view.series.title);
+                view.rebuild();
+                self.refresh_updates();
+                Task::none()
+            }
+            Message::ReadChapter(id, n) => self.open_by_id(&ctx, id, true, Some(n)),
+            Message::CheckUpdates => self.check_updates(),
+            Message::Checked(id, looked) => {
+                let group = match *looked {
+                    Looked::Known(group) => group,
+                    Looked::Searched(outcome) => match find_group(&ctx.db, id, &outcome) {
+                        Ok(group) => group,
+                        Err(e) => {
+                            self.notes.push(format!("{e:#}"));
+                            None
+                        }
+                    },
+                };
+                let found = group.map_or(Ok(0), |group| {
+                    remember_sources(&ctx.db, id, &group)
+                        .and_then(|()| record_listed(&ctx.db, id, &group))
+                });
+                let found = found.unwrap_or_else(|e| {
+                    self.notes.push(format!("{e:#}"));
+                    0
+                });
+                if self.screen != Screen::Updates || self.series().is_some() {
+                    self.unseen += found;
+                }
+                let Some(checking) = &mut self.checking else {
+                    return Task::none();
+                };
+                checking.done += 1;
+                checking.found += found;
+                if let Ok(unread) = ctx.db.unread_counts() {
+                    self.unread = unread;
+                }
+                if checking.done < checking.total {
+                    return Task::none();
+                }
+                self.checking = None;
+                self.prefs.checked_at = Some(hon_core::db::now());
+                self.save_prefs();
+                self.refresh_library()
             }
             Message::SortChapters => {
                 self.newest_first = !self.newest_first;
@@ -2334,6 +2552,128 @@ impl App {
             .as_ref()
             .map(|c| c.download_dir.clone())
             .unwrap_or_default()
+    }
+
+    fn format(&self) -> hon_core::download::Format {
+        self.config.as_ref().map(|c| c.format).unwrap_or_default()
+    }
+
+    fn on_download(&mut self, msg: downloads::Msg) -> Task<Message> {
+        use downloads::Msg;
+        match msg {
+            Msg::Progress(id, done, total) => self.downloads.progress(id, done, total),
+            Msg::Done(id, result) => {
+                if let Some(job) = self.downloads.finish(id, &result)
+                    && result.is_ok()
+                {
+                    self.downloaded_into(job.series);
+                }
+            }
+            Msg::Cancel(id) => {
+                self.downloads.cancel(id);
+            }
+            Msg::Retry(id) => self.downloads.retry(id),
+            Msg::ClearFailed => self.downloads.failed.clear(),
+        }
+        self.start_download()
+    }
+
+    /// Starts the next chapter waiting, when none is downloading.
+    fn start_download(&mut self) -> Task<Message> {
+        let sources: Vec<Arc<dyn Source>> = self.plugin_sources().into_iter().cloned().collect();
+        let (dir, format) = (self.download_dir(), self.format());
+        self.downloads
+            .start(&self.rt, &sources, dir, format)
+            .map(Message::Download)
+    }
+
+    /// Shows a chapter of series `id` that finished downloading.
+    fn downloaded_into(&mut self, id: i64) {
+        let dir = self.download_dir();
+        for tab in &mut self.tabs {
+            let view = &mut tab.series;
+            if view.series.id == id {
+                view.downloads = downloaded(&dir, &view.series.title);
+                view.rebuild();
+            }
+        }
+        self.refresh_updates();
+    }
+
+    /// Reads the new chapters again, and which are downloaded.
+    fn refresh_updates(&mut self) {
+        let Ok(ctx) = &self.ctx else {
+            return;
+        };
+        let (dir, format) = (self.download_dir(), self.format());
+        match ctx.db.new_chapters(UPDATES_SHOWN) {
+            Ok(new) => {
+                self.updates = new
+                    .into_iter()
+                    .map(|c| {
+                        let here = existing_download(&dir, &c.series.title, c.chapter, format);
+                        (c, here.is_some())
+                    })
+                    .collect();
+            }
+            Err(e) => self.notes.push(format!("{e:#}")),
+        }
+    }
+
+    /// Whether starting hon should look for new chapters.
+    fn check_due(&self) -> bool {
+        self.prefs.check_on_start
+            && self
+                .prefs
+                .checked_at
+                .is_none_or(|at| hon_core::db::now() - at >= CHECK_EVERY)
+    }
+
+    /// Looks every library series up on its sources, a few at a time, for new chapters.
+    fn check_updates(&mut self) -> Task<Message> {
+        let Ok(ctx) = self.ctx.clone() else {
+            return Task::none();
+        };
+        if self.checking.is_some() {
+            return Task::none();
+        }
+        let series = match ctx.db.library_series() {
+            Ok(series) => series,
+            Err(e) => {
+                self.notes.push(format!("{e:#}"));
+                return Task::none();
+            }
+        };
+        let sources: Vec<Arc<dyn Source>> = self.plugin_sources().into_iter().cloned().collect();
+        if series.is_empty() || sources.is_empty() {
+            return Task::none();
+        }
+        self.checking = Some(Checking {
+            done: 0,
+            total: series.len(),
+            found: 0,
+        });
+        let turns = Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE));
+        let tasks: Vec<Task<Message>> = series
+            .into_iter()
+            .map(|s| {
+                let entries = known_entries(&ctx, &sources, s.id);
+                let (sources, turns) = (sources.clone(), turns.clone());
+                let job = self.rt.spawn(async move {
+                    let _turn = turns.acquire_owned().await;
+                    if entries.is_empty() {
+                        Looked::Searched(Arc::new(search_all(&sources, &s.title).await))
+                    } else {
+                        Looked::Known(known(&entries, &s.title).await)
+                    }
+                });
+                let id = s.id;
+                Task::perform(job, move |looked| {
+                    Message::Checked(id, Box::new(looked.unwrap_or(Looked::Known(None))))
+                })
+            })
+            .collect();
+        Task::batch(tasks)
     }
 
     /// Reads the library folders again, off the UI thread.
@@ -3152,7 +3492,9 @@ impl App {
                 match self.screen {
                     Screen::Home => views::home(self),
                     Screen::Library(shelf) => views::library(self, shelf),
+                    Screen::Updates => views::updates(self),
                     Screen::History => views::history(self),
+                    Screen::Downloads => views::downloads(self),
                     Screen::Discover => views::discover(self),
                     Screen::Sources => match &self.sources_page {
                         Some(page) => views::page(page.view().map(Message::Sources)),
@@ -3205,6 +3547,16 @@ impl App {
 
     pub fn library_entries(&self) -> &[LibraryEntry] {
         &self.library
+    }
+
+    #[cfg(test)]
+    pub fn saved_series(&self) -> &[Series] {
+        &self.saved
+    }
+
+    #[cfg(test)]
+    pub fn newest_first(&self) -> bool {
+        self.newest_first
     }
 
     pub fn data_dir(&self) -> Option<&std::path::Path> {

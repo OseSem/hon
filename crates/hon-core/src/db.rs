@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{ChapterNo, MangaRef, SourceId};
+use crate::model::{ChapterNo, ChapterRef, MangaRef, SourceId};
 
 const MIGRATIONS: &[&str] = &[
     "
@@ -73,6 +73,32 @@ const LIBRARY_TABLE: &str = "
     CREATE TABLE IF NOT EXISTS library (
       series_id INTEGER PRIMARY KEY REFERENCES series(id), added_at INTEGER NOT NULL);
 ";
+
+/// Every chapter the sources listed for a series, and when hon first saw it, for unread
+/// counts and the chapters new since the last check. `found_at` is `NULL` for chapters that
+/// aren't new: the series' first listing, and ones older than the newest known then. Not a
+/// migration, for the same reason as `PLUGIN_TABLES`.
+const CHAPTER_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS series_chapter (
+      series_id INTEGER NOT NULL REFERENCES series(id), chapter TEXT NOT NULL,
+      title TEXT, published INTEGER, found_at INTEGER,
+      source TEXT NOT NULL, source_chapter TEXT NOT NULL,
+      PRIMARY KEY (series_id, chapter));
+";
+
+/// A chapter that turned up after its library series was first listed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewChapter {
+    pub series: Series,
+    pub chapter: ChapterNo,
+    pub title: Option<String>,
+    /// The slug of the source that listed it first, and its id there.
+    pub source: String,
+    pub source_chapter: String,
+    /// Unix seconds of when hon first saw it.
+    pub found_at: i64,
+    pub read: bool,
+}
 
 /// A series' entry on a source, as `Db::series_sources` returns it.
 #[derive(Clone, Debug, PartialEq)]
@@ -196,6 +222,7 @@ impl Db {
         conn.execute_batch(TRACK_TABLES)?;
         conn.execute_batch(SOURCE_TABLES)?;
         conn.execute_batch(LIBRARY_TABLE)?;
+        conn.execute_batch(CHAPTER_TABLE)?;
         Ok(Db { conn })
     }
 
@@ -371,6 +398,106 @@ impl Db {
                 series,
                 chapter,
                 progress,
+                read,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Remembers the chapters a source listed for `series`, and returns how many are new. A
+    /// chapter is new when the series was listed before and the chapter comes after every
+    /// chapter known then, so a series' first listing, or a source added later that fills
+    /// gaps, doesn't count. A chapter several sources list keeps the first one's entry.
+    pub fn record_chapters(&self, series: i64, chapters: &[ChapterRef]) -> anyhow::Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let latest = {
+            let mut stmt = tx.prepare("SELECT chapter FROM series_chapter WHERE series_id = ?1")?;
+            let known = stmt.query_map([series], |r| r.get::<_, String>(0))?;
+            let mut latest = None;
+            for chapter in known {
+                latest = latest.max(ChapterNo::parse(&chapter?));
+            }
+            latest
+        };
+        let now = now();
+        let mut new = 0;
+        for ch in chapters {
+            let found_at = latest.filter(|&l| ch.number > l).map(|_| now);
+            let added = tx.execute(
+                "INSERT OR IGNORE INTO series_chapter
+                   (series_id, chapter, title, published, found_at, source, source_chapter)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    series,
+                    ch.number.to_string(),
+                    ch.title,
+                    ch.published.map(|t| t.as_second()),
+                    found_at,
+                    ch.source.slug(),
+                    ch.id,
+                ],
+            )?;
+            if added > 0 && found_at.is_some() {
+                new += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// How many listed chapters of each series aren't read, by series id. A series never
+    /// listed isn't in it.
+    pub fn unread_counts(&self) -> anyhow::Result<HashMap<i64, u32>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.series_id, SUM(CASE WHEN COALESCE(p.read, 0) THEN 0 ELSE 1 END)
+             FROM series_chapter c
+             LEFT JOIN chapter_progress p ON p.series_id = c.series_id AND p.chapter = c.chapter
+             GROUP BY c.series_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The newest `limit` chapters found after their library series was first listed,
+    /// most recently found first.
+    pub fn new_chapters(&self, limit: usize) -> anyhow::Result<Vec<NewChapter>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.title, c.chapter, c.title, c.found_at, COALESCE(p.read, 0),
+                    c.source, c.source_chapter
+             FROM series_chapter c
+             JOIN library l ON l.series_id = c.series_id
+             JOIN series s ON s.id = c.series_id
+             LEFT JOIN chapter_progress p ON p.series_id = c.series_id AND p.chapter = c.chapter
+             WHERE c.found_at IS NOT NULL
+             ORDER BY c.found_at DESC, s.id DESC, CAST(c.chapter AS REAL) DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok((
+                Series {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                },
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (series, chapter, title, found_at, read, source, source_chapter) = row?;
+            let chapter = ChapterNo::parse(&chapter)
+                .ok_or_else(|| anyhow!("invalid chapter number in database: {chapter:?}"))?;
+            out.push(NewChapter {
+                series,
+                chapter,
+                title,
+                source,
+                source_chapter,
+                found_at,
                 read,
             });
         }
@@ -827,6 +954,75 @@ mod tests {
             id + 1,
             "finding learned no keys"
         );
+    }
+
+    fn listed(numbers: &[&str]) -> Vec<ChapterRef> {
+        numbers
+            .iter()
+            .map(|n| ChapterRef {
+                source: alpha(),
+                id: n.to_string(),
+                number: ch(n),
+                title: Some(format!("Title {n}")),
+                published: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_chapters_after_the_first_listing_and_the_newest_known_are_new() {
+        let db = Db::open_in_memory().unwrap();
+        let a = sid(&db, "a");
+        db.add_to_library(a).unwrap();
+        assert_eq!(db.record_chapters(a, &listed(&["1", "2", "3"])).unwrap(), 0);
+        assert!(db.new_chapters(10).unwrap().is_empty(), "first listing");
+        // Listing the same chapters again, or one filling a gap, finds nothing new.
+        assert_eq!(
+            db.record_chapters(a, &listed(&["1", "2", "2.5", "3"]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(db.record_chapters(a, &listed(&["3", "4", "5"])).unwrap(), 2);
+        assert_eq!(db.record_chapters(a, &listed(&["4", "5"])).unwrap(), 0);
+        let new = db.new_chapters(10).unwrap();
+        let numbers: Vec<String> = new.iter().map(|c| c.chapter.to_string()).collect();
+        assert_eq!(numbers, ["5", "4"], "newest first");
+        assert_eq!(new[0].title.as_deref(), Some("Title 5"));
+        assert_eq!(
+            (new[0].source.as_str(), new[0].source_chapter.as_str()),
+            ("alpha", "5")
+        );
+        assert!(!new[0].read);
+        db.set_read(a, ch("5"), true).unwrap();
+        assert!(db.new_chapters(10).unwrap()[0].read);
+        assert_eq!(db.new_chapters(1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn new_chapters_are_the_library_series_only() {
+        let db = Db::open_in_memory().unwrap();
+        let a = sid(&db, "a");
+        db.record_chapters(a, &listed(&["1"])).unwrap();
+        db.record_chapters(a, &listed(&["2"])).unwrap();
+        assert!(db.new_chapters(10).unwrap().is_empty());
+        db.add_to_library(a).unwrap();
+        assert_eq!(db.new_chapters(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unread_counts_are_listed_chapters_not_read() {
+        let db = Db::open_in_memory().unwrap();
+        let (a, b) = (sid(&db, "a"), sid(&db, "b"));
+        db.record_chapters(a, &listed(&["1", "2", "3"])).unwrap();
+        db.set_read(a, ch("1"), true).unwrap();
+        db.save_page(a, ch("2"), &alpha(), 3, 20).unwrap();
+        // Read chapters the sources don't list don't count.
+        db.set_read(a, ch("9"), true).unwrap();
+        let counts = db.unread_counts().unwrap();
+        assert_eq!(counts.get(&a), Some(&2));
+        assert_eq!(counts.get(&b), None, "never listed");
+        db.set_all_read(a, &[ch("2"), ch("3")]).unwrap();
+        assert_eq!(db.unread_counts().unwrap().get(&a), Some(&0));
     }
 
     #[test]

@@ -76,6 +76,21 @@ As in Mihon, the library holds what you add with "Add to library" on a series' p
 the same button takes it out again. Reading a series doesn't add it. Everything you've
 read is in History, by the day you last read it.
 
+### Downloads
+
+The button at the end of each chapter downloads it, and the Download menu on a series' page
+takes the next 1, 5 or 10 unread chapters, every unread one, or all of them. Chapters
+download one at a time, in the format and folder set under Settings → Library, and
+Downloads in the sidebar shows how far along they are while any are waiting or failed.
+A downloaded chapter reads from disk, and its trash button deletes it.
+
+### Updates
+
+When hon-gui starts, at most once an hour, it looks up every library series on the sources
+it was found on and lists the chapters that are new since the last look under Updates.
+Check now looks again, and Settings → Library turns the look at start off. Library covers
+show how many chapters are unread.
+
 ### Tabs
 
 Each series you read gets a tab, and the library is the first tab. A series page you only
