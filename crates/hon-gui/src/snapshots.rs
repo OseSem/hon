@@ -111,6 +111,25 @@ impl Harness {
         }
     }
 
+    /// Draws the screen afresh, as after it was away, and hands the app what it says: a
+    /// scrollable new to the screen reports where it starts.
+    pub fn redraw(&mut self) {
+        let messages: Vec<Message> = {
+            let mut ui = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                self.size,
+                self.app.view(),
+            );
+            ui.simulate([iced::Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            ))]);
+            ui.into_messages().collect()
+        };
+        for message in messages {
+            self.send(message);
+        }
+    }
+
     /// The reader's strip as it is now: scrolled where the reader has it.
     pub fn shot_reader(&self, name: &str) {
         let y = self

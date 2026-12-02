@@ -402,6 +402,9 @@ pub struct Reader {
     pointer: Option<Point>,
     /// When auto-scroll last moved the strip, while it runs.
     autoscroll: Option<Instant>,
+    /// Shown again, so the strip is drawn anew: the first offset it reports may be its own
+    /// start, not where the reading is.
+    restoring: bool,
 }
 
 pub struct Opening {
@@ -475,6 +478,7 @@ impl Reader {
             transition: None,
             pointer: None,
             autoscroll: None,
+            restoring: false,
         };
         (reader, task)
     }
@@ -733,6 +737,9 @@ impl Reader {
     fn scrolled(&mut self, y: f32, ctx: &Ctx, rt: &Handle) -> (Task<Msg>, Option<String>) {
         if self.mode() != Mode::Strip {
             return (Task::none(), None);
+        }
+        if std::mem::take(&mut self.restoring) && (y - self.offset).abs() > 1.0 {
+            return (self.scroll_to_offset(), None);
         }
         self.offset = y;
         let (follow, mut note) = self.follow(ctx, rt);
@@ -1196,6 +1203,17 @@ impl Reader {
     /// In page mode fit to width or height, a new page starts at its top left.
     fn top_of_page(&self) -> Task<Msg> {
         operation::scroll_to(PAGE_ID, AbsoluteOffset { x: 0.0, y: 0.0 })
+    }
+
+    /// Shown again after something else was. The strip is drawn anew, starting at its top
+    /// or where another tab's was, so it goes back to where the reading is, and what it
+    /// reports before it's there is passed over.
+    pub fn shown_again(&mut self) -> Task<Msg> {
+        if self.mode() != Mode::Strip {
+            return Task::none();
+        }
+        self.restoring = true;
+        self.scroll_to_offset()
     }
 
     fn scroll_to_offset(&self) -> Task<Msg> {

@@ -568,6 +568,8 @@ pub struct App {
     active: Option<usize>,
     /// The id the next tab gets.
     next_tab: u64,
+    /// What `shown_reader` was after the last message.
+    reader_on_screen: Option<(u64, bool)>,
     window: Size,
     notes: Vec<String>,
     trending: Vec<Trend>,
@@ -884,6 +886,7 @@ impl App {
             tabs: Vec::new(),
             active: None,
             next_tab: 0,
+            reader_on_screen: None,
             window: WINDOW,
             notes: Vec::new(),
             trending: Vec::new(),
@@ -1326,6 +1329,38 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        Task::batch([task, self.reader_shown()])
+    }
+
+    /// The reader on screen and how it's wrapped: its widgets, and the strip's scroll
+    /// position with them, are new when this changes.
+    fn shown_reader(&self) -> Option<(u64, bool)> {
+        if self.welcome.is_some() {
+            return None;
+        }
+        let tab = self.tab().filter(|t| t.reader.is_some())?;
+        Some((tab.id, theme::glass()))
+    }
+
+    /// Scrolls a reader that's back on screen to where it was.
+    fn reader_shown(&mut self) -> Task<Message> {
+        let shown = self.shown_reader();
+        if shown == self.reader_on_screen {
+            return Task::none();
+        }
+        self.reader_on_screen = shown;
+        let Some(tab) = self.tab_mut() else {
+            return Task::none();
+        };
+        let id = tab.id;
+        match &mut tab.reader {
+            Some(reader) => reader.shown_again().map(move |m| Message::Reader(id, m)),
+            None => Task::none(),
+        }
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         let ctx = match &self.ctx {
             Ok(ctx) => ctx.clone(),
             Err(_) => return Task::none(),
@@ -3429,6 +3464,68 @@ mod tests {
             text: None,
             repeat: false,
         }
+    }
+
+    /// Showing a reading tab again keeps the chapter and the spot in it, though the strip it
+    /// draws anew starts at the top, which lies in the chapter loaded above.
+    #[test]
+    fn a_tab_shown_again_reads_on_where_it_was() {
+        use hon_core::download::{Format, chapter_path, test_images, write_chapter};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(dir.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let downloads = &paths.default_download_dir;
+        for n in ["1", "2", "3"] {
+            let path = chapter_path(
+                downloads,
+                "Title",
+                ChapterNo::parse(n).unwrap(),
+                Format::Cbz,
+            );
+            write_chapter(&vec![test_images::png(); 4], Format::Cbz, &path).unwrap();
+        }
+        let series = downloads.join("Title");
+        let config = Config::load(&paths).unwrap();
+        let db = Db::open(&paths.db_file).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = Rc::new(Ctx {
+            sources: Vec::new(),
+            db,
+            config: config.clone(),
+            tracking: None,
+        });
+        let data = dir.path().to_path_buf();
+        let started = Started {
+            latest: Rc::new(RefCell::new(ctx.clone())),
+            ctx: ctx.clone(),
+            sources: Vec::new(),
+            sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
+            covers: Covers::new(data.join("covers")),
+            settings: settings::Store::new(&data),
+            local: Arc::new(LocalSource::new(config.local_roots())),
+            paths,
+            config,
+        };
+        let mut h = crate::snapshots::Harness::from(started, rt);
+        h.app.welcome = None;
+        h.send(Message::OpenLocal(series));
+        h.send(Message::Read(1, 0));
+        let reading = |h: &crate::snapshots::Harness| {
+            let r = h.app.reader().expect("reading");
+            (r.chapter().number.to_string(), r.offset())
+        };
+        assert_eq!(reading(&h).0, "2");
+
+        // Up into the break above chapter 2: chapter 1 goes in above it.
+        h.scroll_reader(60.0);
+        let (chapter, at) = reading(&h);
+        assert_eq!(chapter, "2");
+        assert!(at > 60.0, "chapter 1 went in above: {at}");
+
+        h.send(Message::SelectTab(None));
+        h.send(Message::SelectTab(Some(0)));
+        h.redraw();
+        assert_eq!(reading(&h), ("2".into(), at));
     }
 
     /// The mouse's forward button goes again where back left: the screen, the series page,
