@@ -593,12 +593,7 @@ fn parse_date(s: &str, format: &str) -> Option<i64> {
         let tm = jiff::fmt::strtime::parse(format, s).ok()?;
         match tm.to_timestamp() {
             Ok(ts) => ts,
-            Err(_) => tm
-                .to_datetime()
-                .ok()?
-                .to_zoned(TimeZone::UTC)
-                .ok()?
-                .timestamp(),
+            Err(_) => TimeZone::UTC.to_timestamp(tm.to_datetime().ok()?).ok()?,
         }
     };
     Some(ts.as_second())

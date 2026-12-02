@@ -30,7 +30,7 @@ futures = "0.3.34"
 html5ever = "0.40.1"
 iced = { version = "0.14.0", features = ["image"] }
 image = "0.25.10"
-jiff = "0.2.38"
+jiff = "1.0.3"
 lopdf = "0.47.0"
 minisign-verify = "0.3.0"
 notify = "8.2.2"
