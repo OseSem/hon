@@ -20,15 +20,15 @@ jobs:
         shell: bash
         run: |
           fails=0
-          for i in $(seq 20); do
+          for i in $(seq 5); do
             cargo test --locked -q -p hon-gui theme::watch::tests::a_theme_moved_in_is_read_again -- --nocapture > out.txt 2>&1 || { fails=$((fails+1)); echo "=== alone run $i failed"; rg DBG out.txt | head -60 || grep DBG out.txt | head -60; }
           done
-          echo "alone fails: $fails/20"
+          echo "alone fails: $fails/5"
       - name: Whole suite, 10 times
         shell: bash
         run: |
           fails=0
-          for i in $(seq 10); do
+          for i in $(seq 15); do
             cargo test --locked -q -p hon-gui -- --nocapture > out.txt 2>&1 || { fails=$((fails+1)); echo "=== suite run $i failed"; grep -E 'DBG|FAILED|panicked' out.txt | head -80; }
           done
-          echo "suite fails: $fails/10"
+          echo "suite fails: $fails/15"
