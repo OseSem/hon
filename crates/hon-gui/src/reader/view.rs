@@ -1043,13 +1043,20 @@ impl Reader {
             .push(heading("Clicking the page"))
             .push(labeled(
                 "Layout",
-                zone_choices(s.zones, self.zones_mirrored(), self.accent),
+                zone_choices(s.zones, self.zones_mirrored(), s.click_bars, self.accent),
             ))
             .push(labeled(
                 "Swap sides",
                 segments(vec![
                     choice("Off", !s.invert_zones, Setting::InvertZones(false)),
                     choice("On", s.invert_zones, Setting::InvertZones(true)),
+                ]),
+            ))
+            .push(labeled(
+                "Hide and show the bars",
+                segments(vec![
+                    choice("Off", !s.click_bars, Setting::ClickBars(false)),
+                    choice("On", s.click_bars, Setting::ClickBars(true)),
                 ]),
             ))
             .push(heading("Magnifying glass"))
@@ -1208,7 +1215,7 @@ fn heading<'a>(label: &'a str) -> Element<'a, Msg> {
 /// The click layouts as small pages, each part in the color of what a click there does,
 /// so they show what they are instead of only naming it. Drawn as the reader would act
 /// now, so right-to-left and Swap sides show swapped.
-fn zone_choices<'a>(current: Zones, mirror: bool, accent: Color) -> Element<'a, Msg> {
+fn zone_choices<'a>(current: Zones, mirror: bool, bars: bool, accent: Color) -> Element<'a, Msg> {
     let c = colors();
     let paint = move |action: Action| match action {
         Action::Forward => accent,
@@ -1274,7 +1281,10 @@ fn zone_choices<'a>(current: Zones, mirror: bool, accent: Color) -> Element<'a, 
         row![
             key(paint(Action::Forward), "Next"),
             key(paint(Action::Back), "Previous"),
-            key(paint(Action::Bars), "Shows the bars"),
+            key(
+                paint(Action::Bars),
+                if bars { "Shows the bars" } else { "Nothing" },
+            ),
         ]
         .spacing(14),
     ]

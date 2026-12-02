@@ -53,7 +53,8 @@ repo, one step at a time. `hon-gui --welcome` or Settings → About → Run setu
   and the wheel zooms from there; in the strip, + and − change the width. G shows a
   magnifying glass, or shows it while held if you choose that in the reading settings.
 - Click the page to turn it. The reading settings draw each click layout, so you can see
-  which part goes back and which goes on.
+  which part goes back and which goes on. Clicks can also leave the bars alone, so only
+  Tab hides them.
 - Crop white borders and change brightness, warmth or contrast. Greyscale and invert are
   there too.
 - Bookmark pages, auto-scroll, rotate, save a page as an image, go full screen.
