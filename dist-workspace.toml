@@ -36,7 +36,8 @@ pr-run-mode = "upload"
 # Newest GitHub-hosted images (dist 0.32 still defaults to retired macOS 14).
 [dist.github-custom-runners]
 aarch64-apple-darwin = "macos-26"
-x86_64-apple-darwin = "macos-26-intel"
+# Intel builds on Apple silicon too: the Intel runners take four times as long.
+x86_64-apple-darwin = "macos-26"
 x86_64-pc-windows-msvc = "windows-2025"
 # hon-gui's glibc builds, on the oldest images so they run on older distros too.
 x86_64-unknown-linux-gnu = "ubuntu-22.04"
