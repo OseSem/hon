@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::viewer::opencomic;
 
 /// What Enter on a chapter (and `hon read`) opens it in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reader {
     /// hon's own reader.
@@ -37,7 +37,8 @@ impl Paths {
 
     /// `detect`, with `hon_home` as the value of `HON_HOME`.
     fn detect_with(hon_home: Option<OsString>) -> anyhow::Result<Paths> {
-        if let Some(root) = hon_home {
+        // `HON_HOME=` is unset, not the current directory.
+        if let Some(root) = hon_home.filter(|h| !h.is_empty()) {
             let paths = Paths::under(Path::new(&root));
             // HON_HOME moves hon's own files; OpenComic's stay where OpenComic keeps them.
             let Some((home, config)) = dirs::home_dir().zip(dirs::config_dir()) else {
@@ -242,13 +243,15 @@ pub fn collapse_home(path: &Path) -> String {
 }
 
 fn expand_home(path: &str) -> anyhow::Result<PathBuf> {
-    match path.strip_prefix("~/") {
-        Some(rest) => {
-            let home = dirs::home_dir().ok_or_else(|| anyhow!("no home directory to expand ~"))?;
-            Ok(home.join(rest))
-        }
-        None => Ok(PathBuf::from(path)),
-    }
+    let rest = match path {
+        "~" => "",
+        _ => match path.strip_prefix("~/") {
+            Some(rest) => rest,
+            None => return Ok(PathBuf::from(path)),
+        },
+    };
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("no home directory to expand ~"))?;
+    Ok(home.join(rest))
 }
 
 #[cfg(test)]
@@ -260,6 +263,17 @@ mod tests {
         let paths = Paths::under(dir.path());
         std::fs::write(&paths.config_file, contents).unwrap();
         (dir, paths)
+    }
+
+    #[test]
+    fn empty_hon_home_is_unset_and_bare_tilde_is_home() {
+        let empty = Paths::detect_with(Some(OsString::new())).unwrap();
+        assert_eq!(empty.db_file, Paths::detect_with(None).unwrap().db_file);
+        assert!(empty.db_file.is_absolute());
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_home("~").unwrap(), home);
+        assert_eq!(expand_home("~/m").unwrap(), home.join("m"));
+        assert_eq!(expand_home("~m").unwrap(), PathBuf::from("~m"));
     }
 
     #[test]

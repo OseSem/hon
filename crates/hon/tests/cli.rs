@@ -269,7 +269,10 @@ fn bad_config_reports_cause() {
 #[test]
 fn man_page_is_current() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../man/hon.1");
-    let committed = std::fs::read(path).unwrap_or_default();
+    // The crates.io package has no man/ folder.
+    let Ok(committed) = std::fs::read(path) else {
+        return;
+    };
     assert!(
         committed == hon::cli::man_page(),
         "man/hon.1 is out of date; run `cargo run -- man > man/hon.1`"
