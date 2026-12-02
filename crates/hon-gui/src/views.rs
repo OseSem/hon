@@ -594,11 +594,12 @@ pub fn home(app: &App) -> Element<'_, Message> {
         body = body.push(trending_row(app));
     }
     let more = rest.len() > 12;
-    let mut header = heading(None, "Your library").width(Length::Fill);
+    // `app.library` is everything read, in the library or not: History's list.
+    let mut header = heading(None, "Recently read").width(Length::Fill);
     if more {
         header = header.push(
             button(text("Show all").font(theme::SEMI).size(13))
-                .on_press(Message::Nav(Screen::Library(Shelf::All)))
+                .on_press(Message::Nav(Screen::History))
                 .padding([6, 12])
                 .style(theme::ghost),
         );
