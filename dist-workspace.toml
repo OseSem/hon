@@ -30,6 +30,8 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+# TEMPORARY: build release artifacts on PRs to test the hon-gui builds. Remove before merging.
+pr-run-mode = "upload"
 
 # Newest GitHub-hosted images (dist 0.32 still defaults to retired macOS 14).
 [dist.github-custom-runners]
