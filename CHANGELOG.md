@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.1
+
+### Fixed
+
+- With OpenComic installed both as a Flatpak and natively, hon follows the progress of the
+  install that `viewer` launches. It used to read the other install's progress and could
+  stop keeping the next chapters downloaded.
+
+### hon-gui
+
+hon-gui still isn't in the release downloads. Build it from source as described under 0.2.0.
+
+- Download chapters from a series page: one at a time, the next 1, 5 or 10 unread, or all
+  of them. A Downloads screen shows what's running and lets you stop or retry.
+- An Updates screen lists new chapters in your library by day, and library covers show
+  unread counts. hon-gui checks for new chapters when it starts, at most once an hour, and
+  you can turn that off.
+- Reading carries on from the end of a chapter into the next one, in the strip and in page
+  mode. Settings → Reading turns it off.
+- The mouse's back and forward buttons go back and forward.
+- A setting stops a click on the page from hiding and showing the bars.
+
+#### Fixed
+
+- Coming back to a reading tab keeps your chapter and spot.
+- A click on the page in the strip no longer jumps to the top.
+- Search boxes keep focus as their clear button appears or disappears.
+
 ## 0.2.0
 
 ### Sources moved to plugin repos (breaking)
