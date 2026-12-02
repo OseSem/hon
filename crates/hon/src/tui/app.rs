@@ -220,6 +220,9 @@ pub struct App {
     pub source_name_width: usize,
     /// Whether any source is installed; without one a search only says how to add one.
     pub has_sources: bool,
+    /// Whether a plugin is installed, not only the Local source; without one an empty
+    /// search says how to add one.
+    pub online_sources: bool,
     /// Titles for what's typed in the search box.
     pub suggestions: Vec<Suggestion>,
     /// The suggestion ↑↓ picked; `None` is the typed text.
@@ -272,6 +275,7 @@ impl App {
             suggest: false,
             source_name_width: 0,
             has_sources: true,
+            online_sources: true,
             suggestions: Vec::new(),
             suggestion: None,
             suggest_error: None,
@@ -696,6 +700,11 @@ impl App {
         let failures = distinct_failures(&outcome.failures);
         self.status = if !failures.is_empty() {
             Some(failures.join("; "))
+        } else if self.groups.is_empty() && !self.online_sources {
+            Some(format!(
+                "no results for \"{}\" on disk. {NO_SOURCES}",
+                self.submitted
+            ))
         } else if self.groups.is_empty() {
             Some(format!("no results for \"{}\"", self.submitted))
         } else {
@@ -1671,6 +1680,22 @@ mod tests {
         assert_eq!(app.update(key(KeyCode::Enter)), []);
         assert!(!app.searching);
         assert_eq!(app.status.as_deref(), Some(NO_SOURCES));
+    }
+
+    #[test]
+    fn empty_search_with_only_local_says_how_to_add_a_source() {
+        let (mut app, _) = App::new(Start::Search, ReaderMode::Terminal);
+        app.online_sources = false;
+        typed(&mut app, "x");
+        app.update(key(KeyCode::Enter));
+        app.update(AppEvent::SearchDone(SearchOutcome {
+            groups: Vec::new(),
+            failures: Vec::new(),
+        }));
+        assert_eq!(
+            app.status.as_deref(),
+            Some(format!("no results for \"x\" on disk. {NO_SOURCES}").as_str())
+        );
     }
 
     #[test]

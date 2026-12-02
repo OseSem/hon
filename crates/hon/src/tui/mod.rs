@@ -90,6 +90,7 @@ async fn event_loop(
     app.suggest = runtime.config.suggestions;
     app.source_name_width = source_name_width(&runtime.sources);
     app.has_sources = !runtime.sources.is_empty();
+    app.online_sources = !crate::commands::online(&runtime.sources).is_empty();
     app.tracking = runtime.tracking.is_some();
     loop {
         // DB effects run right here and answer with events, which may ask for more effects.
