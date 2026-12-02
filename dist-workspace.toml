@@ -12,7 +12,9 @@ installers = ["shell", "powershell", "homebrew"]
 # A GitHub repo to push Homebrew formulas to
 tap = "OseSem/homebrew-tap"
 # Publish jobs to run in CI
-publish-jobs = ["homebrew", "./publish-crates", "./publish-aur"]
+publish-jobs = ["homebrew", "./publish-crates", "./publish-aur", "./publish-cask"]
+# Builds hon.app for macOS (dist only makes bare binaries)
+local-artifacts-jobs = ["./build-macos-app"]
 # Target platforms to build apps for (Rust target-triple syntax)
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"]
 # Extra files to put in every archive
@@ -21,7 +23,7 @@ include = ["man/hon.1"]
 # Extra steps before each build (NASM for Windows)
 github-build-setup = "../build-setup.yml"
 # The custom publish jobs only need to read the repo
-github-custom-job-permissions = { "publish-crates" = { contents = "read" }, "publish-aur" = { contents = "read" } }
+github-custom-job-permissions = { "publish-crates" = { contents = "read" }, "publish-aur" = { contents = "read" }, "publish-cask" = { contents = "read" }, "build-macos-app" = { contents = "read" } }
 # Path that installers should place binaries in
 install-path = "CARGO_HOME"
 # Where to host releases
@@ -32,8 +34,12 @@ install-updater = false
 # Newest GitHub-hosted images (dist 0.32 still defaults to retired macOS 14).
 [dist.github-custom-runners]
 aarch64-apple-darwin = "macos-26"
-x86_64-apple-darwin = "macos-26-intel"
+# Intel builds on Apple silicon too: the Intel runners take four times as long.
+x86_64-apple-darwin = "macos-26"
 x86_64-pc-windows-msvc = "windows-2025"
+# hon-gui's glibc builds, on the oldest images so they run on older distros too.
+x86_64-unknown-linux-gnu = "ubuntu-22.04"
+aarch64-unknown-linux-gnu = "ubuntu-22.04-arm"
 # The musl targets build on the other architecture on purpose. Built natively, dist uses
 # plain cargo with musl-tools, which has no C++ compiler for Luau; cross-compiling, it uses
 # cargo-zigbuild, whose zig has musl's C++ library. See .github/build-setup.yml.

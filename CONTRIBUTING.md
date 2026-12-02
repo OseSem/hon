@@ -30,9 +30,9 @@ The repo is a Cargo workspace with three crates:
   downloads and AniList tracking. No terminal or UI code, so every frontend can use it.
 - `crates/hon`: the `hon` binary, meaning the TUI, the commands, the config file and
   external viewers.
-- `crates/hon-gui`: the desktop app, built on iced. It isn't released yet. Plain `cargo`
-  commands at the root skip it, since it pulls in a whole GPU toolkit; add `-p hon-gui`
-  (or `--workspace`) to build, lint or test it.
+- `crates/hon-gui`: the desktop app, built on iced. Plain `cargo` commands at the root
+  skip it, since it pulls in a whole GPU toolkit; add `-p hon-gui` (or `--workspace`) to
+  build, lint or test it.
 
 Anything another frontend would also need belongs in `hon-core`.
 

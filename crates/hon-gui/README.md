@@ -26,21 +26,50 @@ up where the other stopped.
 
 ## Install
 
-hon-gui isn't released yet, so there's no download. Build it with Rust 1.90 or newer and a
-C compiler:
+| Platform | How |
+| --- | --- |
+| macOS (Homebrew) | `brew install --cask OseSem/tap/hon-gui` |
+| macOS | `hon-gui-macos.zip` from the [releases page](https://github.com/OseSem/hon/releases), for Apple silicon and Intel |
+| Linux | `hon-gui-x86_64-unknown-linux-gnu.tar.xz`, or the `aarch64` one, from the releases page |
+| Windows | `hon-gui-x86_64-pc-windows-msvc.zip` from the releases page |
+| Anywhere with Rust | `cargo install --locked --git https://github.com/OseSem/hon hon-gui` |
+
+hon-gui has mostly been used on macOS. The Linux and Windows builds are new, so please
+[open an issue](https://github.com/OseSem/hon/issues) when something's off there.
+
+### macOS
+
+The zip holds `hon.app`; move it to Applications. It isn't notarized by Apple, so the first
+time you open it macOS says it can't check hon for malware. Click Done, then Open Anyway
+under System Settings → Privacy & Security. Or clear the flag in a terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/hon.app
+```
+
+The Homebrew cask does that for you, and also puts `hon-gui` on your `PATH`.
+
+To build `hon.app` yourself, [packaging/macos/bundle.sh](../../packaging/macos/bundle.sh)
+builds hon-gui and puts it in `~/Applications`, so Spotlight, Launchpad and the Dock start
+it. Pass a folder to put it somewhere else, such as `/Applications`. Run it again to update.
+
+### Linux
+
+The archive holds `hon-gui` and `hon-gui.desktop`. It needs glibc 2.35 or newer (Ubuntu
+22.04, Debian 12, Fedora 36 and later). Put `hon-gui` on your `PATH`, for example in
+`~/.local/bin`, and see [Opening files from other apps](#opening-files-from-other-apps) for
+the desktop file.
+
+### From source
+
+Rust 1.90 or newer and a C compiler. A plain `cargo build` at the top of the repo skips
+hon-gui, so name it:
 
 ```sh
 git clone https://github.com/OseSem/hon
 cd hon
 cargo install --locked --path crates/hon-gui
 ```
-
-That puts `hon-gui` on your `PATH`. A plain `cargo build` at the top of the repo skips it.
-So far it has only been run on macOS. Linux and Windows builds haven't been tried.
-
-On macOS, [packaging/macos/bundle.sh](../../packaging/macos/bundle.sh) builds hon-gui and
-puts it in `~/Applications` as `hon.app`, so Spotlight, Launchpad and the Dock start it. Pass
-a folder to put it somewhere else, such as `/Applications`. Run it again to update.
 
 The first start walks you through a look, how you read, your comic folders and a source
 repo, one step at a time. `hon-gui --welcome` or Settings → About → Run setup shows it again.
@@ -124,11 +153,12 @@ From the terminal app, `viewer = "hon-gui"` sends `hon read` and the chapter lis
 here, without downloading first. See
 [Reading in hon-gui](../hon#reading-in-hon-gui).
 
-On Linux, [packaging/hon-gui.desktop](../../packaging/hon-gui.desktop) adds hon to your
-launcher and to "Open with" for CBZ, CBR, CB7, CBT and PDF files:
+On Linux, `hon-gui.desktop` adds hon to your launcher and to "Open with" for CBZ, CBR, CB7,
+CBT and PDF files. It's in the Linux download, and in the repo under
+[packaging](../../packaging/hon-gui.desktop):
 
 ```sh
-cp packaging/hon-gui.desktop ~/.local/share/applications/
+cp hon-gui.desktop ~/.local/share/applications/
 update-desktop-database ~/.local/share/applications
 ```
 

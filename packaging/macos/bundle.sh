@@ -8,17 +8,9 @@ root=$(cd "$here/../.." && pwd)
 dest=${1:-"$HOME/Applications"}
 
 cargo build --manifest-path "$root/Cargo.toml" -p hon-gui --release
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)
-
-app="$root/target/release/hon.app"
-rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$root/target/release/hon-gui" "$app/Contents/MacOS/"
-cp "$here/hon.icns" "$app/Contents/Resources/"
-sed "s/VERSION/$version/" "$here/Info.plist" > "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
+"$here/app.sh" "$root/target/release/hon-gui" "$root/target/release"
 
 mkdir -p "$dest"
 rm -rf "$dest/hon.app"
-cp -R "$app" "$dest/"
+cp -R "$root/target/release/hon.app" "$dest/"
 echo "installed $dest/hon.app"

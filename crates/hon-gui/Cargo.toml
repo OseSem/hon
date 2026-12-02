@@ -9,11 +9,17 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-# Not released yet: publish-crates runs `--workspace`, and dist would try musl builds.
+# Not on crates.io: publish-crates runs `--workspace`, and the release downloads cover it.
 publish = false
 
+# macOS gets hon.app from .github/workflows/build-macos-app.yml instead of a bare binary.
+# Linux builds against glibc: a GUI loads the desktop's libraries at runtime, which a static
+# musl binary can't.
 [package.metadata.dist]
-dist = false
+dist = true
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+installers = []
+include = ["../../packaging/hon-gui.desktop"]
 
 [dependencies]
 hon.workspace = true
