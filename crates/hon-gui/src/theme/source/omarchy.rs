@@ -33,9 +33,19 @@ pub fn load(places: &Places) -> anyhow::Result<(Base, String)> {
     Ok((base, label(name.trim())))
 }
 
+/// Both versions' folders, not only `current`'s pick: mid-switch, with the old theme gone
+/// and the new one not yet moved in, that pick is the wrong one, and a watcher started then
+/// would never see the new theme arrive.
 pub fn watches(places: &Places) -> Vec<Watch> {
     vec![
-        Watch::new(current(places), &["theme", "theme.name"]),
+        Watch::new(
+            places.state.join("omarchy/current"),
+            &["theme", "theme.name"],
+        ),
+        Watch::new(
+            places.config.join("omarchy/current"),
+            &["theme", "theme.name"],
+        ),
         Watch::new(current(places).join("theme"), &["colors.toml"]),
     ]
 }
@@ -198,6 +208,23 @@ color10 = "#b6b6b6"
         // Omarchy 4's folder wins once it has a theme.
         put(&colors_file_in(&places.state), TOKYO_NIGHT);
         assert_eq!(colors_file(&places), colors_file_in(&places.state));
+    }
+
+    #[test]
+    fn mid_switch_the_new_theme_is_still_watched_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        // omarchy-theme-set has removed the old theme and not yet moved the new one in.
+        put(
+            &places.state.join("omarchy/current/next-theme/colors.toml"),
+            TOKYO_NIGHT,
+        );
+        let current = places.state.join("omarchy/current");
+        assert!(
+            watches(&places)
+                .iter()
+                .any(|w| w.dir == current && w.names.iter().any(|n| n == "theme"))
+        );
     }
 
     fn colors_file_in(root: &std::path::Path) -> PathBuf {
