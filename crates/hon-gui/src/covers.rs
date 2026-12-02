@@ -63,6 +63,8 @@ pub struct Cover {
     pub backdrop: Option<image::Handle>,
     pub color: Option<Color>,
     pub info: Info,
+    /// The art is the series folder's own cover file, which AniList's never replaces.
+    pub own: bool,
 }
 
 impl Cover {
@@ -162,6 +164,7 @@ impl Covers {
         if let Some(bytes) = art {
             cover.backdrop = backdrop(&bytes);
             cover.image = Some(image::Handle::from_bytes(bytes));
+            cover.own = series.cover.is_some();
         }
         cover
     }
@@ -418,6 +421,7 @@ fn cached(base: &Path) -> Option<Cover> {
             .map(image::Handle::from_bytes),
         color: info.color.as_deref().and_then(parse_hex),
         info,
+        own: false,
     })
 }
 
@@ -446,6 +450,24 @@ pub fn parse_hex(s: &str) -> Option<Color> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_folders_own_cover_is_marked_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cover.png");
+        std::fs::write(&file, hon_core::download::test_images::png()).unwrap();
+        let covers = Covers::new(dir.path().join("cache"));
+        let mut series = LocalSeries {
+            title: "T".into(),
+            path: dir.path().to_path_buf(),
+            chapters: Vec::new(),
+            cover: Some(file),
+        };
+        let cover = covers.local("t", &series, false).await;
+        assert!(cover.image.is_some() && cover.own);
+        series.cover = None;
+        assert!(!covers.local("t", &series, false).await.own);
+    }
 
     #[test]
     fn hex_colors_parse() {

@@ -1622,7 +1622,10 @@ impl App {
             }
             Message::CoverLoaded(key, cover) => {
                 let found = cover.image.is_some();
-                self.cover_cache.insert(key, Some(*cover));
+                let own = matches!(self.cover_cache.get(&key), Some(Some(c)) if c.own);
+                if !own || cover.own {
+                    self.cover_cache.insert(key, Some(*cover));
+                }
                 // A series on disk that AniList had no cover for has its own.
                 let local = if found {
                     Task::none()
@@ -2266,10 +2269,12 @@ impl App {
                 Some(None) => true,
                 None => false,
             };
-            if pending_or_found || !self.local_covers.insert(key.clone()) {
+            // A folder's own cover file beats AniList's, even one already showing.
+            let own = item.series.cover.is_some();
+            if (pending_or_found && !own) || !self.local_covers.insert(key.clone()) {
                 continue;
             }
-            self.cover_cache.insert(key.clone(), None);
+            self.cover_cache.entry(key.clone()).or_insert(None);
             let covers = covers.clone();
             let series = item.series.clone();
             let job = self.rt.spawn({
