@@ -1123,7 +1123,6 @@ fn list_rows<'a>(app: &'a App, items: Vec<Item<'a>>) -> Element<'a, Message> {
     rows.into()
 }
 
-/// A series on disk that was never opened, as a list row.
 /// A library series never read, as a list row.
 fn saved_row<'a>(app: &'a App, s: &'a Series) -> Element<'a, Message> {
     let line = row![
@@ -1170,6 +1169,7 @@ fn saved_card<'a>(app: &'a App, s: &'a Series) -> Element<'a, Message> {
     )
 }
 
+/// A series on disk that was never opened, as a list row.
 fn local_row<'a>(app: &'a App, l: &'a LocalItem) -> Element<'a, Message> {
     let title = &l.series.title;
     let line = row![
@@ -2365,8 +2365,8 @@ pub(crate) fn look_switches(app: &App) -> Element<'_, Message> {
     )];
     if cfg!(target_os = "macos") {
         rows.push(setting(
-            "Glass behind the sidebar",
-            "The desktop shows through the sidebar and the top bar, blurred.",
+            "Glass window",
+            "The desktop shows through the whole window, blurred.",
             switch(app.prefs.glass, |on| Message::Pref(Pref::Glass(on))),
         ));
     }

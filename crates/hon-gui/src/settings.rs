@@ -215,7 +215,7 @@ pub struct Prefs {
     pub theme: Source,
     /// Each series brings its cover's color to its page and the reader.
     pub cover_colors: bool,
-    /// Liquid Glass behind the sidebar, on macOS.
+    /// The whole window on Liquid Glass, on macOS.
     pub glass: bool,
     /// The welcome version last finished; 0 shows it. A `gui.json` from before it existed
     /// counts as finished, since whoever wrote it has set hon up already.

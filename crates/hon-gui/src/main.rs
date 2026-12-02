@@ -1033,7 +1033,7 @@ impl App {
             .get(&key)
             .and_then(Option::as_ref)
             .is_some_and(Cover::wants_banner);
-        let Some(covers) = self.covers.clone().filter(|_| wanted) else {
+        let Some(covers) = self.covers.clone().filter(|_| wanted && self.prefs.covers) else {
             return Task::none();
         };
         if !self.banners.insert(key.clone()) {
