@@ -1,8 +1,8 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use anyhow::{Context, bail};
-use image::{ImageFormat, ImageReader};
+use anyhow::{Context, anyhow, bail};
+use image::{GrayImage, ImageFormat, ImageReader, RgbImage};
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 
 /// PDF readers reject pages longer than this many points (200 inches).
@@ -79,6 +79,98 @@ fn image_xobject(bytes: &[u8]) -> anyhow::Result<(Stream, u32, u32)> {
     let mut stream = Stream::new(dict, rgb.into_raw());
     stream.compress()?;
     Ok((stream, width, height))
+}
+
+/// The pages of an image PDF, such as one hon wrote: each page's image, JPEGs exactly as
+/// they went in and others (8-bit RGB or gray pixels) encoded as PNG. Pages without an image
+/// (a text-only credits page) are left out.
+pub fn read_pdf(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    let doc = Document::load(path)?;
+    let mut pages = Vec::new();
+    for (number, page_id) in doc.get_pages() {
+        if let Some(image) = page_image(&doc, page_id).with_context(|| format!("page {number}"))? {
+            pages.push(image);
+        }
+    }
+    Ok(pages)
+}
+
+/// The page's largest image, looked up in its own resources and those it inherits.
+fn page_image(doc: &Document, page_id: lopdf::ObjectId) -> anyhow::Result<Option<Vec<u8>>> {
+    // A page's own resources replace the ones it would inherit.
+    let page = doc.get_dictionary(page_id)?;
+    let resources: Vec<&Dictionary> = match page.get_deref(b"Resources", doc) {
+        Ok(own) => vec![own.as_dict()?],
+        Err(_) => {
+            let (_, inherited) = doc.get_page_resources(page_id)?;
+            inherited
+                .iter()
+                .filter_map(|&id| doc.get_dictionary(id).ok())
+                .collect()
+        }
+    };
+    let mut best: Option<&lopdf::Stream> = None;
+    for res in resources {
+        let Ok(xobjects) = res.get_deref(b"XObject", doc).and_then(Object::as_dict) else {
+            continue;
+        };
+        for (_, obj) in xobjects {
+            let Ok(stream) = doc.dereference(obj).and_then(|(_, o)| o.as_stream()) else {
+                continue;
+            };
+            if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image") {
+                continue;
+            }
+            let area = |s: &lopdf::Stream| {
+                let dim = |k: &[u8]| s.dict.get(k).and_then(Object::as_i64).unwrap_or(0);
+                dim(b"Width").saturating_mul(dim(b"Height"))
+            };
+            if best.is_none_or(|b| area(stream) > area(b)) {
+                best = Some(stream);
+            }
+        }
+    }
+    let Some(stream) = best else {
+        return Ok(None);
+    };
+    image_bytes(stream).map(Some)
+}
+
+fn image_bytes(stream: &lopdf::Stream) -> anyhow::Result<Vec<u8>> {
+    let filter = stream.dict.get(b"Filter").and_then(Object::as_name).ok();
+    match filter {
+        Some(b"DCTDecode") => return Ok(stream.content.clone()),
+        None | Some(b"FlateDecode") => {}
+        Some(other) => bail!("{} images aren't supported", String::from_utf8_lossy(other)),
+    }
+    let bits = stream
+        .dict
+        .get(b"BitsPerComponent")
+        .and_then(Object::as_i64);
+    if bits.is_ok_and(|b| b != 8) {
+        bail!("only 8-bit images are supported");
+    }
+    let size =
+        |key: &[u8]| -> anyhow::Result<u32> { Ok(u32::try_from(stream.dict.get(key)?.as_i64()?)?) };
+    let (width, height) = (size(b"Width")?, size(b"Height")?);
+    let pixels = stream.decompressed_content()?;
+    let grey = stream
+        .dict
+        .get(b"ColorSpace")
+        .and_then(Object::as_name)
+        .ok()
+        == Some(b"DeviceGray".as_slice());
+    let mut png = Cursor::new(Vec::new());
+    if grey {
+        GrayImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow!("image data doesn't match its size"))?
+            .write_to(&mut png, ImageFormat::Png)?;
+    } else {
+        RgbImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow!("image data doesn't match its size"))?
+            .write_to(&mut png, ImageFormat::Png)?;
+    }
+    Ok(png.into_inner())
 }
 
 /// Component count from the JPEG's start-of-frame header.
@@ -172,6 +264,32 @@ mod tests {
             .iter()
             .map(|o| o.as_float().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn reads_inherited_images_and_skips_text_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("c.pdf");
+        write_pdf(&[test_images::jpeg_rgb()], &dest).unwrap();
+
+        // Move the page's resources up to the page tree, as many other tools write them,
+        // and add a page with no image.
+        let mut doc = Document::load(&dest).unwrap();
+        let page_id = doc.get_pages()[&1];
+        let page = doc.get_dictionary_mut(page_id).unwrap();
+        let resources = page.remove(b"Resources").unwrap();
+        let pages_id = page.get(b"Parent").unwrap().as_reference().unwrap();
+        let resources_id = doc.add_object(resources);
+        let blank_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Resources" => Dictionary::new(),
+        });
+        let pages = doc.get_dictionary_mut(pages_id).unwrap();
+        pages.set("Resources", resources_id);
+        pages.set("Kids", vec![page_id.into(), blank_id.into()]);
+        pages.set("Count", 2);
+        doc.save(&dest).unwrap();
+
+        assert_eq!(read_pdf(&dest).unwrap(), [test_images::jpeg_rgb()]);
     }
 
     #[test]

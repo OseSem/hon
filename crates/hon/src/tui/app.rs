@@ -96,6 +96,8 @@ pub enum Effect {
         page_count: u32,
     },
     SetRead(ChapterNo, bool),
+    /// Opens the series at this chapter in hon-gui.
+    OpenInGui(ChapterNo),
     Download {
         source: SourceId,
         ch: ChapterRef,
@@ -208,6 +210,8 @@ pub struct App {
     /// The viewer keeps its own reading progress (OpenComic), so opening a chapter in it
     /// doesn't mark it read, and the next chapter downloads alongside.
     pub viewer_reports_progress: bool,
+    /// The viewer is hon-gui: chapters open in it as they are, at the series and chapter.
+    pub viewer_is_gui: bool,
     /// A chapter to open in that viewer once the next chapter (the number) is on disk.
     open_after: Option<(ChapterRef, ChapterNo)>,
     /// Whether typing suggests titles (config `suggestions`).
@@ -216,6 +220,9 @@ pub struct App {
     pub source_name_width: usize,
     /// Whether any source is installed; without one a search only says how to add one.
     pub has_sources: bool,
+    /// Whether a plugin is installed, not only the Local source; without one an empty
+    /// search says how to add one.
+    pub online_sources: bool,
     /// Titles for what's typed in the search box.
     pub suggestions: Vec<Suggestion>,
     /// The suggestion ↑↓ picked; `None` is the typed text.
@@ -263,10 +270,12 @@ impl App {
             quit_on_chapter_back: false,
             read_once_open: HashSet::new(),
             viewer_reports_progress: false,
+            viewer_is_gui: false,
             open_after: None,
             suggest: false,
             source_name_width: 0,
             has_sources: true,
+            online_sources: true,
             suggestions: Vec::new(),
             suggestion: None,
             suggest_error: None,
@@ -691,6 +700,11 @@ impl App {
         let failures = distinct_failures(&outcome.failures);
         self.status = if !failures.is_empty() {
             Some(failures.join("; "))
+        } else if self.groups.is_empty() && !self.online_sources {
+            Some(format!(
+                "no results for \"{}\" on disk. {NO_SOURCES}",
+                self.submitted
+            ))
         } else if self.groups.is_empty() {
             Some(format!("no results for \"{}\"", self.submitted))
         } else {
@@ -1112,6 +1126,7 @@ impl App {
         let effects = self.download(true);
         if let Some(Effect::Download { ch, .. }) = effects.first()
             && !self.viewer_reports_progress
+            && !self.viewer_is_gui
         {
             self.read_once_open.insert(ch.number);
         }
@@ -1122,6 +1137,12 @@ impl App {
         let (Some(ch), Some((_, source))) = (self.chapters().get(self.cursor), &self.chosen) else {
             return Vec::new();
         };
+        // hon-gui reads it from the source, and saves its own progress.
+        if then_open && self.viewer_is_gui {
+            let n = ch.number;
+            self.status = Some(format!("opening Ch {n} in hon-gui…"));
+            return vec![Effect::OpenInGui(n)];
+        }
         let (ch, source, n) = (ch.clone(), source.clone(), ch.number);
         let downloaded = self.downloaded.contains(&n);
         if self.downloading.contains_key(&n) {
@@ -1662,6 +1683,22 @@ mod tests {
     }
 
     #[test]
+    fn empty_search_with_only_local_says_how_to_add_a_source() {
+        let (mut app, _) = App::new(Start::Search, ReaderMode::Terminal);
+        app.online_sources = false;
+        typed(&mut app, "x");
+        app.update(key(KeyCode::Enter));
+        app.update(AppEvent::SearchDone(SearchOutcome {
+            groups: Vec::new(),
+            failures: Vec::new(),
+        }));
+        assert_eq!(
+            app.status.as_deref(),
+            Some(format!("no results for \"x\" on disk. {NO_SOURCES}").as_str())
+        );
+    }
+
+    #[test]
     fn search_failures_in_status() {
         let (mut app, _) = App::new(Start::Search, ReaderMode::Terminal);
         typed(&mut app, "x");
@@ -1794,6 +1831,17 @@ mod tests {
             ch: ch.clone(),
             then_open,
         }
+    }
+
+    #[test]
+    fn hon_gui_opens_the_chapter_without_downloading_or_marking_it_read() {
+        let mut app = chapters_in_viewer(read(1..=111));
+        app.viewer_is_gui = true;
+        let n = app.chapters()[app.cursor].number;
+        assert_eq!(app.update(key(KeyCode::Enter)), [Effect::OpenInGui(n)]);
+        assert_eq!(app.update(key(KeyCode::Char('o'))), [Effect::OpenInGui(n)]);
+        assert!(app.update(AppEvent::Opened(n, Ok(()))).is_empty());
+        assert!(!app.progress.get(&n).is_some_and(|p| p.read));
     }
 
     /// Chapters 112 and 113 of the list, with the viewer set to OpenComic.
@@ -2397,6 +2445,7 @@ mod tests {
             format: Some("MANGA".into()),
             year: Some(2018),
             chapters: Some(201),
+            cover: None,
         }
     }
 

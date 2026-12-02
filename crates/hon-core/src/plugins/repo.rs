@@ -129,6 +129,9 @@ impl RepoLocation {
         if !url.username().is_empty() || url.password().is_some() {
             bail!("repo URLs can't hold a user name or password; hon sends no credentials");
         }
+        if let Some(raw) = github_raw(&url) {
+            url = raw;
+        }
         if !url.path().ends_with(".json") {
             if !url.path().ends_with('/') {
                 let dir = format!("{}/", url.path());
@@ -199,7 +202,6 @@ impl RepoLocation {
     }
 }
 
-/// The one plain-http case hon allows: `localhost` or `127.0.0.1` (needed by tests).
 /// The one name of an existing folder: absolute, without `.`, `..`, links or a trailing
 /// slash, so one folder can't be added twice under two spellings. On Windows a plain
 /// `C:\...` path rather than the `\\?\C:\...` form `canonicalize` gives.
@@ -214,6 +216,7 @@ pub fn canonical_dir(path: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// The one plain-http case hon allows: `localhost` or `127.0.0.1` (needed by tests).
 fn is_local_http(url: &Url) -> bool {
     url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
 }
@@ -310,6 +313,27 @@ fn redirect_hop(previous: &[Url], next: &Url) -> Result<(), String> {
 
 fn too_big(name: &str, cap: Cap) -> anyhow::Error {
     anyhow!("`{name}` in the repo is larger than {}", cap.label)
+}
+
+/// A github.com repo page (`/o/r`, `/o/r.git`, `/o/r/tree/<ref>/…`, `/o/r/blob/<ref>/…`)
+/// serves HTML, not the repo's files, so point it at raw.githubusercontent.com instead.
+/// Without a ref it reads the default branch (`HEAD`).
+fn github_raw(url: &Url) -> Option<Url> {
+    if !matches!(url.host_str(), Some("github.com" | "www.github.com")) {
+        return None;
+    }
+    let mut segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return None;
+    }
+    segs[1] = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
+    let rest = match segs.get(2..) {
+        Some(["tree" | "blob", rest @ ..]) if !rest.is_empty() => rest.to_vec(),
+        Some([]) | None => vec!["HEAD"],
+        Some(_) => return None,
+    };
+    let path = [&segs[..2], &rest].concat().join("/");
+    Url::parse(&format!("https://raw.githubusercontent.com/{path}")).ok()
 }
 
 fn text(bytes: Option<Vec<u8>>, name: &str) -> anyhow::Result<String> {
@@ -446,7 +470,6 @@ fn remove_leftovers(dir: &Path, prefix: &OsStr) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Removes a checkout or temp clone. A symlink is removed itself, never its target.
 impl RepoLocation {
     /// Deletes a git repo's checkout, if there is one: for a repo that wasn't added after all.
     pub fn discard_checkout(&self) -> anyhow::Result<()> {
@@ -459,6 +482,7 @@ impl RepoLocation {
     }
 }
 
+/// Removes a checkout or temp clone. A symlink is removed itself, never its target.
 fn remove_checkout(checkout: &Path) -> anyhow::Result<()> {
     let meta = std::fs::symlink_metadata(checkout)?;
     let removed = if meta.is_dir() {
@@ -538,6 +562,23 @@ mod tests {
         assert_eq!(
             index_url("http://localhost/r"),
             "http://localhost/r/index.json"
+        );
+        let raw = "https://raw.githubusercontent.com/o/r/HEAD/index.json";
+        for input in [
+            "https://github.com/o/r",
+            "https://github.com/o/r/",
+            "https://github.com/o/r.git",
+            "https://www.github.com/o/r",
+        ] {
+            assert_eq!(index_url(input), raw, "{input}");
+        }
+        assert_eq!(
+            index_url("https://github.com/o/r/tree/dev/sub"),
+            "https://raw.githubusercontent.com/o/r/dev/sub/index.json"
+        );
+        assert_eq!(
+            index_url("https://github.com/o/r/blob/main/main.json"),
+            "https://raw.githubusercontent.com/o/r/main/main.json"
         );
 
         for bad in [

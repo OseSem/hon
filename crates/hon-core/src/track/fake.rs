@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use super::{ANILIST, Entry, Match, Status, TrackError, Tracker};
+use super::{ANILIST, Entry, Listed, Match, Status, TrackError, Tracker};
 
 /// A tracker in memory: entries by id, every save recorded.
 #[derive(Default)]
@@ -12,6 +12,7 @@ pub struct Fake {
     pub saves: Mutex<Vec<(i64, u32, Status)>>,
     pub fail: Mutex<Option<TrackError>>,
     pub matches: Vec<Match>,
+    pub list: Vec<Listed>,
 }
 
 #[async_trait::async_trait]
@@ -49,5 +50,8 @@ impl Tracker for Fake {
             },
         );
         Ok(())
+    }
+    async fn list(&self, _account: &str) -> anyhow::Result<Vec<Listed>> {
+        Ok(self.list.clone())
     }
 }

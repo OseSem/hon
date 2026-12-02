@@ -593,12 +593,7 @@ fn parse_date(s: &str, format: &str) -> Option<i64> {
         let tm = jiff::fmt::strtime::parse(format, s).ok()?;
         match tm.to_timestamp() {
             Ok(ts) => ts,
-            Err(_) => tm
-                .to_datetime()
-                .ok()?
-                .to_zoned(TimeZone::UTC)
-                .ok()?
-                .timestamp(),
+            Err(_) => TimeZone::UTC.to_timestamp(tm.to_datetime().ok()?).ok()?,
         }
     };
     Some(ts.as_second())
@@ -956,6 +951,13 @@ mod tests {
             .collect()
     }
 
+    /// A call made while the timed-out job still holds the slot runs out of time waiting for
+    /// it. On a busy machine the Lua deadline can go off before the wait for the slot does,
+    /// so either message means the same thing here.
+    fn waited_out(err: &str) -> bool {
+        err.contains("regex took too long") || err.contains("plugin exceeded its time limit")
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn regex_runs_off_the_lua_thread_under_the_deadline() {
         let mut host = HostConfig::default();
@@ -987,7 +989,7 @@ mod tests {
         loop {
             match rt.call::<_, String>("quick", ()).await {
                 Ok(found) => break assert_eq!(found, "bb"),
-                Err(e) => assert!(e.to_string().contains("regex took too long"), "{e}"),
+                Err(e) => assert!(waited_out(&e.to_string()), "{e}"),
             }
             assert!(
                 std::time::Instant::now() < give_up,
@@ -1029,7 +1031,7 @@ mod tests {
         loop {
             match rt.call::<_, String>("quick", ()).await {
                 Ok(found) => break assert_eq!(found, "bb"),
-                Err(e) => assert!(e.to_string().contains("regex took too long"), "{e}"),
+                Err(e) => assert!(waited_out(&e.to_string()), "{e}"),
             }
             let waited = timed_out.elapsed();
             assert!(

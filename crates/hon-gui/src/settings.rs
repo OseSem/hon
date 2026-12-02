@@ -1,0 +1,400 @@
+//! Preferences, kept in `gui.json` next to hon's database: how the reader shows pages, how
+//! the library is sorted and shown, bookmarked pages, and how hon looks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::look::Look;
+use crate::theme::source::Source;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Pages stacked top to bottom, scrolled through.
+    #[default]
+    Strip,
+    /// One page (or two) at a time, turned with keys or clicks.
+    Pages,
+}
+
+/// How G shows the magnifying glass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Magnifier {
+    /// Press G to show it, again to hide it.
+    #[default]
+    Toggle,
+    /// It shows while G is held down.
+    Hold,
+}
+
+/// What's behind the pages in the reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backdrop {
+    /// The background of the look in use; "Look" in the settings.
+    #[default]
+    Ink,
+    Black,
+    Gray,
+    Paper,
+}
+
+/// How a page fits the window in page mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    /// The whole page on screen.
+    #[default]
+    Page,
+    /// As wide as the window, scrolled when taller.
+    Width,
+    /// As tall as the window, scrolled sideways when wider.
+    Height,
+    /// One image pixel to one screen point, scrolled both ways.
+    Original,
+}
+
+/// Where clicks on a page go: back, forward, or to the bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Zones {
+    /// Left and right thirds turn; the middle shows the bars.
+    #[default]
+    Edges,
+    /// Left column and top middle go back; right column and bottom middle go forward.
+    LShape,
+    /// The left third goes back; the rest goes forward, but its top shows the bars.
+    Kindle,
+    /// Clicks only show or hide the bars.
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub mode: Mode,
+    /// Turn pages right to left, as printed manga reads.
+    pub right_to_left: bool,
+    /// Strip width as a multiple of the default.
+    pub zoom: f32,
+    /// Show two pages side by side in page mode.
+    pub two_pages: bool,
+    /// Show the page thumbnails beside the reader.
+    pub thumbnails: bool,
+    pub backdrop: Backdrop,
+    pub fit: Fit,
+    /// Space between pages in the strip.
+    pub gaps: bool,
+    pub zones: Zones,
+    /// Swap what the left and right zones do.
+    pub invert_zones: bool,
+    /// A click where the layout shows the bars hides or shows them; off, it does nothing.
+    pub click_bars: bool,
+    /// How G shows the magnifying glass.
+    pub magnifier: Magnifier,
+    /// Show the page number over the page while the bars are hidden.
+    pub page_number: bool,
+    /// 0.3 (dim) to 1 (as is).
+    pub brightness: f32,
+    /// 0 (none) to 1 (strong): a warm tint for reading at night.
+    pub warmth: f32,
+    /// Auto-scroll speed in the strip, in points per second.
+    pub scroll_speed: f32,
+    pub crop: bool,
+    /// -1 to 1.
+    pub contrast: f32,
+    pub greyscale: bool,
+    pub invert: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            mode: Mode::Strip,
+            right_to_left: true,
+            zoom: 1.0,
+            two_pages: false,
+            thumbnails: false,
+            backdrop: Backdrop::Ink,
+            fit: Fit::Page,
+            gaps: false,
+            zones: Zones::Edges,
+            magnifier: Magnifier::Toggle,
+            invert_zones: false,
+            click_bars: true,
+            page_number: true,
+            brightness: 1.0,
+            warmth: 0.0,
+            scroll_speed: 120.0,
+            crop: false,
+            contrast: 0.0,
+            greyscale: false,
+            invert: false,
+        }
+    }
+}
+
+impl Settings {
+    /// The settings that change a page's pixels.
+    pub fn look(&self) -> Look {
+        Look {
+            crop: self.crop,
+            contrast: self.contrast,
+            greyscale: self.greyscale,
+            invert: self.invert,
+        }
+    }
+}
+
+/// A bookmarked page: the chapter's number as shown, and the 0-based page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub chapter: String,
+    pub page: u32,
+}
+
+impl Bookmark {
+    fn key(&self) -> (f64, u32) {
+        (self.chapter.parse().unwrap_or(f64::MAX), self.page)
+    }
+}
+
+/// Adds the bookmark, or removes it when it's there. Keeps them in reading order.
+pub fn toggle_bookmark(marks: &mut Vec<Bookmark>, mark: Bookmark) {
+    if let Some(i) = marks.iter().position(|m| *m == mark) {
+        marks.remove(i);
+        return;
+    }
+    marks.push(mark);
+    marks.sort_by(|a, b| {
+        a.key()
+            .partial_cmp(&b.key())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sort {
+    #[default]
+    Recent,
+    Title,
+    Progress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    #[default]
+    Covers,
+    List,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub reader: Settings,
+    pub sort: Sort,
+    pub view: View,
+    /// Look covers up on AniList.
+    pub covers: bool,
+    /// Bookmarked pages by series id.
+    pub bookmarks: BTreeMap<i64, Vec<Bookmark>>,
+    /// How each series read so far is shown, strip or pages, by series id: manga in pages
+    /// and manhwa in a strip, say. `reader.mode` is for a series not in here yet.
+    pub series_modes: BTreeMap<i64, Mode>,
+    /// Read series in tabs, instead of in place of the one open.
+    pub tabs: bool,
+    /// The tabs open when hon last closed, to open again.
+    pub open_tabs: Vec<OpenTab>,
+    /// The tab shown then; `None` for the library.
+    pub active_tab: Option<usize>,
+    /// Starting hon-gui again, or opening a file with it, goes to the window already open.
+    pub one_window: bool,
+    /// Where hon's colors come from.
+    pub theme: Source,
+    /// Each series brings its cover's color to its page and the reader.
+    pub cover_colors: bool,
+    /// The whole window on Liquid Glass, on macOS.
+    pub glass: bool,
+    /// The welcome version last finished; 0 shows it. A `gui.json` from before it existed
+    /// counts as finished, since whoever wrote it has set hon up already.
+    #[serde(default = "welcomed")]
+    pub onboarded: u32,
+    /// The welcome step to come back to, when hon was closed partway through it.
+    pub welcome_step: u8,
+    /// The tracker entries already taken into the library, by `tracker:account`: one
+    /// taken out of the library afterwards stays out.
+    pub tracked_lists: BTreeMap<String, BTreeSet<i64>>,
+}
+
+/// Bumped when the welcome gains a step everyone should see.
+pub const WELCOME: u32 = 1;
+
+fn welcomed() -> u32 {
+    WELCOME
+}
+
+/// A tab as it's saved: its series, and whether the reader was open in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTab {
+    pub series: i64,
+    pub reading: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Prefs {
+        Prefs {
+            reader: Settings::default(),
+            sort: Sort::Recent,
+            view: View::Covers,
+            covers: true,
+            bookmarks: BTreeMap::new(),
+            series_modes: BTreeMap::new(),
+            tabs: true,
+            open_tabs: Vec::new(),
+            active_tab: None,
+            one_window: true,
+            theme: Source::default(),
+            cover_colors: true,
+            glass: cfg!(target_os = "macos"),
+            onboarded: 0,
+            welcome_step: 0,
+            tracked_lists: BTreeMap::new(),
+        }
+    }
+}
+
+pub struct Store {
+    path: PathBuf,
+}
+
+impl Store {
+    pub fn new(dir: &Path) -> Store {
+        Store {
+            path: dir.join("gui.json"),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The saved preferences; the defaults when there are none or they don't parse. A file
+    /// that doesn't parse is moved to `gui.json.bak` first, so the next save can't erase
+    /// the bookmarks and tabs in it.
+    pub fn load(&self) -> Prefs {
+        let Ok(bytes) = std::fs::read(&self.path) else {
+            return Prefs::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            let _ = std::fs::rename(&self.path, self.path.with_extension("json.bak"));
+            Prefs::default()
+        })
+    }
+
+    /// Written beside and renamed over, so a crash mid-write leaves the old file whole.
+    pub fn save(&self, prefs: &Prefs) -> anyhow::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(prefs)?)?;
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefs_round_trip_and_fall_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        assert_eq!(store.load(), Prefs::default());
+        let mut changed = Prefs::default();
+        changed.reader.mode = Mode::Pages;
+        changed.reader.backdrop = Backdrop::Gray;
+        changed.reader.zones = Zones::LShape;
+        changed.reader.fit = Fit::Original;
+        changed.sort = Sort::Title;
+        changed.tabs = false;
+        changed.open_tabs = vec![OpenTab {
+            series: 7,
+            reading: true,
+        }];
+        changed.active_tab = Some(0);
+        changed.theme = Source::Base16("/schemes/gruvbox.yaml".into());
+        changed.cover_colors = false;
+        changed.series_modes.insert(7, Mode::Pages);
+        changed.welcome_step = 3;
+        changed.bookmarks.insert(
+            7,
+            vec![Bookmark {
+                chapter: "12".into(),
+                page: 4,
+            }],
+        );
+        store.save(&changed).unwrap();
+        assert_eq!(store.load(), changed);
+        std::fs::write(
+            dir.path().join("gui.json"),
+            r#"{"reader":{"mode":"pages"},"view":"list"}"#,
+        )
+        .unwrap();
+        let partial = store.load();
+        assert_eq!(partial.reader.mode, Mode::Pages);
+        assert!(partial.reader.right_to_left);
+        assert!(partial.reader.page_number);
+        assert_eq!(partial.reader.brightness, 1.0);
+        assert_eq!(partial.view, View::List);
+        assert!(partial.covers);
+        assert!(partial.tabs, "tabs are on unless turned off");
+        assert_eq!(
+            partial.onboarded, WELCOME,
+            "a gui.json from before means set up already"
+        );
+        assert_eq!(
+            Prefs::default().onboarded,
+            0,
+            "a first start shows the welcome"
+        );
+    }
+
+    #[test]
+    fn unreadable_prefs_are_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        std::fs::write(store.path(), b"{\"bookmarks\": tru").unwrap();
+        assert_eq!(store.load(), Prefs::default());
+        let kept = std::fs::read(dir.path().join("gui.json.bak")).unwrap();
+        assert_eq!(kept, b"{\"bookmarks\": tru");
+        store.save(&Prefs::default()).unwrap();
+        assert!(dir.path().join("gui.json.bak").exists());
+        assert!(!dir.path().join("gui.json.tmp").exists());
+    }
+
+    #[test]
+    fn bookmarks_toggle_and_stay_in_reading_order() {
+        let mark = |chapter: &str, page| Bookmark {
+            chapter: chapter.into(),
+            page,
+        };
+        let mut marks = Vec::new();
+        toggle_bookmark(&mut marks, mark("10", 3));
+        toggle_bookmark(&mut marks, mark("2", 7));
+        toggle_bookmark(&mut marks, mark("10.5", 0));
+        toggle_bookmark(&mut marks, mark("10", 1));
+        assert_eq!(
+            marks,
+            [mark("2", 7), mark("10", 1), mark("10", 3), mark("10.5", 0)]
+        );
+        toggle_bookmark(&mut marks, mark("10", 3));
+        assert_eq!(marks, [mark("2", 7), mark("10", 1), mark("10.5", 0)]);
+    }
+}

@@ -44,6 +44,8 @@ pub struct SourceRow {
     pub lang: String,
     /// The repo's name.
     pub repo: String,
+    /// The repo's location, which tells repos of the same name apart.
+    pub repo_location: String,
     pub installed: Option<u32>,
     pub available: Option<u32>,
     pub status: Status,
@@ -238,6 +240,7 @@ impl<'a> Store<'a> {
                     name: e.name.clone(),
                     lang: e.lang.clone(),
                     repo: repo.name.clone(),
+                    repo_location: repo.location.clone(),
                     installed: row.map(|r| r.version),
                     available: Some(e.version),
                     status,
@@ -252,6 +255,7 @@ impl<'a> Store<'a> {
                     name: r.name.clone(),
                     lang: r.lang.clone(),
                     repo: repo.name.clone(),
+                    repo_location: repo.location.clone(),
                     installed: Some(r.version),
                     available: None,
                     status: Status::RemovedFromRepo,
@@ -265,16 +269,27 @@ impl<'a> Store<'a> {
     /// Installs source `id` from the one repo that offers it, refreshing that repo first.
     /// Installing an installed source syncs its repo again.
     pub async fn install(&self, id: &str) -> anyhow::Result<()> {
+        self.install_from(id, None).await
+    }
+
+    /// [`Store::install`], from the repo at `location` when more than one offers `id`.
+    pub async fn install_from(&self, id: &str, location: Option<&str>) -> anyhow::Result<()> {
         let repos = self.db.plugin_repos()?;
         let mut offering = Vec::new();
         for repo in &repos {
+            if location.is_some_and(|l| l != repo.location) {
+                continue;
+            }
             if stored_index(repo)?.sources.iter().any(|s| s.id == id) {
                 offering.push(repo);
             }
         }
         let repo = match offering[..] {
             [repo] => repo,
-            [] => bail!("no added repo offers `{id}`"),
+            [] => match location {
+                Some(location) => bail!("{location} doesn't offer `{id}`"),
+                None => bail!("no added repo offers `{id}`"),
+            },
             _ => {
                 let locations: Vec<_> = offering.iter().map(|r| r.location.as_str()).collect();
                 bail!(
@@ -422,6 +437,26 @@ impl<'a> Store<'a> {
         }
         let index = index::verify(&fetched.index_bytes, &fetched.minisig, &repo.pubkey)
             .map_err(|e| anyhow!("{at}: {e:#}"))?;
+        // A validly signed but older index (a stale mirror, a force-pushed remote) must not
+        // take an installed source back to an earlier version.
+        for row in self
+            .db
+            .plugin_sources()?
+            .iter()
+            .filter(|r| r.repo_id == repo.id)
+        {
+            if let Some(e) = index.sources.iter().find(|s| s.id == row.id)
+                && e.version < row.version
+            {
+                bail!(
+                    "{at} lists {} at version {}, older than the installed {}; \
+                     refusing to downgrade it",
+                    row.id,
+                    e.version,
+                    row.version
+                );
+            }
+        }
 
         let mut refusal = None;
         let mut added = None;

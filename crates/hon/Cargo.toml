@@ -1,7 +1,7 @@
 [package]
 name = "hon"
 description = "Read manga in your terminal"
-readme = "../../README.md"
+readme = "README.md"
 keywords = ["manga", "reader", "tui", "terminal"]
 categories = ["command-line-utilities"]
 version.workspace = true
@@ -15,7 +15,6 @@ homepage.workspace = true
 [dependencies]
 hon-core = { workspace = true, features = ["clap"] }
 anyhow.workspace = true
-async-trait.workspace = true
 clap.workspace = true
 clap_mangen.workspace = true
 crossterm.workspace = true
@@ -31,8 +30,10 @@ serde_json.workspace = true
 shlex.workspace = true
 tokio.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 hon-core = { workspace = true, features = ["clap", "test-util"] }
 minisign.workspace = true
 tempfile.workspace = true

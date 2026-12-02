@@ -16,7 +16,8 @@ publish-jobs = ["homebrew", "./publish-crates", "./publish-aur"]
 # Target platforms to build apps for (Rust target-triple syntax)
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"]
 # Extra files to put in every archive
-include = ["man/hon.1", "README.md", "LICENSE"]
+# README.md and LICENSE come from crates/hon, through the package's readme and license.
+include = ["man/hon.1"]
 # Extra steps before each build (NASM for Windows)
 github-build-setup = "../build-setup.yml"
 # The custom publish jobs only need to read the repo

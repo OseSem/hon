@@ -5,7 +5,7 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ANILIST, Entry, Match, Status, TrackError, Tracker};
+use super::{ANILIST, Entry, Listed, Match, Status, TrackError, Tracker};
 
 pub const ENDPOINT: &str = "https://graphql.anilist.co";
 /// hon's AniList API client. Public: the login hands the token straight to the user.
@@ -19,7 +19,7 @@ const MATCHES: u32 = 5;
 const SEARCH: &str = "query ($q: String, $n: Int) {
   Page(perPage: $n) {
     media(search: $q, type: MANGA, format_not_in: [NOVEL]) {
-      id title { english romaji } format startDate { year } chapters
+      id title { english romaji } format startDate { year } chapters coverImage { large }
     }
   }
 }";
@@ -30,6 +30,11 @@ const SAVE: &str = "mutation ($id: Int, $p: Int, $s: MediaListStatus) {
   SaveMediaListEntry(mediaId: $id, progress: $p, status: $s) { id }
 }";
 const VIEWER: &str = "{ Viewer { id name } }";
+const LIST: &str = "query ($u: Int) {
+  MediaListCollection(userId: $u, type: MANGA) {
+    lists { entries { media { id format title { english romaji } } } }
+  }
+}";
 
 pub struct AniList {
     http: reqwest::Client,
@@ -129,6 +134,13 @@ struct Media {
     #[serde(rename = "startDate")]
     start_date: Option<Year>,
     chapters: Option<u32>,
+    #[serde(rename = "coverImage")]
+    cover_image: Option<CoverImage>,
+}
+
+#[derive(Deserialize)]
+struct CoverImage {
+    large: Option<String>,
 }
 
 fn status_of(s: &str) -> Status {
@@ -136,6 +148,7 @@ fn status_of(s: &str) -> Status {
         "CURRENT" => Status::Current,
         "COMPLETED" => Status::Completed,
         "REPEATING" => Status::Repeating,
+        "PLANNING" => Status::Planning,
         _ => Status::Other,
     }
 }
@@ -145,6 +158,7 @@ fn status_name(s: Status) -> &'static str {
         Status::Current | Status::Other => "CURRENT",
         Status::Completed => "COMPLETED",
         Status::Repeating => "REPEATING",
+        Status::Planning => "PLANNING",
     }
 }
 
@@ -178,6 +192,7 @@ impl Tracker for AniList {
                     format: m.format,
                     year: m.start_date.and_then(|d| d.year),
                     chapters: m.chapters,
+                    cover: m.cover_image.and_then(|c| c.large),
                 })
             })
             .collect())
@@ -214,6 +229,63 @@ impl Tracker for AniList {
         let _: Value = self.call(SAVE, variables).await?;
         Ok(())
     }
+
+    async fn list(&self, account: &str) -> anyhow::Result<Vec<Listed>> {
+        #[derive(Deserialize)]
+        struct Data {
+            #[serde(rename = "MediaListCollection")]
+            collection: Collection,
+        }
+        #[derive(Deserialize)]
+        struct Collection {
+            lists: Vec<List>,
+        }
+        #[derive(Deserialize)]
+        struct List {
+            entries: Vec<ListEntry>,
+        }
+        #[derive(Deserialize)]
+        struct ListEntry {
+            media: ListMedia,
+        }
+        #[derive(Deserialize)]
+        struct ListMedia {
+            id: i64,
+            format: Option<String>,
+            title: Title,
+        }
+        let user: i64 = account
+            .parse()
+            .with_context(|| format!("{account:?} isn't an AniList user id"))?;
+        let data: Data = self.call(LIST, json!({ "u": user })).await?;
+        let mut seen = std::collections::HashSet::new();
+        let mut listed = Vec::new();
+        // An entry in a custom list is in its status list too.
+        for media in data
+            .collection
+            .lists
+            .into_iter()
+            .flat_map(|l| l.entries)
+            .map(|e| e.media)
+        {
+            if media.format.as_deref() == Some("NOVEL") || !seen.insert(media.id) {
+                continue;
+            }
+            let titles: Vec<String> = [media.title.english, media.title.romaji]
+                .into_iter()
+                .flatten()
+                .collect();
+            let Some(title) = titles.first().cloned() else {
+                continue;
+            };
+            listed.push(Listed {
+                id: media.id,
+                title,
+                titles,
+            });
+        }
+        Ok(listed)
+    }
 }
 
 #[cfg(test)]
@@ -241,7 +313,8 @@ mod tests {
     async fn search_prefers_english_titles() {
         let (_s, al) = anilist(ok(json!({ "Page": { "media": [
             { "id": 105398, "title": { "english": "Solo Leveling", "romaji": "Na Honjaman Level Up" },
-              "format": "MANGA", "startDate": { "year": 2018 }, "chapters": 201 },
+              "format": "MANGA", "startDate": { "year": 2018 }, "chapters": 201,
+              "coverImage": { "large": "https://img/105398.jpg" } },
             { "id": 2, "title": { "english": null, "romaji": "Ore dake" },
               "format": "ONE_SHOT", "startDate": { "year": null }, "chapters": null },
         ] } })))
@@ -255,6 +328,7 @@ mod tests {
                     format: Some("MANGA".into()),
                     year: Some(2018),
                     chapters: Some(201),
+                    cover: Some("https://img/105398.jpg".into()),
                 },
                 Match {
                     id: 2,
@@ -262,6 +336,7 @@ mod tests {
                     format: Some("ONE_SHOT".into()),
                     year: None,
                     chapters: None,
+                    cover: None,
                 },
             ]
         );
@@ -342,6 +417,44 @@ mod tests {
             al.entry(1).await.unwrap_err().to_string(),
             "AniList: Not Found."
         );
+    }
+
+    #[tokio::test]
+    async fn list_leaves_out_novels_and_repeats() {
+        let entry = |id: i64, format: &str, english: Option<&str>, romaji: &str| {
+            json!({ "media": { "id": id, "format": format,
+                "title": { "english": english, "romaji": romaji } } })
+        };
+        let (server, al) = anilist(ok(json!({ "MediaListCollection": { "lists": [
+            { "entries": [
+                entry(1, "MANGA", Some("Bleach"), "BLEACH"),
+                entry(2, "NOVEL", Some("Overlord"), "Overlord"),
+            ] },
+            { "entries": [
+                entry(3, "ONE_SHOT", None, "Oneshot"),
+                entry(1, "MANGA", Some("Bleach"), "BLEACH"),
+            ] },
+        ] } })))
+        .await;
+        let listed = al.list("8").await.unwrap();
+        assert_eq!(
+            listed,
+            [
+                Listed {
+                    id: 1,
+                    title: "Bleach".into(),
+                    titles: vec!["Bleach".into(), "BLEACH".into()],
+                },
+                Listed {
+                    id: 3,
+                    title: "Oneshot".into(),
+                    titles: vec!["Oneshot".into()],
+                },
+            ]
+        );
+        let asked = &server.received_requests().await.unwrap()[0];
+        let body: Value = serde_json::from_slice(&asked.body).unwrap();
+        assert_eq!(body["variables"]["u"], 8);
     }
 
     #[tokio::test]
