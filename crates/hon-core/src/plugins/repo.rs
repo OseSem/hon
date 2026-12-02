@@ -202,7 +202,6 @@ impl RepoLocation {
     }
 }
 
-/// The one plain-http case hon allows: `localhost` or `127.0.0.1` (needed by tests).
 /// The one name of an existing folder: absolute, without `.`, `..`, links or a trailing
 /// slash, so one folder can't be added twice under two spellings. On Windows a plain
 /// `C:\...` path rather than the `\\?\C:\...` form `canonicalize` gives.
@@ -217,6 +216,7 @@ pub fn canonical_dir(path: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// The one plain-http case hon allows: `localhost` or `127.0.0.1` (needed by tests).
 fn is_local_http(url: &Url) -> bool {
     url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
 }
@@ -470,7 +470,6 @@ fn remove_leftovers(dir: &Path, prefix: &OsStr) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Removes a checkout or temp clone. A symlink is removed itself, never its target.
 impl RepoLocation {
     /// Deletes a git repo's checkout, if there is one: for a repo that wasn't added after all.
     pub fn discard_checkout(&self) -> anyhow::Result<()> {
@@ -483,6 +482,7 @@ impl RepoLocation {
     }
 }
 
+/// Removes a checkout or temp clone. A symlink is removed itself, never its target.
 fn remove_checkout(checkout: &Path) -> anyhow::Result<()> {
     let meta = std::fs::symlink_metadata(checkout)?;
     let removed = if meta.is_dir() {

@@ -350,11 +350,6 @@ impl ChapterFiles {
             .collect())
     }
 
-    /// Whether `page` is one of a chapter file's.
-    pub fn is_local(page: &PageRef) -> bool {
-        page.url.starts_with(SCHEME)
-    }
-
     pub async fn fetch(&self, page: &PageRef) -> anyhow::Result<Vec<u8>> {
         let rest = page
             .url

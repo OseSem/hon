@@ -127,15 +127,13 @@ pub fn apply_remote(
     if remote <= local_number(&progress) {
         return Ok(false);
     }
-    let mut changed = false;
-    for &n in chapters {
-        let read = progress.get(&n).is_some_and(|p| p.read);
-        if n.value() <= remote as f64 && !read {
-            db.set_read(series, n, true)?;
-            changed = true;
-        }
-    }
-    Ok(changed)
+    let unread: Vec<ChapterNo> = chapters
+        .iter()
+        .copied()
+        .filter(|&n| n.value() <= remote as f64 && !progress.get(&n).is_some_and(|p| p.read))
+        .collect();
+    db.set_all_read(series, &unread)?;
+    Ok(!unread.is_empty())
 }
 
 /// Queues hon's number for the series when it's linked under `account` and ahead of the

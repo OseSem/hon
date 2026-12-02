@@ -444,6 +444,16 @@ impl Db {
         Ok(())
     }
 
+    /// Marks every chapter of `chapters` read in one transaction.
+    pub fn set_all_read(&self, series: i64, chapters: &[ChapterNo]) -> anyhow::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for &ch in chapters {
+            self.set_read(series, ch, true)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn link(&self, series: i64, tracker: &str, account: &str) -> anyhow::Result<Option<Link>> {
         Ok(self
             .conn
