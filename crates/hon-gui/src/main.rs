@@ -1484,6 +1484,10 @@ impl App {
                 Task::none()
             }
             Message::Search => {
+                // A search of your own doesn't read its first result; `launch` sets these
+                // again after asking for its search.
+                self.read_first = false;
+                self.read_at = None;
                 let query = self.query.trim().to_string();
                 if query.is_empty() {
                     self.clear_search();
@@ -1523,6 +1527,12 @@ impl App {
                 self.join_results();
                 let covers = Task::batch([self.want_covers(titles), names]);
                 if !std::mem::take(&mut self.read_first) {
+                    return covers;
+                }
+                if self.outcome.as_ref().is_none_or(|o| o.groups.is_empty()) {
+                    self.read_at = None;
+                    self.notes
+                        .push(format!("Nothing found for \"{}\".", self.query.trim()));
                     return covers;
                 }
                 let _ = self.update(Message::OpenResult(0));
@@ -2401,9 +2411,10 @@ impl App {
             return self.open_by_id(ctx, id, true, chapter);
         }
         self.query = launch.query;
+        let search = self.update(Message::Search);
         self.read_first = launch.read;
         self.read_at = chapter;
-        self.update(Message::Search)
+        search
     }
 
     /// Opens a comic file or folder: as part of its series when it's in a library folder,
