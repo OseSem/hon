@@ -1195,10 +1195,6 @@ impl App {
         &self.prefs
     }
 
-    pub fn screen(&self) -> Screen {
-        self.screen
-    }
-
     pub fn in_library(&self, id: i64) -> bool {
         self.saved.iter().any(|s| s.id == id)
     }
@@ -3041,26 +3037,6 @@ impl App {
 
     pub fn library_entries(&self) -> &[LibraryEntry] {
         &self.library
-    }
-
-    pub fn searching(&self) -> bool {
-        self.searching
-    }
-
-    pub fn outcome(&self) -> Option<&SearchOutcome> {
-        self.outcome.as_deref()
-    }
-
-    pub fn query(&self) -> &str {
-        &self.query
-    }
-
-    pub fn newest_first(&self) -> bool {
-        self.newest_first
-    }
-
-    pub fn unread_only(&self) -> bool {
-        self.unread_only
     }
 
     pub fn data_dir(&self) -> Option<&std::path::Path> {
