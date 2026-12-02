@@ -130,12 +130,25 @@ impl Strip {
 
     /// Pages within a screen above and two below the viewport.
     pub fn window(&self, offset: f32, viewport_h: f32) -> Range<usize> {
-        if self.len() == 0 {
-            return 0..0;
+        self.range(offset - viewport_h, offset + 3.0 * viewport_h)
+    }
+
+    /// The pages reaching into `from..=to`, which may run past either end; none when the
+    /// span misses them all, as it does for a chapter far above or below in the strip.
+    pub fn range(&self, from: f32, to: f32) -> Range<usize> {
+        let mut found: Option<Range<usize>> = None;
+        let mut top = 0.0;
+        for p in 0..self.len() {
+            if top > to {
+                break;
+            }
+            let bottom = top + self.height(p) + self.gap;
+            if bottom > from {
+                found = Some(found.map_or(p, |r| r.start)..p + 1);
+            }
+            top = bottom;
         }
-        let first = self.page_at((offset - viewport_h).max(0.0));
-        let last = self.page_at(offset + 3.0 * viewport_h);
-        first..last + 1
+        found.unwrap_or(0..0)
     }
 
     /// Whether the bottom of the last page is on screen.
@@ -219,6 +232,15 @@ mod tests {
         assert_eq!(s.window(5000.0, 1000.0), 4..9);
         assert_eq!(s.window(9000.0, 1000.0), 8..10);
         assert_eq!(Strip::new(0, 800.0).window(0.0, 1000.0), 0..0);
+    }
+
+    #[test]
+    fn range_is_empty_when_the_span_misses_every_page() {
+        let s = strip(&[(800, 1000); 3]);
+        assert_eq!(s.range(-5000.0, -100.0), 0..0, "all above the first page");
+        assert_eq!(s.range(3000.0, 9000.0), 0..0, "all below the last page");
+        assert_eq!(s.range(-100.0, 0.0), 0..1);
+        assert_eq!(s.range(2999.0, 9000.0), 2..3);
     }
 
     #[test]

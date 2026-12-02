@@ -3,11 +3,18 @@
 //! strip or one or two at a time, with the tools Mihon, OpenComic and YACReader have: tap
 //! zones, chapter transitions, zoom, a magnifier, image adjustments, bookmarks, auto-scroll
 //! and saving pages.
+//!
+//! Chapters can run on into each other. In the strip, the next chapter loads below the one
+//! being read as its end nears, after a break the size of the end-of-chapter card, and the
+//! one before loads above once you scroll up into the break over the first page. In page
+//! mode, turning past the last page opens the next chapter, and turning back from the first
+//! opens the one before at its last page.
 
 mod view;
 mod zones;
 
 use std::io::Cursor;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +33,7 @@ use tokio::runtime::Handle;
 
 use crate::look::{self, Look};
 use crate::settings::{Backdrop, Bookmark, Fit, Magnifier, Mode, Settings, Zones, toggle_bookmark};
-use crate::strip::Strip;
+use crate::strip::{FOOTER_H, Strip};
 use crate::theme;
 use zones::Action;
 
@@ -109,6 +116,7 @@ pub enum Setting {
     Fit(Fit),
     Thumbnails(bool),
     Gaps(bool),
+    Continuous(bool),
     Zones(Zones),
     InvertZones(bool),
     ClickBars(bool),
@@ -173,6 +181,189 @@ struct Slot {
     thumbing: bool,
 }
 
+/// One chapter's pages. The reader keeps the chapter being read and, in a continuous strip,
+/// the ones right above and below it.
+struct Section {
+    /// The chapter, as an index into the reader's chapters.
+    index: usize,
+    /// Unique to this listing, so late results of a section that's gone are dropped.
+    generation: u64,
+    load: Load,
+    strip: Strip,
+    slots: Vec<Slot>,
+    marked_read: bool,
+    /// Dropping it stops the running fetch.
+    _fetch: Option<iced::task::Handle>,
+}
+
+impl Section {
+    /// Starts listing a chapter's pages.
+    fn list(
+        index: usize,
+        chapter: ChapterRef,
+        source: Arc<dyn Source>,
+        width: f32,
+        rt: &Handle,
+    ) -> (Section, Task<Msg>) {
+        // Unique across readers: a reader replaced in the same tab gets the same messages
+        // as the old one's late results, which must not land in this one's pages.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        let job = rt.spawn(async move { source.pages(&chapter).await });
+        let task = Task::perform(job, move |r| {
+            let r = match r {
+                Ok(Ok(pages)) if pages.is_empty() => Err("the source listed no pages".into()),
+                Ok(Ok(pages)) => Ok(Arc::new(pages)),
+                Ok(Err(e)) => Err(format!("{e:#}")),
+                Err(e) => Err(e.to_string()),
+            };
+            Msg::Listed(generation, r)
+        });
+        let section = Section {
+            index,
+            generation,
+            load: Load::Listing,
+            strip: Strip::new(0, width),
+            slots: Vec::new(),
+            marked_read: false,
+            _fetch: None,
+        };
+        (section, task)
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self.load, Load::Ready)
+    }
+
+    fn listing(&self) -> bool {
+        matches!(self.load, Load::Listing)
+    }
+
+    /// How tall its pages are in the strip.
+    fn height(&self) -> f32 {
+        self.strip.top(self.strip.len())
+    }
+
+    /// Takes in the listed pages and starts fetching them from `start`.
+    fn listed(
+        &mut self,
+        pages: Arc<Vec<PageRef>>,
+        start: usize,
+        width: f32,
+        gap: f32,
+        source: Arc<dyn Source>,
+        rt: &Handle,
+    ) -> Task<Msg> {
+        self.load = Load::Ready;
+        self.strip = Strip::new(pages.len(), width);
+        self.strip.set_gap(gap, 0.0);
+        self.slots = (0..pages.len()).map(|_| Slot::default()).collect();
+        self.fetch(source, rt, pages, start)
+    }
+
+    /// Fetches every page, starting at `start` and going on in reading order, then the
+    /// ones before it, `FETCH_AHEAD` at a time.
+    fn fetch(
+        &mut self,
+        source: Arc<dyn Source>,
+        rt: &Handle,
+        pages: Arc<Vec<PageRef>>,
+        start: usize,
+    ) -> Task<Msg> {
+        let generation = self.generation;
+        let (mut tx, rx) = futures::channel::mpsc::channel(FETCH_AHEAD);
+        rt.spawn(async move {
+            let order: Vec<usize> = (start..pages.len()).chain((0..start).rev()).collect();
+            let mut results = futures::stream::iter(order)
+                .map(|i| {
+                    let source = source.clone();
+                    let page = pages[i].clone();
+                    async move { (i, fetch_page(source.as_ref(), &page).await) }
+                })
+                .buffered(FETCH_AHEAD);
+            while let Some(result) = results.next().await {
+                if tx.send(result).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let (task, handle) =
+            Task::run(rx, move |(i, r)| Msg::Fetched(generation, i, r)).abortable();
+        self._fetch = Some(handle.abort_on_drop());
+        task
+    }
+
+    /// Decodes the fetched pages in `window` that aren't decoded as they should be now,
+    /// and drops the decoded ones outside it. A page keeps showing its old decode until
+    /// the new one is ready.
+    fn decode(
+        &mut self,
+        window: Range<usize>,
+        max_width: u32,
+        look: Look,
+        rt: &Handle,
+    ) -> Task<Msg> {
+        let mut tasks = Vec::new();
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if !window.contains(&i) {
+                slot.image = None;
+                slot.shown = None;
+                continue;
+            }
+            let Some(bytes) = slot.bytes.clone() else {
+                continue;
+            };
+            if slot.decoding || slot.error.is_some() {
+                continue;
+            }
+            // Decoded for a width within a fifth of today's is close enough.
+            let current = match slot.shown {
+                Some((shown, max)) if slot.image.is_some() => {
+                    shown == look && max >= max_width / 5 * 4
+                }
+                _ => false,
+            };
+            if current {
+                continue;
+            }
+            slot.decoding = true;
+            let generation = self.generation;
+            let job = rt.spawn_blocking(move || decode(&bytes, max_width, look));
+            tasks.push(Task::perform(job, move |r| {
+                let r = r
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                Msg::Decoded(generation, i, r)
+            }));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Makes the missing thumbnails of fetched pages.
+    fn thumbs(&mut self, rt: &Handle) -> Task<Msg> {
+        let mut tasks = Vec::new();
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            let Some(bytes) = slot.bytes.clone() else {
+                continue;
+            };
+            if slot.thumb.is_some() || slot.thumbing {
+                continue;
+            }
+            slot.thumbing = true;
+            let generation = self.generation;
+            let width = (THUMB_W * MAX_SCALE) as u32;
+            let job = rt.spawn_blocking(move || decode(&bytes, width, Look::default()));
+            tasks.push(Task::perform(job, move |r| {
+                let r = r
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map(|(handle, ..)| handle).map_err(|e| format!("{e:#}")));
+                Msg::Thumb(generation, i, r)
+            }));
+        }
+        Task::batch(tasks)
+    }
+}
+
 pub struct Reader {
     pub series: Series,
     saved_pages: PathBuf,
@@ -181,12 +372,13 @@ pub struct Reader {
     /// The source's chapters, ascending.
     chapters: Vec<ChapterRef>,
     choices: Vec<ChapterChoice>,
-    index: usize,
-    /// Bumped on every chapter change so late results of the previous one are dropped.
-    generation: u64,
-    load: Load,
-    strip: Strip,
-    slots: Vec<Slot>,
+    /// The chapter being read.
+    sec: Section,
+    /// In a continuous strip, the chapter before, once scrolled up to.
+    above: Option<Section>,
+    /// In a continuous strip, the chapter after, once the end of this one nears.
+    below: Option<Section>,
+    /// How far the strip is scrolled, from the top of everything in it.
     offset: f32,
     /// The page shown in page mode; the first of the two with two pages.
     page: usize,
@@ -197,7 +389,6 @@ pub struct Reader {
     accent: Color,
     resume_page: u32,
     current: Option<usize>,
-    marked_read: bool,
     bookmarks: Vec<Bookmark>,
     bars: bool,
     panel: bool,
@@ -211,8 +402,6 @@ pub struct Reader {
     pointer: Option<Point>,
     /// When auto-scroll last moved the strip, while it runs.
     autoscroll: Option<Instant>,
-    /// Dropping it stops the running fetch.
-    _fetch: Option<iced::task::Handle>,
 }
 
 pub struct Opening {
@@ -250,17 +439,22 @@ impl Reader {
                 label: chapter_label(c),
             })
             .collect();
-        let mut reader = Reader {
+        let (sec, task) = Section::list(
+            o.index,
+            o.chapters[o.index].clone(),
+            o.source.clone(),
+            BASE_WIDTH,
+            rt,
+        );
+        let reader = Reader {
             series: o.series,
             source_id: o.source.id(),
             source: o.source,
             chapters: o.chapters,
             choices,
-            index: o.index,
-            generation: 0,
-            load: Load::Listing,
-            strip: Strip::new(0, BASE_WIDTH),
-            slots: Vec::new(),
+            sec,
+            above: None,
+            below: None,
             offset: 0.0,
             page: 0,
             window: o.window,
@@ -269,7 +463,6 @@ impl Reader {
             accent: theme::vivid(o.cover_color),
             resume_page: o.page,
             current: None,
-            marked_read: false,
             bookmarks: o.bookmarks,
             saved_pages: o.saved_pages,
             bars: true,
@@ -282,14 +475,12 @@ impl Reader {
             transition: None,
             pointer: None,
             autoscroll: None,
-            _fetch: None,
         };
-        let task = reader.list(rt);
         (reader, task)
     }
 
     pub fn chapter(&self) -> &ChapterRef {
-        &self.chapters[self.index]
+        &self.chapters[self.sec.index]
     }
 
     pub fn settings(&self) -> Settings {
@@ -313,15 +504,94 @@ impl Reader {
     }
 
     pub fn next(&self) -> Option<usize> {
-        (self.index + 1 < self.chapters.len()).then_some(self.index + 1)
+        let next = self.sec.index + 1;
+        (next < self.chapters.len()).then_some(next)
     }
 
     pub fn previous(&self) -> Option<usize> {
-        self.index.checked_sub(1)
+        self.sec.index.checked_sub(1)
     }
 
     fn ready(&self) -> bool {
-        matches!(self.load, Load::Ready)
+        self.sec.ready()
+    }
+
+    /// Whether chapters follow one another in the strip.
+    fn continuous(&self) -> bool {
+        self.settings.continuous && self.mode() == Mode::Strip
+    }
+
+    /// The break above a chapter's pages in a continuous strip, between it and the one
+    /// before.
+    fn lead(&self, index: usize) -> f32 {
+        if self.continuous() && index > 0 {
+            FOOTER_H
+        } else {
+            0.0
+        }
+    }
+
+    fn sections(&self) -> impl Iterator<Item = &Section> {
+        self.above
+            .iter()
+            .chain(std::iter::once(&self.sec))
+            .chain(self.below.iter())
+    }
+
+    fn sections_mut(&mut self) -> impl Iterator<Item = &mut Section> {
+        self.above
+            .iter_mut()
+            .chain(std::iter::once(&mut self.sec))
+            .chain(self.below.iter_mut())
+    }
+
+    fn section(&self, generation: u64) -> Option<&Section> {
+        self.sections().find(|s| s.generation == generation)
+    }
+
+    fn section_mut(&mut self, generation: u64) -> Option<&mut Section> {
+        self.sections_mut().find(|s| s.generation == generation)
+    }
+
+    /// The chapters in the strip, top to bottom, each with where its pages start. The one
+    /// above or below joins once its pages are listed.
+    fn laid_out(&self) -> Vec<(&Section, f32)> {
+        let mut y = 0.0;
+        let mut out = Vec::new();
+        for s in self.sections() {
+            if !s.ready() && s.generation != self.sec.generation {
+                continue;
+            }
+            y += self.lead(s.index);
+            out.push((s, y));
+            y += s.height();
+        }
+        out
+    }
+
+    /// Where a chapter's pages start in the strip, while it's in it.
+    fn top_of(&self, generation: u64) -> Option<f32> {
+        self.laid_out()
+            .into_iter()
+            .find(|(s, _)| s.generation == generation)
+            .map(|(_, top)| top)
+    }
+
+    /// Where the chapter being read starts in the strip.
+    fn base(&self) -> f32 {
+        self.top_of(self.sec.generation).unwrap_or(0.0)
+    }
+
+    /// Where the last pages in the strip end and the footer starts.
+    fn end(&self) -> f32 {
+        self.laid_out()
+            .last()
+            .map_or(0.0, |(s, top)| top + s.height())
+    }
+
+    /// How far the strip is scrolled from the top of the chapter being read.
+    fn local(&self) -> f32 {
+        self.offset - self.base()
     }
 
     /// The area the pages are drawn in.
@@ -350,114 +620,243 @@ impl Reader {
         self.settings.look()
     }
 
-    fn list(&mut self, rt: &Handle) -> Task<Msg> {
-        // Unique across readers: a reader replaced in the same tab gets the same messages
-        // as the old one's late results, which must not land in this one's pages.
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        self.generation = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.load = Load::Listing;
-        self.slots.clear();
-        self.strip = Strip::new(0, self.page_width());
+    /// Opens a chapter in place of everything shown.
+    fn list(&mut self, index: usize, rt: &Handle) -> Task<Msg> {
+        let (sec, task) = Section::list(
+            index,
+            self.chapters[index].clone(),
+            self.source.clone(),
+            self.page_width(),
+            rt,
+        );
+        self.sec = sec;
+        self.above = None;
+        self.below = None;
         self.offset = 0.0;
         self.page = 0;
         self.current = None;
-        self.marked_read = false;
         self.transition = None;
         self.zoomed = false;
         self.autoscroll = None;
-        self._fetch = None;
-        let generation = self.generation;
+        task
+    }
+
+    /// Takes in a chapter's page list: the one being read, or the one above or below it.
+    fn listed(
+        &mut self,
+        generation: u64,
+        result: Result<Arc<Vec<PageRef>>, String>,
+        ctx: &Ctx,
+        rt: &Handle,
+    ) -> (Task<Msg>, Option<String>) {
+        let pages = match result {
+            Ok(pages) => pages,
+            Err(e) => {
+                if let Some(s) = self.section_mut(generation) {
+                    s.load = Load::Failed(e);
+                }
+                return (Task::none(), None);
+            }
+        };
+        let gap = if self.settings.gaps { GAP } else { 0.0 };
         let source = self.source.clone();
-        let chapter = self.chapter().clone();
-        let job = rt.spawn(async move { source.pages(&chapter).await });
-        Task::perform(job, move |r| {
-            let r = match r {
-                Ok(Ok(pages)) if pages.is_empty() => Err("the source listed no pages".into()),
-                Ok(Ok(pages)) => Ok(Arc::new(pages)),
-                Ok(Err(e)) => Err(format!("{e:#}")),
-                Err(e) => Err(e.to_string()),
+        if generation == self.sec.generation {
+            self.sec.load = Load::Ready;
+            let width = self.page_width();
+            let start = (self.resume_page as usize).min(pages.len() - 1);
+            self.resume_page = 0;
+            let fetch = self.sec.listed(pages, start, width, gap, source, rt);
+            self.page = self.spread_of(start).start;
+            self.offset = self.base() + self.sec.strip.top(start);
+            let scroll = self.scroll_to_offset();
+            let note = self.track(ctx).err().map(|e| format!("{e:#}"));
+            return (Task::batch([fetch, scroll, self.neighbors(rt)]), note);
+        }
+        let width = self.sec.strip.width();
+        let before = self.base();
+        if let Some(above) = self.above.as_mut().filter(|s| s.generation == generation) {
+            // Read upwards into, so fetched from its last page. Its pages go in above what's
+            // on screen, which moves down by as much to stay put.
+            let last = pages.len() - 1;
+            let fetch = above.listed(pages, last, width, gap, source, rt);
+            self.offset += self.base() - before;
+            let scroll = self.scroll_to_offset();
+            return (Task::batch([fetch, scroll, self.decode_window(rt)]), None);
+        }
+        if let Some(below) = self.below.as_mut().filter(|s| s.generation == generation) {
+            let fetch = below.listed(pages, 0, width, gap, source, rt);
+            return (Task::batch([fetch, self.decode_window(rt)]), None);
+        }
+        (Task::none(), None)
+    }
+
+    /// In a continuous strip, starts listing the next chapter as the end of this one nears,
+    /// and the one before once the break above the first page shows.
+    fn neighbors(&mut self, rt: &Handle) -> Task<Msg> {
+        if !self.continuous() || !self.sec.ready() {
+            return Task::none();
+        }
+        let h = self.body().1;
+        let width = self.sec.strip.width();
+        let mut tasks = Vec::new();
+        if let Some(next) = self.next().filter(|_| self.below.is_none())
+            && self.offset + 3.0 * h >= self.base() + self.sec.height()
+        {
+            let (s, task) = Section::list(
+                next,
+                self.chapters[next].clone(),
+                self.source.clone(),
+                width,
+                rt,
+            );
+            self.below = Some(s);
+            tasks.push(task);
+        }
+        if let Some(previous) = self.previous().filter(|_| self.above.is_none())
+            && self.offset < self.base() - 1.0
+        {
+            let (s, task) = Section::list(
+                previous,
+                self.chapters[previous].clone(),
+                self.source.clone(),
+                width,
+                rt,
+            );
+            self.above = Some(s);
+            tasks.push(task);
+        }
+        Task::batch(tasks)
+    }
+
+    /// Takes in where the strip is scrolled to: follows the reading into the chapter above
+    /// or below, saves progress, and loads what's coming into view.
+    fn scrolled(&mut self, y: f32, ctx: &Ctx, rt: &Handle) -> (Task<Msg>, Option<String>) {
+        if self.mode() != Mode::Strip {
+            return (Task::none(), None);
+        }
+        self.offset = y;
+        let (follow, mut note) = self.follow(ctx, rt);
+        if let Err(e) = self.track(ctx) {
+            note = note.or(Some(format!("{e:#}")));
+        }
+        // Auto-scroll waits at the end for the next chapter while it's listed.
+        let waiting = self.below.as_ref().is_some_and(Section::listing);
+        if self.offset + self.body().1 >= self.end() - 1.0 && !waiting {
+            self.autoscroll = None;
+        }
+        let tasks = [follow, self.neighbors(rt), self.decode_window(rt)];
+        (Task::batch(tasks), note)
+    }
+
+    /// In a continuous strip, makes the chapter under the reading line (a third of the way
+    /// down, as for the page being read) the one being read. Going on drops the chapter
+    /// above the one just finished, and going back the one below.
+    fn follow(&mut self, ctx: &Ctx, rt: &Handle) -> (Task<Msg>, Option<String>) {
+        if !self.continuous() {
+            return (Task::none(), None);
+        }
+        let line = self.offset + self.body().1 / 3.0;
+        let below = self.below.as_ref().and_then(|s| self.top_of(s.generation));
+        if below.is_some_and(|top| line >= top) {
+            let note = self.mark_read(ctx).err().map(|e| format!("{e:#}"));
+            let gone = match &self.above {
+                Some(s) if s.ready() => self.lead(s.index) + s.height(),
+                _ => 0.0,
             };
-            Msg::Listed(generation, r)
-        })
+            let next = self.below.take().expect("below has a top");
+            self.above = Some(std::mem::replace(&mut self.sec, next));
+            self.current = None;
+            let mut tasks = vec![self.thumbs(rt)];
+            if gone > 0.0 {
+                self.offset -= gone;
+                tasks.push(self.scroll_to_offset());
+            }
+            return (Task::batch(tasks), note);
+        }
+        let above = self.above.as_ref().is_some_and(Section::ready);
+        if above && line < self.base() - self.lead(self.sec.index) {
+            let previous = self.above.take().expect("above is ready");
+            self.below = Some(std::mem::replace(&mut self.sec, previous));
+            self.current = None;
+            return (self.thumbs(rt), None);
+        }
+        (Task::none(), None)
     }
 
     /// Handles a message. Returns the follow-up work and a note to show, if any.
     pub fn update(&mut self, msg: Msg, ctx: &Ctx, rt: &Handle) -> (Task<Msg>, Option<String>) {
         let note = |r: anyhow::Result<()>| r.err().map(|e| format!("{e:#}"));
         match msg {
-            Msg::Listed(g, _) if g != self.generation => (Task::none(), None),
+            Msg::Listed(g, _) if self.section(g).is_none() => (Task::none(), None),
             Msg::Fetched(g, i, _) | Msg::Decoded(g, i, _) | Msg::Thumb(g, i, _)
-                if g != self.generation || i >= self.slots.len() =>
+                if self.section(g).is_none_or(|s| i >= s.slots.len()) =>
             {
                 (Task::none(), None)
             }
-            Msg::Listed(_, Err(e)) => {
-                self.load = Load::Failed(e);
+            Msg::Listed(g, result) => self.listed(g, result, ctx, rt),
+            Msg::Fetched(g, i, Err(e)) => {
+                if let Some(s) = self.section_mut(g) {
+                    s.slots[i].error = Some(e);
+                }
                 (Task::none(), None)
             }
-            Msg::Listed(_, Ok(pages)) => {
-                self.load = Load::Ready;
-                self.strip = Strip::new(pages.len(), self.page_width());
-                self.strip
-                    .set_gap(if self.settings.gaps { GAP } else { 0.0 }, 0.0);
-                self.slots = (0..pages.len()).map(|_| Slot::default()).collect();
-                let start = (self.resume_page as usize).min(pages.len() - 1);
-                self.resume_page = 0;
-                self.page = self.spread_of(start).start;
-                self.offset = self.strip.top(start);
-                let fetch = self.fetch(rt, pages, start);
-                let scroll = self.scroll_to_offset();
-                let note = note(self.track(ctx));
-                (Task::batch([fetch, scroll]), note)
-            }
-            Msg::Fetched(_, i, Err(e)) => {
-                self.slots[i].error = Some(e);
-                (Task::none(), None)
-            }
-            Msg::Fetched(_, i, Ok((bytes, size))) => {
-                self.slots[i].bytes = Some(bytes);
+            Msg::Fetched(g, i, Ok((bytes, size))) => {
+                let Some(s) = self.section_mut(g) else {
+                    return (Task::none(), None);
+                };
+                s.slots[i].bytes = Some(bytes);
+                let undecoded = s.slots[i].shown.is_none();
                 let mut tasks = vec![];
                 // The header's size stands in until the page is decoded, maybe cropped.
-                if self.slots[i].shown.is_none() {
-                    tasks.push(self.resize_page(i, size));
+                if undecoded {
+                    tasks.push(self.resize_page(g, i, size));
                 }
                 tasks.push(self.decode_window(rt));
                 tasks.push(self.thumbs(rt));
                 (Task::batch(tasks), None)
             }
-            Msg::Decoded(_, i, result) => {
-                self.slots[i].decoding = false;
+            Msg::Decoded(g, i, result) => {
+                if let Some(s) = self.section_mut(g) {
+                    s.slots[i].decoding = false;
+                }
                 let mut tasks = vec![];
                 match result {
                     Ok((handle, size, look, max)) => {
-                        tasks.push(self.resize_page(i, size));
-                        if self.window_pages().contains(&i) {
-                            self.slots[i].image = Some(handle);
-                            self.slots[i].shown = Some((look, max));
+                        tasks.push(self.resize_page(g, i, size));
+                        let shown = self.window_pages(g).contains(&i);
+                        if let Some(s) = self.section_mut(g).filter(|_| shown) {
+                            s.slots[i].image = Some(handle);
+                            s.slots[i].shown = Some((look, max));
                         }
                     }
-                    Err(e) => self.slots[i].error = Some(e),
+                    Err(e) => {
+                        if let Some(s) = self.section_mut(g) {
+                            s.slots[i].error = Some(e);
+                        }
+                    }
                 }
                 // Settings may have changed while it decoded.
                 tasks.push(self.decode_window(rt));
                 (Task::batch(tasks), None)
             }
-            Msg::Thumb(_, i, result) => {
-                self.slots[i].thumbing = false;
-                self.slots[i].thumb = result.ok();
+            Msg::Thumb(g, i, result) => {
+                if let Some(s) = self.section_mut(g) {
+                    s.slots[i].thumbing = false;
+                    s.slots[i].thumb = result.ok();
+                }
                 (Task::none(), None)
             }
             Msg::Seek(page) => {
-                if self.slots.is_empty() {
+                if self.sec.slots.is_empty() {
                     return (Task::none(), None);
                 }
-                let page = (page as usize).min(self.slots.len() - 1);
+                let page = (page as usize).min(self.sec.slots.len() - 1);
                 self.transition = None;
                 self.zoomed = false;
                 let mut tasks = Vec::new();
                 match self.mode() {
                     Mode::Strip => {
-                        self.offset = self.strip.top(page);
+                        self.offset = self.base() + self.sec.strip.top(page);
                         tasks.push(self.scroll_to_offset());
                     }
                     Mode::Pages => {
@@ -469,21 +868,11 @@ impl Reader {
                 tasks.push(self.decode_window(rt));
                 (Task::batch(tasks), note)
             }
-            Msg::Scrolled(viewport) => {
-                if self.mode() != Mode::Strip {
-                    return (Task::none(), None);
-                }
-                self.offset = viewport.absolute_offset().y;
-                let note = note(self.track(ctx));
-                if self.strip.at_end(self.offset, self.body().1) {
-                    self.autoscroll = None;
-                }
-                (self.decode_window(rt), note)
-            }
+            Msg::Scrolled(viewport) => self.scrolled(viewport.absolute_offset().y, ctx, rt),
             Msg::Turn(by) => self.turn(by, ctx, rt),
             Msg::Chapter(index) => self.go_to_chapter(index, 0, ctx, rt),
             Msg::ChapterFromEnd(index) => self.go_to_chapter(index, u32::MAX, ctx, rt),
-            Msg::Open(index, page) if index == self.index => {
+            Msg::Open(index, page) if index == self.sec.index => {
                 self.update(Msg::Seek(page.min(u16::MAX as u32) as u16), ctx, rt)
             }
             Msg::Open(index, page) => self.go_to_chapter(index, page, ctx, rt),
@@ -573,7 +962,7 @@ impl Reader {
                     now.duration_since(last).as_secs_f32().min(0.1) * self.settings.scroll_speed;
                 (self.scroll_by(dy), None)
             }
-            Msg::Retry => (self.list(rt), None),
+            Msg::Retry => (self.list(self.sec.index, rt), None),
             Msg::Drag => (window::latest().and_then(window::drag), None),
             // The app closes the reader.
             Msg::Close => (Task::none(), None),
@@ -620,6 +1009,9 @@ impl Reader {
                     return (Task::none(), None);
                 }
                 let at = self.current_page();
+                // Page mode shows one chapter at a time.
+                self.above = None;
+                self.below = None;
                 self.settings.mode = mode;
                 self.transition = None;
                 self.zoomed = false;
@@ -627,8 +1019,9 @@ impl Reader {
                 match mode {
                     Mode::Pages => self.page = self.spread_of(at).start,
                     Mode::Strip => {
-                        self.offset = self.strip.top(at);
+                        self.offset = self.base() + self.sec.strip.top(at);
                         tasks.push(self.scroll_to_offset());
+                        tasks.push(self.neighbors(rt));
                     }
                 }
             }
@@ -648,8 +1041,22 @@ impl Reader {
             }
             Setting::Gaps(on) => {
                 s.gaps = on;
-                self.offset = self.strip.set_gap(if on { GAP } else { 0.0 }, self.offset);
-                tasks.push(self.scroll_to_offset());
+                let gap = if on { GAP } else { 0.0 };
+                tasks.push(self.reshape(|strip, offset| strip.set_gap(gap, offset)));
+            }
+            Setting::Continuous(on) => {
+                if on == s.continuous {
+                    return (Task::none(), None);
+                }
+                let local = self.local();
+                self.above = None;
+                self.below = None;
+                self.settings.continuous = on;
+                if self.mode() == Mode::Strip && self.ready() {
+                    self.offset = (self.base() + local).max(0.0);
+                    tasks.push(self.scroll_to_offset());
+                    tasks.push(self.neighbors(rt));
+                }
             }
             Setting::Zones(zones) => s.zones = zones,
             Setting::InvertZones(on) => s.invert_zones = on,
@@ -712,21 +1119,21 @@ impl Reader {
         ctx: &Ctx,
         rt: &Handle,
     ) -> (Task<Msg>, Option<String>) {
-        let forward = index > self.index;
+        let forward = index > self.sec.index;
         let note = if forward {
             self.mark_read(ctx).err().map(|e| format!("{e:#}"))
         } else {
             None
         };
-        self.index = index.min(self.chapters.len() - 1);
+        let index = index.min(self.chapters.len() - 1);
         self.resume_page = page;
-        (self.list(rt), note)
+        (self.list(index, rt), note)
     }
 
-    /// Turns pages in page mode. Past either end comes the screen between chapters, and
-    /// past that the next or previous chapter.
+    /// Turns pages in page mode. Past either end comes the next or previous chapter, or
+    /// first the screen between chapters with continuous reading off.
     fn turn(&mut self, by: i32, ctx: &Ctx, rt: &Handle) -> (Task<Msg>, Option<String>) {
-        if self.slots.is_empty() || by == 0 {
+        if self.sec.slots.is_empty() || by == 0 {
             return (Task::none(), None);
         }
         match (self.transition, by > 0) {
@@ -754,12 +1161,28 @@ impl Reader {
             .position(|r| r.contains(&self.page))
             .unwrap_or(0);
         let target = at as i64 + by as i64;
+        let continuous = self.settings.continuous;
         if target >= spreads.len() as i64 {
+            if let Some(next) = self.next().filter(|_| continuous) {
+                let skipped = view::missing(self.chapter(), &self.chapters[next]).map(|n| {
+                    let what = if n == 1 {
+                        "1 chapter in between isn't".to_string()
+                    } else {
+                        format!("{n} chapters in between aren't")
+                    };
+                    format!("{what} on {}", self.source_id.name())
+                });
+                let (task, note) = self.go_to_chapter(next, 0, ctx, rt);
+                return (task, note.or(skipped));
+            }
             self.transition = Some(Edge::End);
             let note = self.mark_read(ctx).err().map(|e| format!("{e:#}"));
             return (Task::none(), note);
         }
         if target < 0 {
+            if let Some(previous) = self.previous().filter(|_| continuous) {
+                return self.go_to_chapter(previous, u32::MAX, ctx, rt);
+            }
             self.transition = Some(Edge::Start);
             return (Task::none(), None);
         }
@@ -797,17 +1220,48 @@ impl Reader {
     /// Fits the strip to the space it has now, keeping the same spot of the page in view.
     fn relayout(&mut self) -> Task<Msg> {
         let width = self.page_width();
-        if (width - self.strip.width()).abs() < 0.5 {
+        if (width - self.sec.strip.width()).abs() < 0.5 {
             return Task::none();
         }
-        self.offset = self.strip.set_width(width, self.offset);
+        self.reshape(|strip, offset| strip.set_width(width, offset))
+    }
+
+    /// Changes every chapter's strip with `change`, which takes and returns the offset into
+    /// the strip to keep at the top of the view.
+    fn reshape(&mut self, change: impl Fn(&mut Strip, f32) -> f32) -> Task<Msg> {
+        // The chapter whose pages, or the break above them, the top of the view is in.
+        let anchor = self
+            .laid_out()
+            .into_iter()
+            .rev()
+            .find(|(s, top)| top - self.lead(s.index) <= self.offset)
+            .map(|(s, top)| (s.generation, self.offset - top));
+        let mut kept = None;
+        for s in self.sections_mut() {
+            match anchor {
+                Some((g, into)) if g == s.generation && into >= 0.0 => {
+                    kept = Some(change(&mut s.strip, into));
+                }
+                _ => {
+                    change(&mut s.strip, 0.0);
+                }
+            }
+        }
+        if let Some((g, into)) = anchor {
+            self.offset = self.top_of(g).unwrap_or(0.0) + kept.unwrap_or(into);
+        }
         self.scroll_to_offset()
     }
 
     /// Records a page's size; keeps what's on screen still when a page above it changes.
-    fn resize_page(&mut self, i: usize, size: (u32, u32)) -> Task<Msg> {
-        let delta = self.strip.set_size(i, size, self.offset);
-        if delta == 0.0 || self.mode() != Mode::Strip {
+    fn resize_page(&mut self, generation: u64, i: usize, size: (u32, u32)) -> Task<Msg> {
+        let top = self.top_of(generation);
+        let offset = self.offset - top.unwrap_or(0.0);
+        let Some(s) = self.section_mut(generation) else {
+            return Task::none();
+        };
+        let delta = s.strip.set_size(i, size, offset);
+        if delta == 0.0 || self.mode() != Mode::Strip || top.is_none() {
             return Task::none();
         }
         self.offset += delta;
@@ -825,12 +1279,18 @@ impl Reader {
         self.body().1
     }
 
+    /// How far the strip is scrolled, for tests that scroll a simulated one to match.
+    #[cfg(test)]
+    pub fn offset(&self) -> f32 {
+        self.offset
+    }
+
     /// The pages shown together in page mode: one, or two with two pages on.
     fn spreads(&self) -> Vec<std::ops::Range<usize>> {
         if self.settings.two_pages {
-            self.strip.spreads()
+            self.sec.strip.spreads()
         } else {
-            (0..self.slots.len()).map(|i| i..i + 1).collect()
+            (0..self.sec.slots.len()).map(|i| i..i + 1).collect()
         }
     }
 
@@ -843,133 +1303,67 @@ impl Reader {
 
     fn current_page(&self) -> usize {
         match self.mode() {
-            Mode::Strip => self.strip.current(self.offset, self.body().1),
+            Mode::Strip => self.sec.strip.current(self.local(), self.body().1),
             Mode::Pages => self.page,
         }
     }
 
-    /// The pages worth keeping decoded.
-    fn window_pages(&self) -> std::ops::Range<usize> {
+    /// A chapter's pages worth keeping decoded.
+    fn window_pages(&self, generation: u64) -> Range<usize> {
         match self.mode() {
-            Mode::Strip => self.strip.window(self.offset, self.body().1),
-            Mode::Pages => {
-                let spread = self.spread_of(self.page);
-                spread.start.saturating_sub(1)..(spread.end + 2).min(self.slots.len())
+            Mode::Strip => {
+                let (Some(s), Some(top)) = (self.section(generation), self.top_of(generation))
+                else {
+                    return 0..0;
+                };
+                s.strip.window(self.offset - top, self.body().1)
             }
+            Mode::Pages if generation == self.sec.generation => {
+                let spread = self.spread_of(self.page);
+                spread.start.saturating_sub(1)..(spread.end + 2).min(self.sec.slots.len())
+            }
+            Mode::Pages => 0..0,
         }
     }
 
     /// The widest a decoded page needs to be, in pixels.
     fn decode_width(&self) -> u32 {
         let points = match (self.mode(), self.settings.fit) {
-            (Mode::Strip, _) => self.strip.width(),
+            (Mode::Strip, _) => self.sec.strip.width(),
             (Mode::Pages, Fit::Original) => return u32::MAX,
             (Mode::Pages, _) => self.body().0,
         };
         (points * MAX_SCALE) as u32
     }
 
-    /// Fetches every page, starting at `start` and going on in reading order, then the
-    /// ones before it, `FETCH_AHEAD` at a time.
-    fn fetch(&mut self, rt: &Handle, pages: Arc<Vec<PageRef>>, start: usize) -> Task<Msg> {
-        let generation = self.generation;
-        let source = self.source.clone();
-        let (mut tx, rx) = futures::channel::mpsc::channel(FETCH_AHEAD);
-        rt.spawn(async move {
-            let order: Vec<usize> = (start..pages.len()).chain((0..start).rev()).collect();
-            let mut results = futures::stream::iter(order)
-                .map(|i| {
-                    let source = source.clone();
-                    let page = pages[i].clone();
-                    async move { (i, fetch_page(source.as_ref(), &page).await) }
-                })
-                .buffered(FETCH_AHEAD);
-            while let Some(result) = results.next().await {
-                if tx.send(result).await.is_err() {
-                    return;
-                }
-            }
-        });
-        let (task, handle) =
-            Task::run(rx, move |(i, r)| Msg::Fetched(generation, i, r)).abortable();
-        self._fetch = Some(handle.abort_on_drop());
-        task
-    }
-
-    /// Decodes the fetched pages near what's on screen that aren't decoded as they should
-    /// be now, and drops the decoded ones away from it. A page keeps showing its old
-    /// decode until the new one is ready.
+    /// Decodes the pages near what's on screen in every chapter shown, and drops the rest.
     fn decode_window(&mut self, rt: &Handle) -> Task<Msg> {
-        let window = self.window_pages();
         let max_width = self.decode_width();
         let look = self.look();
-        let mut tasks = Vec::new();
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if !window.contains(&i) {
-                slot.image = None;
-                slot.shown = None;
-                continue;
-            }
-            let Some(bytes) = slot.bytes.clone() else {
-                continue;
-            };
-            if slot.decoding || slot.error.is_some() {
-                continue;
-            }
-            // Decoded for a width within a fifth of today's is close enough.
-            let current = match slot.shown {
-                Some((shown, max)) if slot.image.is_some() => {
-                    shown == look && max >= max_width / 5 * 4
-                }
-                _ => false,
-            };
-            if current {
-                continue;
-            }
-            slot.decoding = true;
-            let generation = self.generation;
-            let job = rt.spawn_blocking(move || decode(&bytes, max_width, look));
-            tasks.push(Task::perform(job, move |r| {
-                let r = r
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| format!("{e:#}")));
-                Msg::Decoded(generation, i, r)
-            }));
-        }
+        let windows: Vec<Range<usize>> = self
+            .sections()
+            .map(|s| self.window_pages(s.generation))
+            .collect();
+        let tasks: Vec<Task<Msg>> = self
+            .sections_mut()
+            .zip(windows)
+            .map(|(s, window)| s.decode(window, max_width, look, rt))
+            .collect();
         Task::batch(tasks)
     }
 
-    /// Makes the missing thumbnails of fetched pages, while the thumbnails show.
+    /// Makes the missing thumbnails of the chapter's fetched pages, while they show.
     fn thumbs(&mut self, rt: &Handle) -> Task<Msg> {
         if !self.settings.thumbnails {
             return Task::none();
         }
-        let mut tasks = Vec::new();
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            let Some(bytes) = slot.bytes.clone() else {
-                continue;
-            };
-            if slot.thumb.is_some() || slot.thumbing {
-                continue;
-            }
-            slot.thumbing = true;
-            let generation = self.generation;
-            let width = (THUMB_W * MAX_SCALE) as u32;
-            let job = rt.spawn_blocking(move || decode(&bytes, width, Look::default()));
-            tasks.push(Task::perform(job, move |r| {
-                let r = r
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map(|(handle, ..)| handle).map_err(|e| format!("{e:#}")));
-                Msg::Thumb(generation, i, r)
-            }));
-        }
-        Task::batch(tasks)
+        self.sec.thumbs(rt)
     }
 
     /// Writes the page on screen to the series' download folder.
     fn save_page(&self, rt: &Handle) -> Task<Msg> {
         let page = self.current_page();
-        let Some(bytes) = self.slots.get(page).and_then(|s| s.bytes.clone()) else {
+        let Some(bytes) = self.sec.slots.get(page).and_then(|s| s.bytes.clone()) else {
             return Task::done(Msg::Saved(Err("the page hasn't loaded yet".into())));
         };
         let dir = self.saved_pages.clone();
@@ -994,20 +1388,20 @@ impl Reader {
 
     /// Saves the page being read, and marks the chapter read once its end is on screen.
     fn track(&mut self, ctx: &Ctx) -> anyhow::Result<()> {
-        if self.slots.is_empty() {
+        if self.sec.slots.is_empty() {
             return Ok(());
         }
         let page = self.current_page();
         if self.current != Some(page) {
             self.current = Some(page);
-            let total = self.slots.len() as u32;
+            let total = self.sec.slots.len() as u32;
             let number = self.chapter().number;
             ctx.db
                 .save_page(self.series.id, number, &self.source_id, page as u32, total)?;
         }
         let at_end = match self.mode() {
-            Mode::Strip => self.strip.at_end(self.offset, self.body().1),
-            Mode::Pages => self.spread_of(page).end == self.slots.len(),
+            Mode::Strip => self.sec.strip.at_end(self.local(), self.body().1),
+            Mode::Pages => self.spread_of(page).end == self.sec.slots.len(),
         };
         if at_end {
             self.mark_read(ctx)?;
@@ -1016,17 +1410,18 @@ impl Reader {
     }
 
     fn mark_read(&mut self, ctx: &Ctx) -> anyhow::Result<()> {
-        if self.marked_read || self.slots.is_empty() {
+        if self.sec.marked_read || self.sec.slots.is_empty() {
             return Ok(());
         }
-        self.marked_read = true;
+        self.sec.marked_read = true;
         ctx.db
             .set_read(self.series.id, self.chapter().number, true)?;
         ctx.tracked_read(self.series.id)
     }
 
-    fn bookmarked(&self, page: usize) -> bool {
-        let chapter = self.chapter().number.to_string();
+    /// Whether a page of a chapter, by its index, is bookmarked.
+    fn bookmarked(&self, index: usize, page: usize) -> bool {
+        let chapter = self.chapters[index].number.to_string();
         self.bookmarks
             .iter()
             .any(|b| b.chapter == chapter && b.page as usize == page)
@@ -1079,39 +1474,8 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_replaced_readers_late_results_are_dropped() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let source: Arc<dyn Source> = Arc::new(LocalSource::new(Vec::new()));
-        let open = || {
-            let opening = Opening {
-                series: Series {
-                    id: 1,
-                    title: "T".into(),
-                },
-                chapters: vec![ChapterRef {
-                    source: source.id(),
-                    id: "c".into(),
-                    number: hon_core::model::ChapterNo::parse("1").unwrap(),
-                    title: None,
-                    published: None,
-                }],
-                source: source.clone(),
-                index: 0,
-                page: 0,
-                window: (800.0, 600.0),
-                settings: Settings::default(),
-                cover_color: None,
-                bookmarks: Vec::new(),
-                saved_pages: PathBuf::new(),
-            };
-            Reader::open(rt.handle(), opening).0
-        };
-        let old = open();
-        let mut new = open();
-        assert_ne!(old.generation, new.generation);
-
-        let ctx = Ctx {
+    fn ctx() -> Ctx {
+        Ctx {
             sources: Vec::new(),
             db: Db::open_in_memory().unwrap(),
             config: hon::config::Config {
@@ -1124,12 +1488,180 @@ mod tests {
                 suggestions: false,
             },
             tracking: None,
+        }
+    }
+
+    /// A reader of chapters 1 to `chapters`, opened at the one at `index`.
+    fn open(rt: &tokio::runtime::Runtime, chapters: usize, index: usize, mode: Mode) -> Reader {
+        let source: Arc<dyn Source> = Arc::new(LocalSource::new(Vec::new()));
+        let chapters = (1..=chapters)
+            .map(|n| ChapterRef {
+                source: source.id(),
+                id: format!("c{n}"),
+                number: hon_core::model::ChapterNo::parse(&n.to_string()).unwrap(),
+                title: None,
+                published: None,
+            })
+            .collect();
+        let opening = Opening {
+            series: Series {
+                id: 1,
+                title: "T".into(),
+            },
+            chapters,
+            source,
+            index,
+            page: 0,
+            window: (800.0, 900.0),
+            settings: Settings {
+                mode,
+                ..Settings::default()
+            },
+            cover_color: None,
+            bookmarks: Vec::new(),
+            saved_pages: PathBuf::new(),
         };
+        Reader::open(rt.handle(), opening).0
+    }
+
+    fn pages(n: usize) -> Result<Arc<Vec<PageRef>>, String> {
+        Ok(Arc::new(
+            (0..n)
+                .map(|i| PageRef {
+                    url: format!("p{i}"),
+                })
+                .collect(),
+        ))
+    }
+
+    fn list(r: &mut Reader, generation: u64, n: usize, ctx: &Ctx, rt: &tokio::runtime::Runtime) {
+        let _ = r.update(Msg::Listed(generation, pages(n)), ctx, rt.handle());
+    }
+
+    /// Lists the chapter being read.
+    fn list_open(r: &mut Reader, n: usize, ctx: &Ctx, rt: &tokio::runtime::Runtime) {
+        let generation = r.sec.generation;
+        list(r, generation, n, ctx, rt);
+    }
+
+    #[test]
+    fn a_replaced_readers_late_results_are_dropped() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let old = open(&rt, 1, 0, Mode::Strip);
+        let mut new = open(&rt, 1, 0, Mode::Strip);
+        assert_ne!(old.sec.generation, new.sec.generation);
+
+        let ctx = ctx();
         // Listing, so no slots yet: a late thumbnail for page 5 used to index past them.
-        for g in [old.generation, new.generation] {
+        for g in [old.sec.generation, new.sec.generation] {
             let _ = new.update(Msg::Thumb(g, 5, Err("x".into())), &ctx, rt.handle());
             let _ = new.update(Msg::Decoded(g, 5, Err("x".into())), &ctx, rt.handle());
         }
-        assert!(matches!(new.load, Load::Listing));
+        assert!(matches!(new.sec.load, Load::Listing));
+    }
+
+    #[test]
+    fn the_strip_scrolls_on_into_the_next_chapter_and_back() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = ctx();
+        let mut r = open(&rt, 3, 1, Mode::Strip);
+        list_open(&mut r, 3, &ctx, &rt);
+        let h = r.body().1;
+        let page = r.sec.strip.height(0);
+
+        // Chapter 2 opens at its first page, the break to chapter 1 just above the view.
+        assert_eq!(r.base(), FOOTER_H);
+        assert_eq!(r.offset, FOOTER_H);
+        assert!(r.above.is_none() && r.below.is_none(), "nothing near yet");
+
+        // Nearing the end lists chapter 3 under the break after chapter 2.
+        let _ = r.scrolled(r.base() + 3.0 * page - 2.0 * h, &ctx, rt.handle());
+        let below = r.below.as_ref().expect("chapter 3 is listing").generation;
+        assert!(r.top_of(below).is_none(), "not in the strip until listed");
+        list(&mut r, below, 2, &ctx, &rt);
+        let next_top = r.top_of(below).unwrap();
+        assert_eq!(next_top, FOOTER_H + 3.0 * page + FOOTER_H);
+
+        // The reading line a third of the way down crossing into chapter 3 makes it the
+        // one being read, with chapter 2 kept above; chapter 2 counts as read.
+        let _ = r.scrolled(next_top - h / 3.0 + 1.0, &ctx, rt.handle());
+        assert_eq!(r.chapter().number.to_string(), "3");
+        assert_eq!(r.above.as_ref().map(|s| s.index), Some(1));
+        assert!(r.above.as_ref().unwrap().marked_read);
+        assert_eq!(
+            r.base(),
+            next_top,
+            "nothing above was dropped, so nothing moved"
+        );
+
+        // Scrolling back up into chapter 2's pages goes back to it.
+        let _ = r.scrolled(FOOTER_H + 3.0 * page - h, &ctx, rt.handle());
+        assert_eq!(r.chapter().number.to_string(), "2");
+        assert_eq!(r.below.as_ref().map(|s| s.index), Some(2));
+
+        // Into the break above chapter 2 lists chapter 1; its pages go in above, and the
+        // view moves down by as much to stay on the same spot.
+        let _ = r.scrolled(FOOTER_H / 2.0, &ctx, rt.handle());
+        let above = r.above.as_ref().expect("chapter 1 is listing").generation;
+        list(&mut r, above, 2, &ctx, &rt);
+        assert_eq!(
+            r.top_of(above),
+            Some(0.0),
+            "chapter 1 has no break above it"
+        );
+        assert_eq!(r.offset, FOOTER_H / 2.0 + 2.0 * page);
+        assert_eq!(r.base(), 2.0 * page + FOOTER_H);
+
+        // Going on to chapter 3 again drops chapter 1, and the view moves up by its height.
+        let next_top = r.top_of(below).unwrap();
+        let _ = r.scrolled(next_top, &ctx, rt.handle());
+        assert_eq!(r.chapter().number.to_string(), "3");
+        assert!(r.section(above).is_none());
+        assert_eq!(r.offset, next_top - 2.0 * page);
+        assert_eq!(r.base(), FOOTER_H + 3.0 * page + FOOTER_H);
+    }
+
+    #[test]
+    fn turning_it_off_stops_at_the_end_of_the_chapter() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = ctx();
+        let mut r = open(&rt, 3, 1, Mode::Strip);
+        list_open(&mut r, 3, &ctx, &rt);
+        let page = r.sec.strip.height(0);
+        let _ = r.scrolled(r.base() + page, &ctx, rt.handle());
+        let _ = r.update(Msg::Set(Setting::Continuous(false)), &ctx, rt.handle());
+        assert_eq!(r.base(), 0.0, "no break above the first page");
+        assert_eq!(r.offset, page, "still on the same spot");
+        let _ = r.scrolled(3.0 * page, &ctx, rt.handle());
+        assert!(r.below.is_none(), "the next chapter isn't loaded");
+    }
+
+    #[test]
+    fn page_mode_turns_straight_into_the_next_and_previous_chapter() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = ctx();
+        let mut r = open(&rt, 3, 1, Mode::Pages);
+        list_open(&mut r, 2, &ctx, &rt);
+        let _ = r.update(Msg::Turn(1), &ctx, rt.handle());
+        assert_eq!(r.page, 1);
+        let _ = r.update(Msg::Turn(1), &ctx, rt.handle());
+        assert_eq!(r.chapter().number.to_string(), "3");
+        assert!(r.transition.is_none());
+        assert!(
+            r.above.is_none() && r.below.is_none(),
+            "one chapter at a time"
+        );
+
+        list_open(&mut r, 2, &ctx, &rt);
+        let _ = r.update(Msg::Turn(-1), &ctx, rt.handle());
+        assert_eq!(r.chapter().number.to_string(), "2");
+        list_open(&mut r, 2, &ctx, &rt);
+        assert_eq!(r.page, 1, "back in at the last page");
+
+        // With it off, the screen between chapters comes first.
+        let _ = r.update(Msg::Set(Setting::Continuous(false)), &ctx, rt.handle());
+        let _ = r.update(Msg::Turn(1), &ctx, rt.handle());
+        assert_eq!(r.transition, Some(Edge::End));
+        assert_eq!(r.chapter().number.to_string(), "2");
     }
 }

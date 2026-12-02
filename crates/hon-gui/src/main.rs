@@ -360,6 +360,7 @@ pub enum Pref {
     TwoPages(bool),
     Fit(Fit),
     Backdrop(Backdrop),
+    Continuous(bool),
     Covers(bool),
     Sort(Sort),
     View(View),
@@ -1310,6 +1311,7 @@ impl App {
                     Pref::TwoPages(on) => reader.two_pages = on,
                     Pref::Fit(f) => reader.fit = f,
                     Pref::Backdrop(b) => reader.backdrop = b,
+                    Pref::Continuous(on) => reader.continuous = on,
                     Pref::Covers(on) => self.prefs.covers = on,
                     Pref::Sort(sort) => self.prefs.sort = sort,
                     Pref::View(view) => self.prefs.view = view,
@@ -1347,6 +1349,7 @@ impl App {
                     Pref::TwoPages(on) => Some(reader::Setting::TwoPages(on)),
                     Pref::Fit(f) => Some(reader::Setting::Fit(f)),
                     Pref::Backdrop(b) => Some(reader::Setting::Backdrop(b)),
+                    Pref::Continuous(on) => Some(reader::Setting::Continuous(on)),
                     _ => None,
                 };
                 let Some(setting) = setting else {

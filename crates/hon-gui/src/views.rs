@@ -2163,6 +2163,13 @@ fn reading_settings(app: &App) -> Vec<Element<'_, Message>> {
                         choice("Original", r.fit == Fit::Original, Pref::Fit(Fit::Original)),
                     ]),
                 ),
+                setting(
+                    "Go on to the next chapter",
+                    "In the strip, the next chapter starts under the one you finish, and \
+                     scrolling up goes back into the one before. In pages, turning past the \
+                     last page opens the next chapter.",
+                    switch(r.continuous, |on| Message::Pref(Pref::Continuous(on))),
+                ),
             ],
         ),
         group(

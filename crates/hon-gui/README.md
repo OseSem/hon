@@ -49,6 +49,11 @@ repo, one step at a time. `hon-gui --welcome` or Settings → About → Run setu
 
 - Read a long strip or turn pages, one at a time or two side by side, left to right or
   right to left. Each series remembers whether it's a strip or pages.
+- Read on from one chapter into the next. In the strip, the next chapter loads under the
+  one you're reading, after a short break, and scrolling up past the first page loads the
+  one before. In pages, turning past the last page opens the next chapter and turning back
+  from the first opens the one before. Settings → Reading turns this off, so each chapter
+  stops at its end.
 - Fit to the window, its width or its height. In page mode, Z or a double-click zooms in
   and the wheel zooms from there; in the strip, + and − change the width. G shows a
   magnifying glass, or shows it while held if you choose that in the reading settings.
