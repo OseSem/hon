@@ -223,6 +223,10 @@ reader = "viewer"
   two chapters downloaded, marks a chapter read when you reach its last page, and saves the
   page you stopped on. Ctrl-C stops it. The chapter list does the same for as long as hon is
   open.
+- hon follows the OpenComic that `viewer` starts. A command naming `app.opencomic.OpenComic`
+  is the Flatpak, whose progress lives under `~/.var/app`. Anything else (an AppImage,
+  Nightly, a package, macOS or Windows) uses OpenComic's folder in the config directory. With
+  both installed, hon never reads the other one's progress.
 - hon reads OpenComic's progress whenever it loads a series, so `hon read "title"` resumes
   where you left off in OpenComic even if hon wasn't running.
 - hon opens the chapter together with its series folder, because OpenComic only moves on
