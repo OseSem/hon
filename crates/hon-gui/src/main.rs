@@ -1569,7 +1569,8 @@ impl App {
                     Some(group) => {
                         view.set_group(*group);
                         let pull = self.pull(&ctx, i);
-                        if read || self.resumes(i) {
+                        // `opening` is cleared when Show chapters or Esc cancels the read.
+                        if (read && self.tabs[i].opening) || self.resumes(i) {
                             return Task::batch([pull, self.continue_in(i)]);
                         }
                         pull
@@ -1597,7 +1598,8 @@ impl App {
                         }
                         self.tabs[i].series.set_group(group);
                         let pull = self.pull(&ctx, i);
-                        if read || self.resumes(i) {
+                        // `opening` is cleared when Show chapters or Esc cancels the read.
+                        if (read && self.tabs[i].opening) || self.resumes(i) {
                             return Task::batch([pull, self.continue_in(i)]);
                         }
                         pull
@@ -2439,7 +2441,8 @@ impl App {
                 return shown;
             }
             tab.open_at = at;
-            if tab.series.group.is_none() && at.is_some_and(|n| !tab.series.downloaded(n)) {
+            let looking_up = tab.series.group.is_none() && tab.series.failed.is_none();
+            if looking_up && at.is_none_or(|n| !tab.series.downloaded(n)) {
                 // The chapters aren't known yet; the look-up underway opens it.
                 tab.resume = true;
                 tab.opening = true;
