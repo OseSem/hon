@@ -1452,7 +1452,7 @@ fn day_of(unix: i64) -> Option<jiff::civil::Date> {
     Some(
         jiff::Timestamp::from_second(unix)
             .ok()?
-            .to_zoned(zone)
+            .to_zoned_datetime(zone)
             .date(),
     )
 }
@@ -1462,7 +1462,7 @@ fn day_label(day: &Option<jiff::civil::Date>) -> String {
     let Some(day) = day else {
         return "Earlier".into();
     };
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     let ago = (today - *day).get_days();
     match ago {
         0 => "Today".into(),
@@ -1477,7 +1477,7 @@ fn day_label(day: &Option<jiff::civil::Date>) -> String {
 fn time_of(unix: i64) -> String {
     let zone = jiff::tz::TimeZone::system();
     jiff::Timestamp::from_second(unix)
-        .map(|t| t.to_zoned(zone).strftime("%H:%M").to_string())
+        .map(|t| t.to_zoned_datetime(zone).strftime("%H:%M").to_string())
         .unwrap_or_default()
 }
 
