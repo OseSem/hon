@@ -583,9 +583,9 @@ impl Reader {
         self.fullscreen
     }
 
-    /// The window left full screen, however it got there.
-    pub fn windowed(&mut self) {
-        self.fullscreen = false;
+    /// Whether the window is full screen, however it got there or left.
+    pub fn set_fullscreen(&mut self, on: bool) {
+        self.fullscreen = on;
     }
 
     /// Bars hidden or full screen: nothing but the pages should show.

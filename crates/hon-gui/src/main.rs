@@ -390,6 +390,9 @@ pub enum Message {
     /// Esc in the reader with nothing of its own to leave, and whether the window is full
     /// screen.
     ReaderEscape(window::Mode),
+    /// The window's mode after a resize, which is how leaving full screen with the window's
+    /// own button or the window manager shows.
+    WindowMode(window::Mode),
     /// Goes through the welcome again, from Settings.
     RunWelcome,
     /// Adds the series to the library, or takes it out when it's in.
@@ -1431,7 +1434,7 @@ impl App {
             Message::Ignore => Task::none(),
             Message::ReaderEscape(window::Mode::Fullscreen) => {
                 if let Some(reader) = self.tab_mut().and_then(|t| t.reader.as_mut()) {
-                    reader.windowed();
+                    reader.set_fullscreen(false);
                 }
                 window::latest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
             }
@@ -1760,7 +1763,16 @@ impl App {
                             .map(move |m| Message::Reader(id, m)),
                     )
                 });
-                Task::batch(tasks.collect::<Vec<_>>())
+                let mode = window::latest()
+                    .and_then(window::mode)
+                    .map(Message::WindowMode);
+                Task::batch(tasks.chain([mode]).collect::<Vec<_>>())
+            }
+            Message::WindowMode(mode) => {
+                for reader in self.tabs.iter_mut().filter_map(|t| t.reader.as_mut()) {
+                    reader.set_fullscreen(mode == window::Mode::Fullscreen);
+                }
+                Task::none()
             }
             Message::Dismiss => {
                 self.notes.clear();
