@@ -135,13 +135,17 @@ pub fn clearable<'a, M: Clone + 'a>(
         bottom: 9.0,
         left: 16.0,
     });
-    if !filled {
-        return input.into();
-    }
-    let x = button(icon(icon::CLOSE, 13.0))
-        .on_press(clear)
-        .padding(6)
-        .style(round_icon(false));
+    // The same widget tree either way: swapping a bare input for a stack drops the
+    // input's state, focus included, so the next key would go nowhere.
+    let x: iced::Element<'a, M> = if filled {
+        button(icon(icon::CLOSE, 13.0))
+            .on_press(clear)
+            .padding(6)
+            .style(round_icon(false))
+            .into()
+    } else {
+        iced::widget::space().into()
+    };
     stack![
         input,
         container(x)
@@ -782,5 +786,69 @@ mod tests {
         let gray = Some(color!(0x8a8a8a));
         assert_eq!(vivid(gray), colors().accent, "no hue to take");
         assert_eq!(vivid(None), colors().accent);
+    }
+
+    /// Typing the first letter shows the clear button and deleting the last hides it. The
+    /// input must keep its focus through both, or the next key goes nowhere.
+    #[test]
+    fn a_clearable_input_keeps_focus_as_the_clear_button_comes_and_goes() {
+        use iced::keyboard::{Key, key::Named};
+        use iced::{Point, Size, mouse};
+        use iced_test::core::renderer::Headless;
+        use iced_test::runtime::user_interface::{Cache, UserInterface};
+        use iced_test::simulator::{click, tap_key, typewrite};
+
+        fn view(value: &str) -> iced::Element<'_, String> {
+            clearable(
+                text_input("Search", value).on_input(|s| s).width(300),
+                !value.is_empty(),
+                String::new(),
+            )
+        }
+
+        let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+            Font::DEFAULT,
+            iced::Pixels(14.0),
+            None,
+        ))
+        .unwrap();
+        let size = Size::new(400.0, 100.0);
+        let mut value = String::new();
+        let mut cache = Cache::default();
+        let mut step = |value: &mut String, cache: &mut Cache, events: Vec<iced::Event>| {
+            let mut ui =
+                UserInterface::build(view(value), size, std::mem::take(cache), &mut renderer);
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &events,
+                mouse::Cursor::Available(Point::new(40.0, 15.0)),
+                &mut renderer,
+                &mut iced_test::core::clipboard::Null,
+                &mut messages,
+            );
+            *cache = ui.into_cache();
+            if let Some(m) = messages.pop() {
+                *value = m;
+            }
+        };
+
+        step(&mut value, &mut cache, click().collect());
+        step(&mut value, &mut cache, typewrite("a").collect());
+        assert_eq!(value, "a");
+        step(&mut value, &mut cache, typewrite("b").collect());
+        assert_eq!(value, "ab", "focus kept when the clear button appeared");
+        step(
+            &mut value,
+            &mut cache,
+            tap_key(Key::Named(Named::Backspace), None).collect(),
+        );
+        step(
+            &mut value,
+            &mut cache,
+            tap_key(Key::Named(Named::Backspace), None).collect(),
+        );
+        assert_eq!(value, "");
+        step(&mut value, &mut cache, typewrite("c").collect());
+        assert_eq!(value, "c", "focus kept when the clear button went away");
     }
 }
