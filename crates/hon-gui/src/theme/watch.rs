@@ -27,20 +27,32 @@ pub fn changes(key: &(Source, Places)) -> impl Stream<Item = Result<Loaded, Stri
 
 fn watch(source: Source, places: Places, out: mpsc::UnboundedSender<Result<Loaded, String>>) {
     let (tx, rx) = channel();
+    let t0 = std::time::Instant::now();
     let Ok(mut watcher) = notify::recommended_watcher(tx) else {
+        eprintln!("DBG {:?} watcher failed", t0.elapsed());
         return;
     };
     let mut watched = rewatch(&mut watcher, &[], &source.watches(&places));
+    eprintln!("DBG {:?} watching {:?}", t0.elapsed(), watched.iter().map(|w| &w.dir).collect::<Vec<_>>());
     loop {
-        match rx.recv_timeout(CHECK) {
+        let got = rx.recv_timeout(CHECK);
+        match &got {
+            Ok(Ok(e)) => eprintln!("DBG {:?} event {:?} {:?} matters={}", t0.elapsed(), e.kind, e.paths, matters(e, &watched)),
+            other => eprintln!("DBG {:?} other {:?}", t0.elapsed(), other.as_ref().map(|r| r.as_ref().map(|_| ()))),
+        }
+        match got {
             Ok(Ok(event)) if matters(&event, &watched) => {
-                while rx.recv_timeout(QUIET).is_ok() {}
+                while let Ok(r) = rx.recv_timeout(QUIET) {
+                    eprintln!("DBG {:?} drained {:?}", t0.elapsed(), r.map(|e| (e.kind, e.paths)));
+                }
                 let loaded = source.load(&places).map_err(|e| format!("{e:#}"));
+                eprintln!("DBG {:?} loaded ok={}", t0.elapsed(), loaded.is_ok());
                 if out.unbounded_send(loaded).is_err() {
                     return;
                 }
                 // A theme moved in is a new folder, which the old watch doesn't see.
                 watched = rewatch(&mut watcher, &watched, &source.watches(&places));
+                eprintln!("DBG {:?} rewatched {:?}", t0.elapsed(), watched.iter().map(|w| &w.dir).collect::<Vec<_>>());
             }
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) if out.is_closed() => return,
@@ -184,6 +196,7 @@ mod tests {
             );
             std::fs::remove_dir_all(current.join("theme")).unwrap();
             std::fs::rename(&next, current.join("theme")).unwrap();
+            eprintln!("DBG test: swapped theme");
             if let Ok(loaded) = got.recv_timeout(Duration::from_secs(1)) {
                 seen = Some(loaded);
                 break;

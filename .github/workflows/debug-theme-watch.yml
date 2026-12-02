@@ -1,0 +1,34 @@
+name: debug theme watch
+on:
+  push:
+    branches: ['debug/theme-watch-flake']
+jobs:
+  loop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p hon-gui --no-run
+      - name: Alone, 20 times
+        shell: bash
+        run: |
+          fails=0
+          for i in $(seq 20); do
+            cargo test --locked -q -p hon-gui theme::watch::tests::a_theme_moved_in_is_read_again -- --nocapture > out.txt 2>&1 || { fails=$((fails+1)); echo "=== alone run $i failed"; rg DBG out.txt | head -60 || grep DBG out.txt | head -60; }
+          done
+          echo "alone fails: $fails/20"
+      - name: Whole suite, 10 times
+        shell: bash
+        run: |
+          fails=0
+          for i in $(seq 10); do
+            cargo test --locked -q -p hon-gui -- --nocapture > out.txt 2>&1 || { fails=$((fails+1)); echo "=== suite run $i failed"; grep -E 'DBG|FAILED|panicked' out.txt | head -80; }
+          done
+          echo "suite fails: $fails/10"
