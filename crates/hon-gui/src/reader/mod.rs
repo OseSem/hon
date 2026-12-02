@@ -118,8 +118,11 @@ pub enum Setting {
     Speed(f32),
     Crop(bool),
     Contrast(f32),
-    Greyscale(bool),
-    Invert(bool),
+    /// One of As is, Grey and Inverted.
+    Colour {
+        greyscale: bool,
+        invert: bool,
+    },
     Backdrop(Backdrop),
     Zoom(f32),
 }
@@ -659,8 +662,10 @@ impl Reader {
             Setting::Speed(v) => s.scroll_speed = v.clamp(20.0, 1200.0),
             Setting::Crop(on) => s.crop = on,
             Setting::Contrast(v) => s.contrast = v.clamp(-1.0, 1.0),
-            Setting::Greyscale(on) => s.greyscale = on,
-            Setting::Invert(on) => s.invert = on,
+            Setting::Colour { greyscale, invert } => {
+                s.greyscale = greyscale;
+                s.invert = invert;
+            }
             Setting::Backdrop(b) => s.backdrop = b,
             Setting::Zoom(v) => {
                 s.zoom = v.clamp(0.4, 3.0);

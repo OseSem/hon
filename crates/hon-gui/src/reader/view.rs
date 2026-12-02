@@ -1102,10 +1102,27 @@ impl Reader {
                     choice(
                         "As is",
                         !s.greyscale && !s.invert,
-                        Setting::Greyscale(false),
+                        Setting::Colour {
+                            greyscale: false,
+                            invert: false,
+                        },
                     ),
-                    choice("Grey", s.greyscale, Setting::Greyscale(true)),
-                    choice("Inverted", s.invert, Setting::Invert(!s.invert)),
+                    choice(
+                        "Grey",
+                        s.greyscale && !s.invert,
+                        Setting::Colour {
+                            greyscale: true,
+                            invert: false,
+                        },
+                    ),
+                    choice(
+                        "Inverted",
+                        s.invert,
+                        Setting::Colour {
+                            greyscale: false,
+                            invert: true,
+                        },
+                    ),
                 ]),
             ))
             .push(labeled(
