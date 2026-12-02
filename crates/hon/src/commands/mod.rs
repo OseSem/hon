@@ -504,7 +504,10 @@ async fn read_in_viewer_with(
     };
     let series = ctx.db.series(&group.keys, &group.title)?;
     let (dl, fmt) = (&ctx.config.download_dir, ctx.config.format);
-    let path = match existing_download(dl, &series.title, n, fmt) {
+    // A comic on disk opens as it is, not copied into the download folder.
+    let path = match hon_core::local::chapter_file(ch)
+        .or_else(|| existing_download(dl, &series.title, n, fmt))
+    {
         Some(path) => path,
         None => {
             let src = ctx

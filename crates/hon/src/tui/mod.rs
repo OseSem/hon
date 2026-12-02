@@ -503,7 +503,10 @@ impl Runtime {
         let (dir, fmt) = (&self.config.download_dir, self.config.format);
         let viewer = self.config.viewer.clone();
         let storage = self.config.opencomic.clone();
-        if let Some(path) = existing_download(dir, title, n, fmt) {
+        // A comic on disk opens as it is, not copied into the download folder.
+        if let Some(path) =
+            hon_core::local::chapter_file(&ch).or_else(|| existing_download(dir, title, n, fmt))
+        {
             return finished(n, path, then_open, viewer.as_deref(), storage.as_deref());
         }
         let src = match self.source(source) {
@@ -779,6 +782,39 @@ mod tests {
         runtime.execute(load("A"), &app);
         runtime.execute(download(3), &app);
         assert!(runtime.current(next(&mut rx).await).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_local_chapter_opens_its_own_file() {
+        let (dir, mut runtime, _rx) = fake_runtime();
+        let app = App::new(Start::Search, Reader::Terminal).0;
+        let file = dir.path().join("Berserk 012.cbz");
+        std::fs::write(&file, b"x").unwrap();
+        runtime.execute(
+            Effect::LoadProgress {
+                keys: vec!["berserk".into()],
+                title: "Berserk".into(),
+            },
+            &app,
+        );
+        let ch = ChapterRef {
+            source: hon_core::local::id(),
+            id: file.to_string_lossy().into_owned(),
+            ..chapter(12)
+        };
+        let done = runtime.execute(
+            Effect::Download {
+                source: ch.source.clone(),
+                ch,
+                then_open: false,
+            },
+            &app,
+        );
+        assert!(
+            matches!(&done[..], [AppEvent::Downloaded(_, Ok(path))] if *path == file),
+            "{done:?}"
+        );
+        assert!(!dir.path().join("downloads").join("Berserk").exists());
     }
 
     fn page(url: &str) -> PageRef {

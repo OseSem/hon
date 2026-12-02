@@ -45,6 +45,11 @@ pub struct LocalChapter {
     pub path: PathBuf,
 }
 
+/// The file or folder a Local chapter is read from (its id); `None` for another source's.
+pub fn chapter_file(ch: &ChapterRef) -> Option<PathBuf> {
+    (ch.source.slug() == SLUG).then(|| PathBuf::from(&ch.id))
+}
+
 impl LocalSeries {
     pub fn manga(&self) -> MangaRef {
         MangaRef {
