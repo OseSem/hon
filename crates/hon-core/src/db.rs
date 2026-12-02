@@ -341,7 +341,8 @@ impl Db {
                     (SELECT COUNT(*) FROM chapter_progress r WHERE r.series_id = s.id AND r.read)
              FROM series s JOIN chapter_progress c ON c.series_id = s.id
              WHERE c.rowid = (SELECT m.rowid FROM chapter_progress m WHERE m.series_id = s.id
-                              ORDER BY m.updated_at DESC, m.rowid DESC LIMIT 1)
+                              ORDER BY m.updated_at DESC, CAST(m.chapter AS REAL) DESC
+                              LIMIT 1)
              ORDER BY c.updated_at DESC, s.id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -889,6 +890,22 @@ mod tests {
         assert_eq!(library[0].read, 2);
         assert_eq!(library[1].chapter, ch("7"));
         assert!(library[1].progress.read);
+    }
+
+    #[test]
+    fn library_and_resume_agree_on_a_tie() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.series(&keys(&["a"]), "A").unwrap().id;
+        for n in ["3", "1", "2"] {
+            db.set_read(a, ch(n), true).unwrap();
+        }
+        db.conn
+            .execute("UPDATE chapter_progress SET updated_at = 100", [])
+            .unwrap();
+        let progress = db.progress(a).unwrap();
+        assert_eq!(db.library().unwrap()[0].chapter, ch("3"));
+        let all = [ch("1"), ch("2"), ch("3"), ch("4")];
+        assert_eq!(resume_chapter(&all, &progress), Some(ch("4")));
     }
 
     #[test]

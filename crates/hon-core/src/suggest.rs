@@ -29,7 +29,7 @@ const QUERY: &str = "query ($q: String, $ids: [Int], $n: Int) {
           format_not_in: [NOVEL]) { ...m }
   }
   linked: Page(perPage: $n) {
-    media(id_in: $ids, type: MANGA, format_not_in: [NOVEL]) { ...m }
+    media(id_in: $ids, type: MANGA, isAdult: false, format_not_in: [NOVEL]) { ...m }
   }
 }
 fragment m on Media {
