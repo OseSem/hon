@@ -3017,8 +3017,16 @@ impl App {
             };
             views::shell(self, main)
         };
-        let screen = if self.tab_strip_shown() {
-            iced::widget::column![views::tab_strip(self), screen].into()
+        // While tabs are open, the screen stays the column's second child with the strip
+        // hidden too: hiding the reader's bars hides the strip, and a reader that moved in
+        // the widget tree would lose its scroll position.
+        let screen = if self.prefs.tabs && self.tabs.iter().any(Tab::reading) {
+            let strip = if self.tab_strip_shown() {
+                views::tab_strip(self)
+            } else {
+                iced::widget::space().into()
+            };
+            iced::widget::column![strip, screen].into()
         } else {
             screen
         };
