@@ -8,9 +8,8 @@ use serde_json::{Value, json};
 use super::{ANILIST, Entry, Listed, Match, Status, TrackError, Tracker};
 
 pub const ENDPOINT: &str = "https://graphql.anilist.co";
-/// hon's AniList API client. Public: the login hands the token straight to the user.
-pub const CLIENT_ID: &str = "58125";
-/// Where logging in starts; AniList then shows the token to paste into hon.
+/// Where logging in starts, as hon's AniList API client 58125; AniList then shows the token
+/// to paste into hon.
 pub const AUTHORIZE_URL: &str =
     "https://anilist.co/api/v2/oauth/authorize?client_id=58125&response_type=token";
 /// Matches offered when linking a series.
@@ -461,10 +460,5 @@ mod tests {
     async fn viewer_reads_id_and_name() {
         let (_s, al) = anilist(ok(json!({ "Viewer": { "id": 8, "name": "sem" } }))).await;
         assert_eq!(al.viewer().await.unwrap(), (8, "sem".to_string()));
-    }
-
-    #[test]
-    fn authorize_url_uses_the_client_id() {
-        assert!(AUTHORIZE_URL.contains(&format!("client_id={CLIENT_ID}&")));
     }
 }

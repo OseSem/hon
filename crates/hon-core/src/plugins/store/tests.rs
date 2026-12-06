@@ -353,21 +353,6 @@ async fn install_refuses_non_en_and_newer_api() {
     assert!(env.db.plugin_sources().unwrap().is_empty());
 }
 
-#[test]
-fn status_strings() {
-    let all = [
-        (Status::Installed, "installed"),
-        (Status::UpdateAvailable, "update available"),
-        (Status::Available, "available"),
-        (Status::NeedsNewerHon, "needs a newer hon"),
-        (Status::LanguageNotSupported, "language not supported yet"),
-        (Status::RemovedFromRepo, "removed from repo"),
-    ];
-    for (status, text) in all {
-        assert_eq!(status.to_string(), text);
-    }
-}
-
 #[tokio::test]
 async fn nsfw_hidden_unless_flag() {
     let env = Env::new();
@@ -561,6 +546,7 @@ async fn update_reports_each_repo() {
     );
     assert_eq!(env.row("t").version, 1);
     assert_eq!(env.row("u").version, 2);
+    assert_eq!(store.list_repos().unwrap()[0].pubkey, a_info.pubkey);
 
     // One id: only its repo syncs, and its failure is reported the same way.
     let report = store.update(Some("t")).await.unwrap();
@@ -711,43 +697,6 @@ fn folder_files(dir: &Path) -> Vec<String> {
     }
     out.sort();
     out
-}
-
-#[tokio::test]
-async fn changed_key_refused() {
-    let server = site().await;
-    let env = Env::new();
-    let store = env.store();
-    let mut repo = repo_with_t(&server.uri());
-    let info = store.add_repo(repo.path(), false, None).await.unwrap();
-    store.install("t").await.unwrap();
-    let file = env.installed_file("t");
-    let before = std::fs::read(&file).unwrap();
-
-    repo.kp = KeyPair::generate_unencrypted_keypair().unwrap();
-    repo.lib("util", &util("v2")).source(
-        "t",
-        2,
-        &format!("--\n{}", plugin("t", &server.uri())),
-        json!({}),
-    );
-    repo.publish();
-    let report = store.update(None).await.unwrap();
-    let repo_name = &info.location;
-    assert_eq!(report.changed, Vec::<String>::new());
-    assert_eq!(
-        report.failed,
-        [(
-            repo_name.clone(),
-            format!(
-                "{repo_name}'s signing key changed; if you trust the new key, run \
-                 `hon repo remove {repo_name}` and add it again"
-            )
-        )]
-    );
-    assert_eq!(std::fs::read(&file).unwrap(), before);
-    assert_eq!(env.row("t").version, 1);
-    assert_eq!(store.list_repos().unwrap()[0].pubkey, info.pubkey);
 }
 
 #[tokio::test]

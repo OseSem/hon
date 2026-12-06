@@ -835,10 +835,12 @@ mod tests {
         );
     }
 
+    /// The states of one plugin share its client; another plugin's manifest is refused.
     #[test]
     fn one_http_cannot_serve_two_plugins() {
         let host = HostConfig::default();
         let code = plugin_code(4.0, "");
+        Runtime::load(&code, "a.lua", no_libs(), host.clone()).unwrap();
         Runtime::load(&code, "a.lua", no_libs(), host.clone()).unwrap();
         for other in [
             code.replace(r#"id = "t""#, r#"id = "u""#),
@@ -852,15 +854,6 @@ mod tests {
             };
             assert!(err.contains("already configured"), "{err}");
         }
-    }
-
-    /// The states of one plugin share its client: the same manifest configures it again.
-    #[test]
-    fn states_of_one_plugin_share_its_http() {
-        let host = HostConfig::default();
-        let code = plugin_code(4.0, r#"headers = { Referer = "https://x/" },"#);
-        Runtime::load(&code, "t.lua", no_libs(), host.clone()).unwrap();
-        Runtime::load(&code, "t.lua", no_libs(), host).unwrap();
     }
 
     #[tokio::test]

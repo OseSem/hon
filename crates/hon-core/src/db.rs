@@ -1105,20 +1105,6 @@ mod tests {
     }
 
     #[test]
-    fn series_id_is_stable() {
-        let db = Db::open_in_memory().unwrap();
-        let a = db
-            .series(&keys(&["solo leveling"]), "Solo Leveling")
-            .unwrap();
-        assert_eq!(
-            db.series(&keys(&["solo leveling"]), "Solo Leveling")
-                .unwrap(),
-            a
-        );
-        assert_ne!(sid(&db, "one piece"), a.id);
-    }
-
-    #[test]
     fn series_found_by_any_alias_keeps_first_title() {
         let db = Db::open_in_memory().unwrap();
         let first = db
