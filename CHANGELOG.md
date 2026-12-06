@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### hon-gui
+
+- hon-gui uses far less memory. On a Retina Mac with 110 series in the library, Home went
+  from 318 MB to 125 MB, the library from 466 MB to 113 MB, and reading a strip of large
+  pages from 535 MB to 248 MB.
+- Scrolling through a strip takes about a fifth less CPU.
+- A reading tab you aren't looking at lets go of its pages and loads them again when you
+  come back to it.
+- Pages read from an online source wait in a temp folder, not in memory. The folder goes
+  when you leave the chapter.
+- Local chapters in a .cbz or a folder are read a page at a time, not whole.
+- Pages are drawn for the display's own scale, so a 1x display gets pages a quarter the
+  size in memory.
+
 ## 0.2.1
 
 ### Fixed
