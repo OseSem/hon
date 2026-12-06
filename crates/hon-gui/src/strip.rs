@@ -128,9 +128,9 @@ impl Strip {
         self.page_at(offset + viewport_h / 3.0)
     }
 
-    /// Pages within a screen above and two below the viewport.
+    /// Pages within half a screen above the viewport and a screen and a half below it.
     pub fn window(&self, offset: f32, viewport_h: f32) -> Range<usize> {
-        self.range(offset - viewport_h, offset + 3.0 * viewport_h)
+        self.range(offset - 0.5 * viewport_h, offset + 2.5 * viewport_h)
     }
 
     /// The pages reaching into `from..=to`, which may run past either end; none when the
@@ -226,10 +226,10 @@ mod tests {
     }
 
     #[test]
-    fn window_covers_a_screen_above_and_two_below() {
+    fn window_covers_half_a_screen_above_and_one_and_a_half_below() {
         let s = strip(&[(800, 1000); 10]);
-        assert_eq!(s.window(0.0, 1000.0), 0..4);
-        assert_eq!(s.window(5000.0, 1000.0), 4..9);
+        assert_eq!(s.window(0.0, 1000.0), 0..3);
+        assert_eq!(s.window(5000.0, 1000.0), 4..8);
         assert_eq!(s.window(9000.0, 1000.0), 8..10);
         assert_eq!(Strip::new(0, 800.0).window(0.0, 1000.0), 0..0);
     }

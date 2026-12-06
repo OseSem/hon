@@ -6,6 +6,7 @@
 // the warnings.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod art;
 mod covers;
 mod downloads;
 #[cfg(target_os = "macos")]
@@ -439,7 +440,8 @@ pub enum Message {
     CoverLoaded(String, Box<Cover>),
     /// AniList's names for a title, by cover key; `None` when AniList couldn't be asked.
     NamesLoaded(String, Option<covers::Names>),
-    BannerLoaded(String, Option<iced::widget::image::Handle>),
+    /// The art behind a series' header, by cover key.
+    HeaderLoaded(String, covers::Header),
     Trending(Vec<Trend>),
     /// Searches the sources for a title picked on Discover.
     SearchFor(String),
@@ -466,6 +468,8 @@ pub enum Message {
     Sources(sources::Msg),
     Key(keyboard::Event),
     Resized(Size),
+    WindowOpened(window::Id),
+    Scale(f32),
     Dismiss,
     /// A series in the library folders, by its folder or file.
     OpenLocal(PathBuf),
@@ -604,9 +608,11 @@ pub struct App {
     /// What `shown_reader` was after the last message.
     reader_on_screen: Option<(u64, bool)>,
     window: Size,
+    /// Device pixels per logical pixel on the window's display, which pages are decoded for.
+    scale: f32,
     notes: Vec<String>,
     trending: Vec<Trend>,
-    /// Keys whose banner was asked for.
+    /// Keys whose header art was asked for.
     banners: HashSet<String>,
     /// Open the first result of the next search and resume reading it.
     read_first: bool,
@@ -987,6 +993,7 @@ impl App {
             next_tab: 0,
             reader_on_screen: None,
             window: WINDOW,
+            scale: 2.0,
             notes: Vec::new(),
             trending: Vec::new(),
             banners: HashSet::new(),
@@ -1112,10 +1119,12 @@ impl App {
                 .map(Message::ThemeRead),
             );
         }
-        subs.push(iced::event::listen_with(|event, _, _| match event {
+        subs.push(iced::event::listen_with(|event, _, id| match event {
             iced::Event::Window(window::Event::FileDropped(path)) => {
                 Some(Message::OpenPath(path, None))
             }
+            iced::Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(id)),
+            iced::Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => {
                 Some(Message::MouseBack)
             }
@@ -1183,26 +1192,27 @@ impl App {
         Task::perform(job, |trends| Message::Trending(trends.unwrap_or_default()))
     }
 
-    /// Fetches a series' banner once its cover says there is one.
+    /// Asks for the art behind a series' header, once its cover is in.
     fn want_banner(&mut self, title: &str) -> Task<Message> {
         let key = cover_key(title);
-        let wanted = self
+        let cover = self
             .cover_cache
             .get(&key)
             .and_then(Option::as_ref)
-            .is_some_and(Cover::wants_banner);
-        let Some(covers) = self.covers.clone().filter(|_| wanted && self.prefs.covers) else {
+            .and_then(Cover::wants_header);
+        let (Some(covers), Some(cover)) = (self.covers.clone(), cover) else {
             return Task::none();
         };
         if !self.banners.insert(key.clone()) {
             return Task::none();
         }
+        let fetch = self.prefs.covers;
         let job = self.rt.spawn({
             let key = key.clone();
-            async move { covers.banner(&key).await }
+            async move { covers.header(&key, cover, fetch).await }
         });
-        Task::perform(job, move |banner| {
-            Message::BannerLoaded(key.clone(), banner.ok().flatten())
+        Task::perform(job, move |header| {
+            Message::HeaderLoaded(key.clone(), header.unwrap_or_default())
         })
     }
 
@@ -1455,19 +1465,29 @@ impl App {
         Some((tab.id, theme::glass()))
     }
 
-    /// Scrolls a reader that's back on screen to where it was.
+    /// Scrolls a reader that's back on screen to where it was, and has the ones that
+    /// aren't on screen let go of their pages.
     fn reader_shown(&mut self) -> Task<Message> {
         let shown = self.shown_reader();
+        let on_screen = shown.map(|(id, _)| id);
+        for tab in &mut self.tabs {
+            if let Some(reader) = &mut tab.reader
+                && on_screen != Some(tab.id)
+            {
+                reader.rest();
+            }
+        }
         if shown == self.reader_on_screen {
             return Task::none();
         }
         self.reader_on_screen = shown;
+        let rt = self.rt.clone();
         let Some(tab) = self.tab_mut() else {
             return Task::none();
         };
         let id = tab.id;
         match &mut tab.reader {
-            Some(reader) => reader.shown_again().map(move |m| Message::Reader(id, m)),
+            Some(reader) => reader.shown_again(&rt).map(move |m| Message::Reader(id, m)),
             None => Task::none(),
         }
     }
@@ -1833,6 +1853,8 @@ impl App {
                     // A network error looks like this too: ask again next time it's wanted.
                     self.cover_cache.remove(&key);
                 } else if !own || cover.own {
+                    // Its header is made from the cover now in.
+                    self.banners.remove(&key);
                     self.cover_cache.insert(key, Some(*cover));
                 }
                 // A series on disk that AniList had no cover for has its own.
@@ -1856,9 +1878,10 @@ impl App {
                 self.join_results();
                 Task::none()
             }
-            Message::BannerLoaded(key, banner) => {
+            Message::HeaderLoaded(key, header) => {
                 if let Some(Some(cover)) = self.cover_cache.get_mut(&key) {
-                    cover.banner = banner;
+                    cover.banner = header.banner;
+                    cover.backdrop = header.backdrop;
                 }
                 Task::none()
             }
@@ -2082,6 +2105,20 @@ impl App {
                     .and_then(window::mode)
                     .map(Message::WindowMode);
                 Task::batch(tasks.chain([mode]).collect::<Vec<_>>())
+            }
+            Message::WindowOpened(id) => window::scale_factor(id).map(Message::Scale),
+            Message::Scale(scale) => {
+                self.scale = scale;
+                let tasks = self.tabs.iter_mut().filter_map(|tab| {
+                    let id = tab.id;
+                    let reader = tab.reader.as_mut()?;
+                    Some(
+                        reader
+                            .set_scale(scale, &self.rt)
+                            .map(move |m| Message::Reader(id, m)),
+                    )
+                });
+                Task::batch(tasks.collect::<Vec<_>>())
             }
             Message::WindowMode(mode) => {
                 for reader in self.tabs.iter_mut().filter_map(|t| t.reader.as_mut()) {
@@ -2974,6 +3011,7 @@ impl App {
                 index,
                 page,
                 window: self.window_size(),
+                scale: self.scale,
                 settings: self.reading_settings(view.series.id),
                 cover_color: self.cover(&view.series.title).and_then(|c| c.color),
                 bookmarks: self.bookmarks(view.series.id).to_vec(),
@@ -3501,7 +3539,7 @@ impl App {
                     Screen::Downloads => views::downloads(self),
                     Screen::Discover => views::discover(self),
                     Screen::Sources => match &self.sources_page {
-                        Some(page) => views::page(page.view().map(Message::Sources)),
+                        Some(page) => views::scroll_page(page.view().map(Message::Sources)),
                         None => views::no_sources(),
                     },
                     Screen::Settings => views::settings(self, ctx),

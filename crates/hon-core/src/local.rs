@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use anyhow::{Context, anyhow};
 use regex::Regex;
 
-use crate::download::{SAVED_PAGES, is_chapter_file, is_image_file, natural, read_chapter};
+use crate::download::{Chapter, SAVED_PAGES, is_chapter_file, is_image_file, natural};
 use crate::model::{ChapterNo, ChapterRef, MangaRef, PageRef, SourceId, normalize_title};
 use crate::sources::Source;
 
@@ -322,33 +322,48 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// A chapter's pages, read from its file.
-type Pages = Arc<Vec<Vec<u8>>>;
-
-/// Pages of chapter files, keeping the one read last so its pages are read from disk once.
+/// Chapter files open for reading, a page at a time. The few read last stay open, so a
+/// strip running on from one chapter into the next doesn't open each again for every page.
 #[derive(Default)]
 pub struct ChapterFiles {
-    open: Mutex<Option<(PathBuf, Pages)>>,
+    /// The one read last comes last.
+    open: Mutex<Vec<(PathBuf, Arc<Mutex<Chapter>>)>>,
 }
 
+/// How many chapter files stay open: the one being read and the ones before and after it.
+const KEPT_OPEN: usize = 3;
+
 impl ChapterFiles {
-    async fn pages_of(&self, path: &Path) -> anyhow::Result<Pages> {
-        if let Some((open, pages)) = &*self.open.lock().unwrap_or_else(|p| p.into_inner())
-            && open == path
-        {
-            return Ok(pages.clone());
+    async fn chapter(&self, path: &Path) -> anyhow::Result<Arc<Mutex<Chapter>>> {
+        let found = |open: &mut Vec<(PathBuf, Arc<Mutex<Chapter>>)>| {
+            let at = open.iter().position(|(p, _)| p == path)?;
+            let entry = open.remove(at);
+            let chapter = entry.1.clone();
+            open.push(entry);
+            Some(chapter)
+        };
+        if let Some(chapter) = found(&mut lock(&self.open)) {
+            return Ok(chapter);
         }
         let file = path.to_path_buf();
-        let pages = Arc::new(tokio::task::spawn_blocking(move || read_chapter(&file)).await??);
-        *self.open.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((path.to_path_buf(), pages.clone()));
-        Ok(pages)
+        let chapter = tokio::task::spawn_blocking(move || Chapter::open(&file)).await??;
+        let chapter = Arc::new(Mutex::new(chapter));
+        let mut open = lock(&self.open);
+        // Another page of it may have opened it meanwhile.
+        if let Some(chapter) = found(&mut open) {
+            return Ok(chapter);
+        }
+        if open.len() >= KEPT_OPEN {
+            open.remove(0);
+        }
+        open.push((path.to_path_buf(), chapter.clone()));
+        Ok(chapter)
     }
 
     /// The pages of the chapter file at `path`.
     pub async fn pages(&self, path: &Path) -> anyhow::Result<Vec<PageRef>> {
-        let pages = self.pages_of(path).await?;
-        Ok((0..pages.len())
+        let pages = lock(&*self.chapter(path).await?).len();
+        Ok((0..pages)
             .map(|i| PageRef {
                 url: format!("{SCHEME}{i}:{}", path.display()),
             })
@@ -362,12 +377,20 @@ impl ChapterFiles {
             .context("not a page of a file")?;
         let (index, path) = rest.split_once(':').context("a malformed page")?;
         let index: usize = index.parse()?;
-        let pages = self.pages_of(Path::new(path)).await?;
-        pages
-            .get(index)
-            .cloned()
-            .ok_or_else(|| anyhow!("page {} isn't in the file", index + 1))
+        let chapter = self.chapter(Path::new(path)).await?;
+        tokio::task::spawn_blocking(move || lock(&chapter).page(index))
+            .await?
+            .with_context(|| format!("page {}", index + 1))
     }
+}
+
+/// Whether a page is read from a file on this machine, so asking for it again is cheap.
+pub fn on_disk(page: &PageRef) -> bool {
+    page.url.starts_with(SCHEME)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// The library folders as a source, so search, series pages and the reader treat local

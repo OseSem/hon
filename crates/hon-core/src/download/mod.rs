@@ -3,6 +3,7 @@ pub mod pdf;
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -130,7 +131,7 @@ pub fn downloaded(download_dir: &Path, series_title: &str) -> Vec<(ChapterNo, Pa
 /// Archives read through bsdtar (libarchive): RAR, 7-Zip and tar comics.
 const BSDTAR_EXTENSIONS: [&str; 6] = ["cbr", "rar", "cb7", "7z", "cbt", "tar"];
 
-/// Whether `read_chapter` reads files with this name: PDFs, zip, RAR, 7-Zip and tar comics.
+/// Whether `Chapter::open` reads files with this name: PDFs, zip, RAR, 7-Zip and tar comics.
 pub fn is_chapter_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -144,29 +145,70 @@ pub fn is_image_file(path: &Path) -> bool {
     image::ImageFormat::from_path(path).is_ok()
 }
 
-/// The pages of a chapter, in order, from a PDF, a comic archive or a folder of images.
-pub fn read_chapter(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    let pages = if path.is_dir() {
-        read_images(path)
-    } else {
-        match ext.as_deref() {
-            Some("pdf") => pdf::read_pdf(path),
-            Some("cbz" | "zip") => cbz::read_cbz(path),
-            Some(ext) if BSDTAR_EXTENSIONS.contains(&ext) => read_with_bsdtar(path),
-            _ => anyhow::bail!("not a chapter hon can read"),
-        }
-    }
-    .with_context(|| format!("reading {}", path.display()))?;
-    ensure!(!pages.is_empty(), "{} has no pages", path.display());
-    Ok(pages)
+/// A chapter open for reading: a PDF, a comic archive or a folder of images. Pages of zip
+/// archives and image folders stay on disk until asked for, so a long chapter is never in
+/// memory whole.
+pub struct Chapter(Pages);
+
+enum Pages {
+    Zip(cbz::Zip<Box<dyn ReadSeek>>),
+    Images(Vec<PathBuf>),
+    /// A PDF's images, which come out of the parsed document in one go.
+    Memory(Vec<Vec<u8>>),
 }
 
-/// Has bsdtar repack the archive as an uncompressed zip on stdout, and reads that.
-fn read_with_bsdtar(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+impl Chapter {
+    pub fn open(path: &Path) -> anyhow::Result<Chapter> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let zip = |archive: Box<dyn ReadSeek>| cbz::Zip::open(archive).map(Pages::Zip);
+        let pages = if path.is_dir() {
+            image_files(path).map(Pages::Images)
+        } else {
+            match ext.as_deref() {
+                Some("pdf") => pdf::read_pdf(path).map(Pages::Memory),
+                Some("cbz" | "zip") => fs::File::open(path)
+                    .map_err(Into::into)
+                    .and_then(|file| zip(Box::new(BufReader::new(file)))),
+                Some(ext) if BSDTAR_EXTENSIONS.contains(&ext) => {
+                    repack_with_bsdtar(path).and_then(|bytes| zip(Box::new(Cursor::new(bytes))))
+                }
+                _ => anyhow::bail!("not a chapter hon can read"),
+            }
+        }
+        .with_context(|| format!("reading {}", path.display()))?;
+        let chapter = Chapter(pages);
+        ensure!(chapter.len() > 0, "{} has no pages", path.display());
+        Ok(chapter)
+    }
+
+    /// How many pages it has; never none.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            Pages::Zip(zip) => zip.len(),
+            Pages::Images(files) => files.len(),
+            Pages::Memory(pages) => pages.len(),
+        }
+    }
+
+    /// A page's bytes, counted from 0.
+    pub fn page(&mut self, page: usize) -> anyhow::Result<Vec<u8>> {
+        match &mut self.0 {
+            Pages::Zip(zip) => zip.page(page),
+            Pages::Images(files) => Ok(fs::read(files.get(page).context("no such page")?)?),
+            Pages::Memory(pages) => pages.get(page).cloned().context("no such page"),
+        }
+    }
+}
+
+/// Has bsdtar repack the archive as an uncompressed zip on stdout.
+fn repack_with_bsdtar(path: &Path) -> anyhow::Result<Vec<u8>> {
     // macOS and Windows ship bsdtar as `tar`; on Linux `tar` is GNU tar, which can't.
     let programs: &[&str] = if cfg!(target_os = "linux") {
         &["bsdtar"]
@@ -189,7 +231,7 @@ fn read_with_bsdtar(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 anyhow::bail!("{program} couldn't open it: {}", stderr.trim());
             }
-            Ok(out) => return cbz::read_zip(std::io::Cursor::new(out.stdout)),
+            Ok(out) => return Ok(out.stdout),
         }
     }
     anyhow::bail!(
@@ -197,21 +239,21 @@ fn read_with_bsdtar(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
     )
 }
 
-fn read_images(dir: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+/// The images in a folder, in page order. A file's first bytes say whether it's one.
+fn image_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.is_file())
         .collect();
-    files.sort_by_key(|p| natural(&p.file_name().unwrap_or_default().to_string_lossy()));
-    let mut pages = Vec::new();
-    for path in files {
-        let bytes = fs::read(&path)?;
-        if image::guess_format(&bytes).is_ok() {
-            pages.push(bytes);
-        }
-    }
-    Ok(pages)
+    files.sort_by_cached_key(|p| natural(&p.file_name().unwrap_or_default().to_string_lossy()));
+    let is_image = |path: &PathBuf| {
+        let mut head = Vec::new();
+        let read = fs::File::open(path).and_then(|f| f.take(16).read_to_end(&mut head));
+        read.is_ok() && image::guess_format(&head).is_ok()
+    };
+    files.retain(is_image);
+    Ok(files)
 }
 
 /// A sort key that orders runs of digits by value: `page2` before `page10`.
@@ -395,6 +437,12 @@ mod tests {
 
     fn ch(s: &str) -> ChapterNo {
         ChapterNo::parse(s).unwrap()
+    }
+
+    /// Every page of a chapter, in order.
+    fn read_chapter(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut chapter = Chapter::open(path)?;
+        (0..chapter.len()).map(|page| chapter.page(page)).collect()
     }
 
     #[test]
@@ -635,6 +683,27 @@ mod tests {
             assert_eq!(third.to_rgb8(), original.to_rgb8(), "{fmt:?}: same pixels");
             remove_path(&dest);
         }
+    }
+
+    #[test]
+    fn an_open_chapter_reads_single_pages_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = vec![test_images::jpeg_rgb(), test_images::png()];
+        for fmt in [Format::Pdf, Format::Cbz, Format::Images] {
+            let dest = chapter_path(dir.path(), "T", ch("1"), fmt);
+            write_chapter(&pages, fmt, &dest).unwrap();
+            let mut chapter = Chapter::open(&dest).unwrap();
+            assert_eq!(chapter.len(), 2, "{fmt:?}");
+            assert!(chapter.page(2).is_err(), "{fmt:?}");
+            assert_eq!(chapter.page(0).unwrap(), pages[0], "{fmt:?}");
+        }
+        let cbz = chapter_path(dir.path(), "T", ch("1"), Format::Cbz);
+        assert_eq!(Chapter::open(&cbz).unwrap().page(1).unwrap(), pages[1]);
+        // A folder's page is read from disk when asked for, not when the chapter opens.
+        let folder = chapter_path(dir.path(), "T", ch("1"), Format::Images);
+        let mut chapter = Chapter::open(&folder).unwrap();
+        fs::write(folder.join("002.png"), test_images::jpeg_gray()).unwrap();
+        assert_eq!(chapter.page(1).unwrap(), test_images::jpeg_gray());
     }
 
     #[test]

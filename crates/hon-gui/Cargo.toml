@@ -27,8 +27,11 @@ hon-core.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 dirs.workspace = true
+# Scales pages down for the screen with SIMD, several times faster than `image` does.
+fast_image_resize.workspace = true
 futures.workspace = true
-iced.workspace = true
+# `advanced` is for `art`, a widget of hon's own.
+iced = { workspace = true, features = ["advanced"] }
 image.workspace = true
 jiff.workspace = true
 # The desktop's light or dark mode and accent color; iced already builds it on Linux.
@@ -39,6 +42,7 @@ reqwest.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 
@@ -47,7 +51,6 @@ hon-core = { workspace = true, features = ["test-util"] }
 # Renders screens to PNG without a window, for `cargo test -p hon-gui snapshots -- --ignored`.
 iced_test = "0.14.0"
 minisign.workspace = true
-tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
