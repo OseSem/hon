@@ -10,12 +10,13 @@
 //! mode, turning past the last page opens the next chapter, and turning back from the first
 //! opens the one before at its last page.
 
+pub mod kept;
 mod view;
 mod zones;
 
 use std::io::Cursor;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -216,7 +217,7 @@ struct Section {
     slots: Vec<Slot>,
     marked_read: bool,
     /// Where downloaded pages are kept, deleted with the section.
-    kept: Option<tempfile::TempDir>,
+    kept: Option<kept::ChapterDir>,
     /// Dropping it stops the running fetch.
     _fetch: Option<iced::task::Handle>,
 }
@@ -300,7 +301,7 @@ impl Section {
     ) -> Task<Msg> {
         let generation = self.generation;
         if self.kept.is_none() && !pages.iter().all(hon_core::local::on_disk) {
-            self.kept = tempfile::Builder::new().prefix("hon-pages-").tempdir().ok();
+            self.kept = kept::chapter_dir();
         }
         let kept = self.kept.as_ref().map(|dir| dir.path().to_path_buf());
         let (mut tx, rx) = futures::channel::mpsc::channel(FETCH_AHEAD);
@@ -1579,10 +1580,17 @@ async fn fetch_page(
         return Ok((None, size));
     }
     let kept = match file {
-        Some(file) if tokio::fs::write(&file, &bytes).await.is_ok() => Kept::File(file),
+        Some(file) if write_whole(&file, &bytes).await.is_ok() => Kept::File(file),
         _ => Kept::Memory(Arc::new(bytes)),
     };
     Ok((Some(kept), size))
+}
+
+/// Writes `file` so that reading it never gets half a page: under another name first.
+async fn write_whole(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let part = file.with_extension("part");
+    tokio::fs::write(&part, bytes).await?;
+    tokio::fs::rename(&part, file).await
 }
 
 /// Decodes a page with `look`, scaled down to `max_width` when it's wider.
@@ -1745,13 +1753,20 @@ mod tests {
         let _ = section.listed(pages, 0, BASE_WIDTH, 0.0, source.clone(), &rt);
         let dir = section.kept.as_ref().unwrap().path().to_path_buf();
 
-        let (kept, _) = fetch_page(source.as_ref(), &page, Some(dir.join("0")))
+        // The chapter fetches its pages into the folder on its own.
+        let png = hon_core::download::test_images::png();
+        let own = dir.join("0");
+        while tokio::fs::read(&own).await.ok().as_ref() != Some(&png) {
+            tokio::task::yield_now().await;
+        }
+
+        let (kept, _) = fetch_page(source.as_ref(), &page, Some(dir.join("again")))
             .await
             .unwrap();
         assert!(matches!(&kept, Some(Kept::File(file)) if file.starts_with(&dir)));
         section.slots[0].bytes = kept;
         let bytes = section.bytes(0, &source).await.unwrap();
-        assert_eq!(*bytes, hon_core::download::test_images::png());
+        assert_eq!(*bytes, png);
 
         drop(section);
         assert!(!dir.exists(), "the chapter's pages are deleted with it");

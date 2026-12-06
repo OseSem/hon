@@ -11,7 +11,7 @@
 - A reading tab you aren't looking at lets go of its pages and loads them again when you
   come back to it.
 - Pages read from an online source wait in a temp folder, not in memory. The folder goes
-  when you leave the chapter.
+  when you leave the chapter, and a start clears what a quit left behind.
 - Local chapters in a .cbz or a folder are read a page at a time, not whole.
 - Pages are drawn for the display's own scale, so a 1x display gets pages a quarter the
   size in memory.

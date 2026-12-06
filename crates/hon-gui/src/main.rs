@@ -72,6 +72,7 @@ const UPDATES_SHOWN: usize = 200;
 
 fn main() -> iced::Result {
     abort_on_panic();
+    std::thread::spawn(reader::kept::sweep);
     let launch = Launch::parse(std::env::args().skip(1));
     let data = Paths::detect()
         .ok()
