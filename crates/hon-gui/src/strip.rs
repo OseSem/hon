@@ -35,7 +35,6 @@ impl Strip {
         self.width
     }
 
-    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     pub fn gap(&self) -> f32 {
         self.gap
     }

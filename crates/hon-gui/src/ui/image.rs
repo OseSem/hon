@@ -88,6 +88,14 @@ impl Picture {
         }
     }
 
+    /// The decoded pixels of a pixel picture, for painting part of it.
+    pub fn render_image(&self) -> Option<Arc<RenderImage>> {
+        match self {
+            Picture::Rgba(p) => Some(p.image.clone()),
+            _ => None,
+        }
+    }
+
     fn key(&self) -> Key {
         match self {
             Picture::Path(p) => Key::Path(p.clone()),

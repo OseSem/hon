@@ -109,7 +109,7 @@ impl RenderOnce for Dropdown {
                     .text_color(ink)
                     .whitespace_nowrap(),
             )
-            .child(super::icon('\u{e06d}', 14.).text_color(if self.action {
+            .child(super::icon('\u{e071}', 14.).text_color(if self.action {
                 c.text
             } else {
                 c.muted
@@ -145,6 +145,8 @@ impl RenderOnce for Dropdown {
                         .mt(px(4.))
                         .p(px(4.))
                         .min_w(px(160.))
+                        .max_h(px(420.))
+                        .overflow_y_scroll()
                         .text_color(c.text)
                         .occlude()
                         .on_mouse_down_out(move |_, _, cx| {
