@@ -22,7 +22,14 @@ jobs:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - name: Install the Metal shader compiler
         # gpui compiles its shaders at build time; Xcode 26 ships the compiler separately.
-        run: xcrun --sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+        run: |
+          xcrun --sdk macosx metal --version && exit 0
+          # The download refuses until Xcode's first-launch setup has run.
+          xcodebuild -downloadComponent MetalToolchain || {
+            xcodebuild -runFirstLaunch
+            xcodebuild -downloadComponent MetalToolchain
+          }
+          xcrun --sdk macosx metal --version
       - name: Build hon-gui
         run: |
           cargo build --locked --profile dist -p hon-gui --target aarch64-apple-darwin

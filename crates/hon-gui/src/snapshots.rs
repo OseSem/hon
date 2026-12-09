@@ -310,6 +310,373 @@ fn scrolling_leaves_the_shell_cached() {
     assert_eq!(topbar, before.1, "the top bar had nothing new");
 }
 
+/// Wheeling through 200 covers keeps the decoded ones off screen within the budget, as it
+/// goes rather than at the next message; covers gone have their textures dropped; and the
+/// covers a cached view shows stay, though gpui draws that view from its last paint.
+#[test]
+fn scrolling_covers_keeps_to_the_budget() {
+    use crate::ui::image::{BUDGET, Held, kept};
+    use crate::ui::{Picture, picture};
+    use gpui::{Entity, ParentElement, StyleRefinement, Styled, div, point};
+    use std::rc::Rc;
+
+    const MIB: usize = 1 << 20;
+
+    /// A cached part showing two covers, never notified: as the tab strip over a page.
+    struct Strip {
+        covers: Vec<Picture>,
+        held: Held,
+    }
+    impl Render for Strip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.held.redraw();
+            div()
+                .flex()
+                .children(self.covers.iter().map(|c| picture(c).w(px(60.)).h(px(80.))))
+        }
+    }
+    /// The window's root, which counts frames as Root does, over a list of covers.
+    struct Shelf {
+        strip: Entity<Strip>,
+        covers: Rc<Vec<Picture>>,
+    }
+    impl Render for Shelf {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            crate::ui::image::next_frame(window, cx);
+            let covers = self.covers.clone();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    self.strip
+                        .clone()
+                        .cached(StyleRefinement::default().w_full().h(px(80.))),
+                )
+                .child(
+                    crate::ui::rows("page:covers", covers.len(), move |i, _, _| {
+                        picture(&covers[i])
+                            .w(px(100.))
+                            .h(px(100.))
+                            .into_any_element()
+                    })
+                    .flex_1()
+                    .w_full(),
+                )
+        }
+    }
+
+    let _turn = one_at_a_time();
+    crate::ui::image::decode_now(true);
+    // A 512 × 512 cover is 1 MiB decoded.
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(512, 512)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let cover = || Picture::from_bytes(png.clone());
+    let covers: Rc<Vec<Picture>> = Rc::new((0..200).map(|_| cover()).collect());
+    let strip = vec![cover(), cover()];
+
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let window = {
+        let (covers, strip) = (covers.clone(), strip.clone());
+        cx.open_window(gpui::size(px(400.), px(900.)), move |_, cx| {
+            cx.new(|cx| Shelf {
+                strip: cx.new(|cx| Strip {
+                    covers: strip,
+                    held: Held::new(cx.entity_id()),
+                }),
+                covers,
+            })
+        })
+        .unwrap()
+    };
+    cx.run_until_parked();
+
+    let mut seen = std::collections::HashMap::new();
+    let mut most = 0;
+    for _ in 0..90 {
+        window
+            .update(&mut cx, |_, window, cx| {
+                let wheel = gpui::ScrollEvent {
+                    position: point(px(200.), px(500.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-250.))),
+                    ..Default::default()
+                };
+                window.dispatch_event(gpui::PlatformInput::Scroll(wheel), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        for (i, c) in covers.iter().enumerate() {
+            if let (_, _, Some(image)) = kept(c) {
+                seen.insert(i, image.id);
+            }
+        }
+        let (total, idle, _) = kept(&covers[0]);
+        assert!(idle <= BUDGET, "{} MiB off screen", idle / MIB);
+        most = most.max(total);
+        for c in &strip {
+            assert!(kept(c).2.is_some(), "a cover the strip shows went");
+        }
+    }
+    assert!(
+        crate::ui::scroll::offset("page:covers").1 > 19_000.0,
+        "the list scrolled to its end"
+    );
+    assert_eq!(seen.len(), covers.len(), "every cover was drawn");
+    // The budget, the covers on screen and those of the last two frames.
+    assert!(
+        most <= BUDGET + 40 * MIB,
+        "{} MiB decoded at most",
+        most / MIB
+    );
+
+    let gone: Vec<_> = seen
+        .iter()
+        .filter(|(i, _)| kept(&covers[**i]).2.is_none())
+        .map(|(_, id)| *id)
+        .collect();
+    assert!(gone.len() > 100, "only {} covers went", gone.len());
+    window
+        .update(&mut cx, |_, window, _| {
+            for id in &gone {
+                assert!(
+                    !window.has_image_frame_atlas_entry(*id, 0),
+                    "a cover that went kept its texture"
+                );
+            }
+            for c in &strip {
+                let id = kept(c).2.unwrap().id;
+                assert!(
+                    window.has_image_frame_atlas_entry(id, 0),
+                    "the strip's covers are drawn"
+                );
+            }
+            let last = kept(&covers[199])
+                .2
+                .expect("the last cover is on screen")
+                .id;
+            assert!(window.has_image_frame_atlas_entry(last, 0));
+        })
+        .unwrap();
+    crate::ui::image::decode_now(false);
+}
+
+/// A scrollbar's thumb drags its page, and keeps dragging once the pointer leaves the page,
+/// until the button comes up; pressing the track brings the thumb there. The same for a
+/// scrollable and for a list that measures its rows.
+#[test]
+fn scrollbars_drag_past_their_page() {
+    use gpui::{
+        ListAlignment, ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+        MouseUpEvent, ParentElement, PlatformInput, Point, Styled, div, list, point,
+    };
+
+    struct Pages {
+        list: ListState,
+    }
+    impl Render for Pages {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let rows = (0..80).map(|i| div().h(px(40.)).child(format!("row {i}")));
+            let page = crate::ui::scrollable("page:drag-test", div().children(rows));
+            let lines = list(self.list.clone(), |i, _, _| {
+                div()
+                    .h(px(30. + (i % 3) as f32 * 10.))
+                    .child(format!("line {i}"))
+                    .into_any_element()
+            })
+            .size_full();
+            div()
+                .size_full()
+                .flex()
+                .child(page.w(px(400.)).h_full())
+                .child(div().relative().w(px(400.)).h_full().child(lines).child(
+                    crate::ui::scroll::Bar::new("drag-test-list", self.list.clone()),
+                ))
+        }
+    }
+
+    let _turn = one_at_a_time();
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let state = ListState::new(80, ListAlignment::Top, px(400.));
+    let window = {
+        let list = state.clone();
+        cx.open_window(gpui::size(px(800.), px(900.)), move |_, cx| {
+            cx.new(|_| Pages { list })
+        })
+        .unwrap()
+    };
+    cx.run_until_parked();
+    let send = |cx: &mut HeadlessAppContext, input: PlatformInput| {
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(input, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let at = |x: f32, y: f32| -> Point<gpui::Pixels> { point(px(x), px(y)) };
+    let moved = |position, pressed: bool| {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: pressed.then_some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        })
+    };
+    let down = |position| {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    };
+    let up = |position| {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+    };
+    let page = || crate::ui::scroll::offset("page:drag-test").1;
+    let lines = || -f32::from(state.scroll_px_offset_for_scrollbar().y);
+
+    // The scrollable: 3,200 points in 900, so a 253-point thumb at the top.
+    send(&mut cx, moved(at(395., 100.), false));
+    send(&mut cx, down(at(395., 100.)));
+    send(&mut cx, moved(at(395., 200.), true));
+    let inside = page();
+    assert!(
+        (inside - 100.0 / 646.875 * 2300.0).abs() < 1.0,
+        "the thumb dragged the page to {inside}"
+    );
+    // Off the page, into the list beside it, and out of the window.
+    send(&mut cx, moved(at(700., 400.), true));
+    // 300 points of the thumb's 647-point travel.
+    let outside = page();
+    assert!(
+        (outside - 300.0 / 646.875 * 2300.0).abs() < 1.0,
+        "the drag stopped at the page's edge, at {outside}"
+    );
+    send(&mut cx, moved(at(900., 2000.), true));
+    assert_eq!(page(), 2300.0, "a drag past the bottom stops at the end");
+    send(&mut cx, up(at(900., 2000.)));
+    send(&mut cx, moved(at(395., 100.), false));
+    assert_eq!(page(), 2300.0, "the drag ended when the button came up");
+    assert_eq!(lines(), 0.0, "the list beside it didn't move");
+
+    // Pressing the track above the thumb brings the thumb's middle there.
+    send(&mut cx, down(at(395., 300.)));
+    send(&mut cx, up(at(395., 300.)));
+    let jumped = page();
+    assert!(
+        (600.0..900.0).contains(&jumped),
+        "the track press went to {jumped}"
+    );
+
+    // The list's bar, from the top, past the window's bottom. A list knows only the rows
+    // it has drawn, so its end is where it was when the thumb was taken.
+    send(&mut cx, moved(at(795., 50.), false));
+    send(&mut cx, down(at(795., 50.)));
+    send(&mut cx, moved(at(795., 300.), true));
+    let part = lines();
+    assert!(part > 0.0, "the list's thumb didn't move it");
+    send(&mut cx, moved(at(300., 1500.), true));
+    let end = f32::from(state.max_offset_for_scrollbar().y);
+    assert!(
+        lines() > part && (lines() - end).abs() < 1.0,
+        "the list went to {} of {end}, from {part}",
+        lines()
+    );
+    send(&mut cx, up(at(300., 1500.)));
+    send(&mut cx, moved(at(300., 100.), false));
+    assert!(
+        (lines() - end).abs() < 1.0,
+        "the drag ended with the button"
+    );
+    assert_eq!(page(), jumped, "the page beside it didn't move");
+}
+
+/// The wheel over a sideways rail scrolls the page it's on, not the rail; a sideways swipe
+/// scrolls the rail.
+#[test]
+fn the_wheel_over_a_rail_scrolls_the_page() {
+    use gpui::{ParentElement, PlatformInput, ScrollDelta, ScrollEvent, Styled, div, point};
+
+    struct Page;
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let tiles = (0..30).map(|i| {
+                div()
+                    .w(px(150.))
+                    .h(px(200.))
+                    .flex_none()
+                    .child(format!("{i}"))
+            });
+            let rail = crate::ui::scrollable("rail-test", div().flex().children(tiles))
+                .horizontal()
+                .w_full()
+                .h(px(200.));
+            let rows = (0..40).map(|i| div().h(px(60.)).child(format!("row {i}")));
+            crate::ui::scrollable("page:rail-test", div().child(rail).children(rows)).size_full()
+        }
+    }
+
+    let _turn = one_at_a_time();
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let window = cx
+        .open_window(gpui::size(px(800.), px(600.)), |_, cx| cx.new(|_| Page))
+        .unwrap();
+    cx.run_until_parked();
+    let wheel = |cx: &mut HeadlessAppContext, x: f32, y: f32| {
+        window
+            .update(cx, |_, window, cx| {
+                let event = ScrollEvent {
+                    position: point(px(400.), px(100.)),
+                    delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::Scroll(event), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let offset = crate::ui::scroll::offset;
+    let rail = crate::ui::scroll::handle("rail-test").max_offset().x;
+    assert_eq!(
+        rail,
+        px(30. * 150. - 800.),
+        "the rail scrolls as far as its tiles go"
+    );
+    wheel(&mut cx, 0., -120.);
+    assert_eq!(offset("rail-test").0, 0.0, "the rail moved with the wheel");
+    assert_eq!(offset("page:rail-test").1, 120.0, "the page didn't move");
+    // The rail is now partly above the top; swipe sideways where it still shows.
+    window
+        .update(&mut cx, |_, window, cx| {
+            let event = ScrollEvent {
+                position: point(px(400.), px(40.)),
+                delta: ScrollDelta::Pixels(point(px(-90.), px(0.))),
+                touch_phase: gpui::TouchPhase::Started,
+                ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::Scroll(event), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        offset("rail-test").0,
+        90.0,
+        "a sideways swipe didn't move the rail"
+    );
+}
+
 #[test]
 #[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
 fn snapshots() {

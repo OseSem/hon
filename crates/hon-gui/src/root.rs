@@ -11,7 +11,8 @@
 //!   from the root element's listeners.
 //!
 //! After each batch the root syncs the shell's cached parts ([`Shell::sync`]), restarts any
-//! subscription whose key changed, frees textures of pictures gone, and redraws.
+//! subscription whose key changed, and redraws. Each frame it draws starts by letting go of
+//! decoded pictures over budget ([`ui::image::next_frame`]).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -39,6 +40,17 @@ use crate::{App, Message, Size};
 
 thread_local! {
     static ROOT: RefCell<Option<WeakEntity<Root>>> = const { RefCell::new(None) };
+    static REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts the app's changes: each batch of messages, and each root made. What a view works
+/// out from the app alone holds until this moves on.
+pub fn revision() -> u64 {
+    REVISION.get()
+}
+
+fn changed() {
+    REVISION.set(REVISION.get() + 1);
 }
 
 /// A handler that hands `message` to `update`.
@@ -106,6 +118,7 @@ impl Root {
     /// The root of a real window: runs `boot`'s task and the subscriptions.
     pub fn new(app: App, boot: Task<Message>, window: &mut Window, cx: &mut Context<Root>) -> Root {
         ROOT.set(Some(cx.entity().downgrade()));
+        changed();
         let (tx, rx) = unbounded();
         let rt = app.rt.clone();
         let mut root = Root {
@@ -125,7 +138,7 @@ impl Root {
         let scale = crate::task::window::scale_factor().map(Message::Scale);
         // The window may not be the size asked for: a small screen or a tiling window
         // manager decides, and gpui reports only later changes.
-        let mut steps = vec![Step::Message(resized(window))];
+        let mut steps = vec![Step::Message(Message::Resized(viewport(window)))];
         for task in [boot, scale] {
             let (now, later) = task.into_parts();
             steps.extend(now);
@@ -146,6 +159,7 @@ impl Root {
     #[cfg(test)]
     pub fn still(app: App, cx: &mut Context<Root>) -> Root {
         ROOT.set(Some(cx.entity().downgrade()));
+        changed();
         Root {
             shell: Shell::new(&app, cx),
             rt: app.rt.clone(),
@@ -192,7 +206,12 @@ impl Root {
         cx.observe_window_appearance(window, |_, window, _| window.refresh())
             .detach();
         cx.observe_window_bounds(window, |root, window, cx| {
-            root.steps(vec![Step::Message(resized(window))], window, cx);
+            let size = viewport(window);
+            // Bounds change when the window moves too; only a new size is news to the app.
+            if size == root.app.window {
+                return;
+            }
+            root.steps(vec![Step::Message(Message::Resized(size))], window, cx);
         })
         .detach();
         let mut scale = window.scale_factor();
@@ -301,6 +320,7 @@ impl Root {
     }
 
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        changed();
         let shown = (self.app.screen, self.app.tab().map(|t| t.id));
         if shown != self.shown {
             self.shown = shown;
@@ -320,9 +340,6 @@ impl Root {
                     let _ = tx.unbounded_send(Step::Message(Message::Reader(id, frame)));
                 }
             });
-        }
-        if ui::image::trim(window, cx) {
-            window.refresh();
         }
         cx.notify();
     }
@@ -379,9 +396,9 @@ impl Root {
     }
 }
 
-fn resized(window: &Window) -> Message {
+fn viewport(window: &Window) -> Size {
     let s = window.viewport_size();
-    Message::Resized(Size::new(f32::from(s.width), f32::from(s.height)))
+    Size::new(f32::from(s.width), f32::from(s.height))
 }
 
 /// Whether a key a text field left alone still goes to the app, as iced's fields let it:
@@ -398,7 +415,7 @@ fn past_typing(event: &keyboard::Event) -> bool {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        ui::image::next_frame();
+        ui::image::next_frame(window, cx);
         ui::input::frame();
         let c = theme::colors();
         let background = if theme::glass() && !self.opaque {

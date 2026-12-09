@@ -38,6 +38,8 @@ pub static TABS_RENDERS: AtomicUsize = AtomicUsize::new(0);
 pub struct Paint {
     palette: Palette,
     glass: bool,
+    /// Series bring their cover's color, as the tab strip's letter tiles do.
+    cover_colors: bool,
 }
 
 impl Paint {
@@ -45,6 +47,7 @@ impl Paint {
         Paint {
             palette: colors(),
             glass: theme::glass(),
+            cover_colors: theme::cover_colors(),
         }
     }
 }
@@ -151,6 +154,8 @@ pub struct Topbar {
 
 pub struct TabStrip {
     props: TabStripProps,
+    /// Keeps the tabs' covers while gpui reuses the strip's last paint.
+    held: ui::image::Held,
 }
 
 /// The shell's cached parts.
@@ -169,8 +174,9 @@ impl Shell {
             topbar: cx.new(|_| Topbar {
                 props: TopbarProps::of(app),
             }),
-            tabs: cx.new(|_| TabStrip {
+            tabs: cx.new(|cx| TabStrip {
                 props: TabStripProps::of(app),
+                held: ui::image::Held::new(cx.entity_id()),
             }),
         }
     }
@@ -278,6 +284,7 @@ impl Render for Topbar {
 impl Render for TabStrip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         TABS_RENDERS.fetch_add(1, Ordering::Relaxed);
+        self.held.redraw();
         tab_strip(&self.props)
     }
 }

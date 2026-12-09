@@ -6,23 +6,29 @@
 //! ```
 //!
 //! `.on_scroll(handler)` hears where the content is scrolled to (its top, in points) after
-//! each wheel turn or scrollbar drag. `.horizontal()` scrolls sideways; `.bar(0.)` hides the
-//! scrollbar.
+//! each wheel turn or scrollbar drag. `.horizontal()` scrolls sideways, without a
+//! scrollbar. Lists that scroll on their own (`ui::rows`, gpui's `list`) draw the same
+//! scrollbar with [`Bar`].
 //!
 //! Each id has one gpui `ScrollHandle` for the life of the app, so a scrollable keeps its
 //! place across frames and a `scroll_to` sent before it's drawn still lands.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Div, EntityId, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, StyleRefinement,
-    Styled, Window, div, point, px,
+    AnyElement, App, Bounds, DispatchPhase, Div, EntityId, HitboxBehavior, InteractiveElement,
+    IntoElement, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled, Window, canvas, div, point, px, size,
 };
 
-use super::ValueHandler;
+use super::{Handler, ValueHandler};
 use crate::theme::{self, alpha};
+
+/// How wide a scrollbar is.
+const BAR_W: f32 = 10.0;
 
 struct Entry {
     handle: ScrollHandle,
@@ -116,7 +122,6 @@ pub struct Scrollable {
     outer: Div,
     content: AnyElement,
     horizontal: bool,
-    bar: f32,
     on_scroll: Option<ValueHandler<f32>>,
 }
 
@@ -126,7 +131,6 @@ pub fn scrollable(id: impl Into<SharedString>, content: impl IntoElement) -> Scr
         outer: div(),
         content: content.into_any_element(),
         horizontal: false,
-        bar: 10.0,
         on_scroll: None,
     }
 }
@@ -149,29 +153,27 @@ impl Styled for Scrollable {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Drag {
-    from: Option<(Pixels, Pixels)>,
-}
-
 impl RenderOnce for Scrollable {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let id = self.id.to_string();
         let handle = handle(&id);
         seen(&id, window.current_view());
-        let report = self.on_scroll.clone().map(|on_scroll| {
+        let report: Option<Handler> = self.on_scroll.clone().map(|on_scroll| {
             let handle = handle.clone();
             let horizontal = self.horizontal;
-            move |window: &mut Window, cx: &mut App| {
+            Rc::new(move |window: &mut Window, cx: &mut App| {
                 let o = handle.offset();
                 let at = -f32::from(if horizontal { o.x } else { o.y });
                 on_scroll(at, window, cx);
-            }
+            }) as Handler
         });
 
         let inner = div().id(self.id.clone()).size_full().track_scroll(&handle);
+        // A sideways rail lays its content out in a row, so the content keeps its own width
+        // rather than the rail's and has somewhere to scroll; and it takes only sideways
+        // scrolling, so the wheel over it moves the page around it, as iced's did.
         let inner = if self.horizontal {
-            inner.overflow_x_scroll()
+            inner.flex().overflow_x_scroll().restrict_scroll_to_axis()
         } else {
             inner.overflow_y_scroll()
         };
@@ -184,95 +186,241 @@ impl RenderOnce for Scrollable {
         }
         .child(self.content);
 
-        let mut outer = self.outer.relative().overflow_hidden().child(inner);
-        if self.bar <= 0.0 || self.horizontal {
+        let outer = self.outer.relative().overflow_hidden().child(inner);
+        if self.horizontal {
             return outer;
         }
+        outer.child(Bar::new(format!("{}-bar", self.id), handle).on_move(report))
+    }
+}
 
-        let bounds = handle.bounds();
-        let max = f32::from(handle.max_offset().y);
-        let view = f32::from(bounds.size.height);
-        if max <= 0.5 || view <= 0.0 {
-            return outer;
+/// What a scrollbar moves: a scrollable's handle, or a list's state.
+pub trait Track: 'static {
+    /// How far down it can scroll and how far down it is, in points, as last laid out.
+    fn span(&self) -> (f32, f32);
+    /// Scrolls so `y` points are above the top.
+    fn scroll(&self, y: f32);
+    /// The thumb is taken or let go.
+    fn grab(&self, _held: bool) {}
+}
+
+impl Track for ScrollHandle {
+    fn span(&self) -> (f32, f32) {
+        (f32::from(self.max_offset().y), -f32::from(self.offset().y))
+    }
+
+    fn scroll(&self, y: f32) {
+        self.set_offset(point(self.offset().x, px(-y)));
+    }
+}
+
+impl Track for ListState {
+    fn span(&self) -> (f32, f32) {
+        (
+            f32::from(self.max_offset_for_scrollbar().y),
+            -f32::from(self.scroll_px_offset_for_scrollbar().y),
+        )
+    }
+
+    fn scroll(&self, y: f32) {
+        self.set_offset_from_scrollbar(point(px(0.), px(-y)));
+    }
+
+    // A list keeps the height it measured while the thumb is held, so the thumb doesn't
+    // jump as rows not measured before come into view.
+    fn grab(&self, held: bool) {
+        if held {
+            self.scrollbar_drag_started();
+        } else {
+            self.scrollbar_drag_ended();
         }
-        let thumb = (view * view / (view + max)).max(24.0).min(view);
-        let at = (-f32::from(handle.offset().y) / max).clamp(0.0, 1.0);
-        let top = at * (view - thumb);
+    }
+}
 
-        let drag = window.use_keyed_state(
-            SharedString::from(format!("{}-drag", self.id)),
-            cx,
-            |_, _| Drag::default(),
-        );
-        let dragging = drag.read(cx).from.is_some();
+/// Where the thumb was taken: the pointer's height then, and how far down it was.
+#[derive(Clone, Copy)]
+struct Grab {
+    from: Pixels,
+    at: f32,
+}
+
+/// A vertical scrollbar down the right of its parent, which must be `relative` and as tall
+/// as what scrolls. Drag the thumb, or press the track to bring the thumb there and drag
+/// on; a drag keeps going when the pointer leaves the bar or the window, until the button
+/// is let go.
+///
+/// It's drawn from where the scrolling part was laid out in the same frame, so put it after
+/// that part.
+#[derive(IntoElement)]
+pub struct Bar {
+    id: SharedString,
+    track: Rc<dyn Track>,
+    on_move: Option<Handler>,
+}
+
+impl Bar {
+    pub fn new(id: impl Into<SharedString>, track: impl Track) -> Bar {
+        Bar {
+            id: id.into(),
+            track: Rc::new(track),
+            on_move: None,
+        }
+    }
+
+    /// Called after a drag or a press scrolls.
+    pub fn on_move(mut self, handler: Option<Handler>) -> Bar {
+        self.on_move = handler;
+        self
+    }
+}
+
+/// The bar as laid out in a frame.
+#[derive(Clone, Copy)]
+struct Shape {
+    max: f32,
+    at: f32,
+    thumb: Bounds<Pixels>,
+    travel: f32,
+}
+
+impl RenderOnce for Bar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let grab = window.use_keyed_state(self.id, cx, |_, _| None::<Grab>);
+        let track = self.track;
+        let on_move = self.on_move;
         let c = theme::colors();
-        let rest = alpha(c.text, if dragging { 0.4 } else { 0.16 });
-        let lit = alpha(c.text, 0.4);
-        let on_down = {
-            let drag = drag.clone();
-            let handle = handle.clone();
-            move |e: &gpui::MouseDownEvent, _: &mut Window, cx: &mut App| {
-                let start = handle.offset().y;
-                drag.update(cx, |d, cx| {
-                    d.from = Some((e.position.y, start));
-                    cx.notify();
-                });
-                cx.stop_propagation();
-            }
-        };
-        let on_move = {
-            let drag = drag.clone();
-            let handle = handle.clone();
-            let report = report.clone();
-            move |e: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut App| {
-                let Some((y0, o0)) = drag.read(cx).from else {
-                    return;
+        let (rest, lit) = (alpha(c.text, 0.16), alpha(c.text, 0.4));
+        canvas(
+            {
+                let track = track.clone();
+                move |bounds, window, _| {
+                    let (max, at) = track.span();
+                    let view = f32::from(bounds.size.height);
+                    if max <= 0.5 || view <= 0.0 {
+                        return None;
+                    }
+                    let thumb = (view * view / (view + max)).max(24.0).min(view);
+                    let travel = view - thumb;
+                    let top = (at / max).clamp(0.0, 1.0) * travel;
+                    let thumb = Bounds::new(
+                        point(bounds.left(), bounds.top() + px(top)),
+                        size(bounds.size.width, px(thumb)),
+                    );
+                    let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                    Some((
+                        hitbox,
+                        Shape {
+                            max,
+                            at,
+                            thumb,
+                            travel: travel.max(1.0),
+                        },
+                    ))
+                }
+            },
+            move |bounds, shape, window, cx| {
+                let Some((hitbox, s)) = shape else { return };
+                let view = window.current_view();
+                let held = grab.read(cx).is_some();
+                let over = hitbox.is_hovered(window) && s.thumb.contains(&window.mouse_position());
+                let fill = if held || over { lit } else { rest };
+                window.paint_quad(gpui::fill(s.thumb, fill).corner_radii(px(4.)));
+
+                let moved = {
+                    let track = track.clone();
+                    let on_move = on_move.clone();
+                    move |y: f32, window: &mut Window, cx: &mut App| {
+                        track.scroll(y.clamp(0.0, s.max));
+                        cx.notify(view);
+                        if let Some(on_move) = &on_move {
+                            on_move(window, cx);
+                        }
+                    }
                 };
-                if e.pressed_button != Some(MouseButton::Left) {
-                    drag.update(cx, |d, cx| {
-                        d.from = None;
-                        cx.notify();
-                    });
-                    return;
-                }
-                let travel = (view - thumb).max(1.0);
-                let moved = f32::from(e.position.y - y0) / travel * max;
-                let y = (-f32::from(o0) + moved).clamp(0.0, max);
-                handle.set_offset(point(handle.offset().x, px(-y)));
-                drag.update(cx, |_, cx| cx.notify());
-                window.refresh();
-                if let Some(report) = &report {
-                    report(window, cx);
-                }
-            }
-        };
-        let on_up = {
-            let drag = drag.clone();
-            move |_: &gpui::MouseUpEvent, _: &mut Window, cx: &mut App| {
-                drag.update(cx, |d, cx| {
-                    if d.from.take().is_some() {
-                        cx.notify();
+                let let_go = {
+                    let grab = grab.clone();
+                    let track = track.clone();
+                    move |cx: &mut App| {
+                        if grab.read(cx).is_none() {
+                            return;
+                        }
+                        track.grab(false);
+                        grab.update(cx, |g, cx| {
+                            *g = None;
+                            cx.notify();
+                        });
+                    }
+                };
+
+                window.on_mouse_event({
+                    let grab = grab.clone();
+                    let track = track.clone();
+                    let moved = moved.clone();
+                    let hitbox = hitbox.clone();
+                    move |e: &MouseDownEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble
+                            || e.button != MouseButton::Left
+                            || !hitbox.is_hovered(window)
+                        {
+                            return;
+                        }
+                        let at = if s.thumb.contains(&e.position) {
+                            s.at
+                        } else {
+                            let y = f32::from(e.position.y - bounds.top())
+                                - f32::from(s.thumb.size.height) / 2.0;
+                            y / s.travel * s.max
+                        };
+                        track.grab(true);
+                        moved(at, window, cx);
+                        let at = at.clamp(0.0, s.max);
+                        grab.update(cx, |g, cx| {
+                            *g = Some(Grab {
+                                from: e.position.y,
+                                at,
+                            });
+                            cx.notify();
+                        });
+                        window.prevent_default();
+                        cx.stop_propagation();
                     }
                 });
-            }
-        };
-        outer = outer
-            .on_mouse_move(on_move)
-            .on_mouse_up(MouseButton::Left, on_up.clone())
-            .on_mouse_up_out(MouseButton::Left, on_up)
-            .child(
-                div()
-                    .id(SharedString::from(format!("{}-bar", self.id)))
-                    .absolute()
-                    .top(px(top))
-                    .right(px(0.))
-                    .w(px(self.bar))
-                    .h(px(thumb))
-                    .rounded(px(4.))
-                    .bg(rest)
-                    .hover(move |s| s.bg(lit))
-                    .on_mouse_down(MouseButton::Left, on_down),
-            );
-        outer
+                window.on_mouse_event({
+                    let grab = grab.clone();
+                    let let_go = let_go.clone();
+                    move |e: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let Some(g) = *grab.read(cx) else {
+                            let now = hitbox.is_hovered(window) && s.thumb.contains(&e.position);
+                            if now != over {
+                                cx.notify(view);
+                            }
+                            return;
+                        };
+                        if e.pressed_button != Some(MouseButton::Left) {
+                            let_go(cx);
+                            return;
+                        }
+                        moved(
+                            g.at + f32::from(e.position.y - g.from) / s.travel * s.max,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                        let_go(cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .right_0()
+        .h_full()
+        .w(px(BAR_W))
     }
 }

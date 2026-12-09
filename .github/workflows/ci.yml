@@ -73,7 +73,14 @@ jobs:
           sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
       - name: Install the Metal shader compiler
         if: runner.os == 'macOS'
-        run: xcrun --sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+        run: |
+          xcrun --sdk macosx metal --version && exit 0
+          # The download refuses until Xcode's first-launch setup has run.
+          xcodebuild -downloadComponent MetalToolchain || {
+            xcodebuild -runFirstLaunch
+            xcodebuild -downloadComponent MetalToolchain
+          }
+          xcrun --sdk macosx metal --version
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked -p hon-gui --all-targets -- -D warnings
       - run: cargo test --locked -p hon-gui

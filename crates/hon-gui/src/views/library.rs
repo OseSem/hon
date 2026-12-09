@@ -179,12 +179,8 @@ impl Shown {
 }
 
 pub fn library(app: &App, shelf: Shelf) -> AnyElement {
-    let items: Vec<Shown> = app
-        .shelf(shelf)
-        .iter()
-        .map(|item| Shown::of(app, item))
-        .collect();
-    let head = header(app, shelf);
+    let (items, counts) = shelves(app, shelf);
+    let head = header(app, shelf, counts);
     if items.is_empty() {
         let empty = match shelf {
             _ if !app.library_search().trim().is_empty() => "Nothing here matches the search.",
@@ -207,9 +203,10 @@ pub fn library(app: &App, shelf: Shelf) -> AnyElement {
         shelf,
         list: app.prefs.view == View::List,
         width: content_width(app),
-        items: items.into(),
+        items,
         palette: colors(),
         glass: theme::glass(),
+        cover_colors: theme::cover_colors(),
     };
     // Under iced the toolbar and the body were 18 + 4 + 18 points apart.
     let top = div().w_full().flex().justify_center().flex_none().child(
@@ -230,10 +227,57 @@ pub fn library(app: &App, shelf: Shelf) -> AnyElement {
         .into_any_element()
 }
 
-/// The title and search, then the shelves, sort and view.
-fn header(app: &App, shelf: Shelf) -> Div {
+/// What the library shows of the app, worked out again only when the app changed.
+type Shelves = (Rc<[Shown]>, [usize; 3]);
+
+thread_local! {
+    static SHELVES: std::cell::RefCell<Option<(u64, Shelf, Shelves)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The series on `shelf`, and how many each shelf has. Root draws every frame (a wheel
+/// turn over the covers is one), and sorting and matching every series each time adds
+/// up; between messages nothing here changes.
+fn shelves(app: &App, shelf: Shelf) -> Shelves {
+    let revision = crate::root::revision();
+    let kept = SHELVES.with_borrow(|k| {
+        k.as_ref()
+            .filter(|(r, s, _)| *r == revision && *s == shelf)
+            .map(|(_, _, shown)| shown.clone())
+    });
+    if let Some(shown) = kept {
+        return shown;
+    }
+    let items: Rc<[Shown]> = app
+        .shelf(shelf)
+        .iter()
+        .map(|item| Shown::of(app, item))
+        .collect();
+    let count = |s: Shelf| {
+        if s == shelf {
+            items.len()
+        } else {
+            app.shelf(s).len()
+        }
+    };
+    let counts = [
+        count(Shelf::All),
+        count(Shelf::Reading),
+        count(Shelf::Local),
+    ];
+    let shown = (items, counts);
+    SHELVES.set(Some((revision, shelf, shown.clone())));
+    shown
+}
+
+/// The title and search, then the shelves, sort and view; `counts` are the shelves' sizes.
+fn header(app: &App, shelf: Shelf, counts: [usize; 3]) -> Div {
     let tab = |label: &'static str, to: Shelf| {
-        let n = app.shelf(to).len();
+        let n = match to {
+            Shelf::All => counts[0],
+            Shelf::Reading => counts[1],
+            Shelf::Local => counts[2],
+        };
         ui::button(
             SharedString::from(format!("shelf-{label}")),
             theme::tab(shelf == to),
@@ -354,11 +398,14 @@ pub struct BodyProps {
     items: Rc<[Shown]>,
     palette: Palette,
     glass: bool,
+    cover_colors: bool,
 }
 
 /// The covers or rows of a shelf: a cached entity.
 pub struct Body {
     props: BodyProps,
+    /// Keeps the covers on screen while gpui reuses the body's last paint.
+    held: ui::image::Held,
 }
 
 /// The body in the page's element state, made again when its props change.
@@ -379,7 +426,10 @@ impl RenderOnce for Slot {
             .clone()
             .filter(|body| body.read(cx).props == self.props);
         let body = current.unwrap_or_else(|| {
-            let body = cx.new(|_| Body { props: self.props });
+            let body = cx.new(|cx| Body {
+                props: self.props,
+                held: ui::image::Held::new(cx.entity_id()),
+            });
             kept.update(cx, |k, _| k.0 = Some(body.clone()));
             body
         });
@@ -390,6 +440,7 @@ impl RenderOnce for Slot {
 impl Render for Body {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         BODY_RENDERS.fetch_add(1, Ordering::Relaxed);
+        self.held.redraw();
         let p = &self.props;
         let items = p.items.clone();
         let width = p.width;

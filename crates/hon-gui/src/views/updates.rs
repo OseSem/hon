@@ -385,7 +385,7 @@ pub(super) fn paged(
         }
         page.state.clone()
     });
-    list(state, move |i, _, _| {
+    let lines = list(state.clone(), move |i, _, _| {
         div()
             .w_full()
             .flex()
@@ -401,6 +401,11 @@ pub(super) fn paged(
     })
     .size_full()
     .pt(px(12.))
-    .pb(px(72.))
-    .into_any_element()
+    .pb(px(72.));
+    div()
+        .relative()
+        .size_full()
+        .child(lines)
+        .child(ui::scroll::Bar::new(format!("{id}-bar"), state))
+        .into_any_element()
 }

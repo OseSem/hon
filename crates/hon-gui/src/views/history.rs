@@ -128,17 +128,21 @@ impl RenderOnce for Lines {
         });
         let lines = self.lines;
         let width = self.width;
-        div().size_full().child(
-            list(state, move |i, _, _| {
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(div().w(px(width)).flex_none().child(line(&lines[i])))
-                    .into_any_element()
-            })
-            .size_full(),
-        )
+        div()
+            .relative()
+            .size_full()
+            .child(
+                list(state.clone(), move |i, _, _| {
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(div().w(px(width)).flex_none().child(line(&lines[i])))
+                        .into_any_element()
+                })
+                .size_full(),
+            )
+            .child(ui::scroll::Bar::new("history-bar", state))
     }
 }
 

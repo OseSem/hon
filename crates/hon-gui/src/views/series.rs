@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ListAlignment,
-    ListState, MouseButton, ParentElement, Pixels, Render, RenderOnce, SharedString,
-    StyleRefinement, Styled, Subscription, Window, div, list, point, px, relative,
+    ListState, ParentElement, Render, RenderOnce, SharedString, StyleRefinement, Styled,
+    Subscription, Window, div, list, px, relative,
 };
 use hon::commands::track::Choice as LinkChoice;
 use hon_core::db::{Link, Progress, resume_page};
@@ -110,6 +110,7 @@ fn page_view<W: 'static>(
 struct Stamp<'a> {
     palette: Palette,
     glass: bool,
+    cover_colors: bool,
     tab: u64,
     title: Cow<'a, str>,
     art: Option<Art<'a>>,
@@ -182,6 +183,7 @@ impl<'a> Stamp<'a> {
         Some(Stamp {
             palette: colors(),
             glass: theme::glass(),
+            cover_colors: theme::cover_colors(),
             tab: tab.id,
             title: Cow::Borrowed(&view.series.title),
             art,
@@ -213,6 +215,7 @@ impl<'a> Stamp<'a> {
         Stamp {
             palette: self.palette,
             glass: self.glass,
+            cover_colors: self.cover_colors,
             tab: self.tab,
             title: own(self.title),
             art: self.art.map(|a| Art {
@@ -269,8 +272,8 @@ pub struct Page {
     /// The chapters shown, by index, in order.
     order: Rc<[usize]>,
     list: ListState,
-    /// Where a scrollbar drag started: the pointer's y and the list's offset then.
-    drag: Option<(Pixels, f32)>,
+    /// Keeps the covers and art drawn while gpui reuses the page's last paint.
+    held: ui::image::Held,
     _watch: Subscription,
 }
 
@@ -291,7 +294,7 @@ impl Page {
             stamp,
             order,
             list,
-            drag: None,
+            held: ui::image::Held::new(cx.entity_id()),
             _watch: cx.observe(watched, |page, _, cx| page.sync(cx)),
         }
     }
@@ -320,75 +323,12 @@ impl Page {
         self.stamp = Some(fresh);
         cx.notify();
     }
-
-    fn end_drag(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Page>) {
-        if self.drag.take().is_some() {
-            self.list.scrollbar_drag_ended();
-            cx.notify();
-        }
-    }
-
-    /// A scrollbar for the list, from where it was last laid out.
-    fn scrollbar(&self, window: &mut Window, cx: &mut Context<Page>) -> Option<AnyElement> {
-        let view = f32::from(self.list.viewport_bounds().size.height);
-        if view <= 0.0 {
-            // Not laid out yet: come back once it is, to know the bar's size.
-            window.request_animation_frame();
-            return None;
-        }
-        let max = f32::from(self.list.max_offset_for_scrollbar().y);
-        if max <= 0.5 {
-            return None;
-        }
-        let at = -f32::from(self.list.scroll_px_offset_for_scrollbar().y);
-        let thumb = (view * view / (view + max)).max(24.0).min(view);
-        let top = (at / max).clamp(0.0, 1.0) * (view - thumb);
-        let c = colors();
-        let dragging = self.drag.is_some();
-        let lit = alpha(c.text, 0.4);
-        let rest = if dragging { lit } else { alpha(c.text, 0.16) };
-        let travel = (view - thumb).max(1.0);
-        Some(
-            div()
-                .id("series-bar")
-                .absolute()
-                .top(px(top))
-                .right_0()
-                .w(px(10.))
-                .h(px(thumb))
-                .rounded(px(4.))
-                .bg(rest)
-                .hover(move |s| s.bg(lit))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |page, e: &gpui::MouseDownEvent, _, cx| {
-                        page.drag = Some((e.position.y, at));
-                        page.list.scrollbar_drag_started();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_move(cx.listener(move |page, e: &gpui::MouseMoveEvent, _, cx| {
-                    let Some((y0, from)) = page.drag else { return };
-                    if e.pressed_button != Some(MouseButton::Left) {
-                        page.drag = None;
-                        page.list.scrollbar_drag_ended();
-                        cx.notify();
-                        return;
-                    }
-                    let y = from + f32::from(e.position.y - y0) / travel * max;
-                    page.list
-                        .set_offset_from_scrollbar(point(px(0.), px(-y.clamp(0.0, max))));
-                    cx.notify();
-                }))
-                .into_any_element(),
-        )
-    }
 }
 
 impl Render for Page {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         PAGE_RENDERS.fetch_add(1, Ordering::Relaxed);
+        self.held.redraw();
         let find = self.find.clone();
         let series = self.series;
         let order = self.order.clone();
@@ -398,16 +338,13 @@ impl Render for Page {
                 .unwrap_or_else(|| div().into_any_element())
         })
         .size_full();
-        let bar = self.scrollbar(window, cx);
         div()
             .id("series-page")
             .relative()
             .size_full()
             .overflow_hidden()
-            .on_mouse_up(MouseButton::Left, cx.listener(Page::end_drag))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Page::end_drag))
             .child(items)
-            .children(bar)
+            .child(ui::scroll::Bar::new("series-bar", self.list.clone()))
     }
 }
 

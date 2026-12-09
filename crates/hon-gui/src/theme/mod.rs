@@ -35,6 +35,11 @@ pub fn set(palette: Palette, cover_colors: bool) {
     COVER_COLORS.store(cover_colors, Ordering::Relaxed);
 }
 
+/// Whether series bring their cover's color (`set`'s `cover_colors`).
+pub fn cover_colors() -> bool {
+    COVER_COLORS.load(Ordering::Relaxed)
+}
+
 pub const FONTS: [&[u8]; 7] = [
     include_bytes!("../../assets/fonts/Figtree-Regular.ttf"),
     include_bytes!("../../assets/fonts/Figtree-Medium.ttf"),
