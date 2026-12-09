@@ -74,6 +74,11 @@ pub fn forget_pages() {
     HANDLES.with_borrow_mut(|h| h.retain(|id, _| !id.starts_with("page:")));
 }
 
+/// Whether `id` keeps a place: false before it's first drawn, and for a page forgotten.
+pub fn known(id: &str) -> bool {
+    HANDLES.with_borrow(|h| h.contains_key(id))
+}
+
 /// How far `id` is scrolled: right and down, in points.
 pub fn offset(id: &str) -> (f32, f32) {
     let o = handle(id).offset();
