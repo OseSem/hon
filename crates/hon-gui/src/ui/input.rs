@@ -174,6 +174,9 @@ impl Styled for TextInput {
 pub struct Field {
     focus: FocusHandle,
     content: String,
+    /// The text as the app last had it: what it handed in, or what `on_input` last told it.
+    /// While an IME composes, the field's text runs ahead of it.
+    reported: String,
     placeholder: SharedString,
     secure: bool,
     ink: Ink,
@@ -189,27 +192,16 @@ pub struct Field {
 
 impl RenderOnce for TextInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let field = window.use_keyed_state(ElementId::Name(self.id.clone()), cx, |_, cx| Field {
-            focus: cx.focus_handle(),
-            content: String::new(),
-            placeholder: SharedString::default(),
-            secure: false,
-            ink: theme::field(false, false).1,
-            selected: 0..0,
-            reversed: false,
-            marked: None,
-            selecting: false,
-            last_layout: None,
-            last_bounds: None,
-            on_input: None,
-            on_submit: None,
+        let field = window.use_keyed_state(ElementId::Name(self.id.clone()), cx, |_, cx| {
+            Field::new(cx.focus_handle())
         });
         let focus = field.read(cx).focus.clone();
         let focused = focus.is_focused(window);
         let (rest, ink) = (self.look)(focused, false);
         let (lit, _) = (self.look)(focused, true);
         field.update(cx, |f, _| {
-            if f.content != self.value.as_ref() {
+            if f.reported != self.value.as_ref() {
+                f.reported = self.value.to_string();
                 f.content = self.value.to_string();
                 let end = f.content.len();
                 f.selected = f.selected.start.min(end)..f.selected.end.min(end);
@@ -279,6 +271,25 @@ impl RenderOnce for TextInput {
 }
 
 impl Field {
+    fn new(focus: FocusHandle) -> Field {
+        Field {
+            focus,
+            content: String::new(),
+            reported: String::new(),
+            placeholder: SharedString::default(),
+            secure: false,
+            ink: theme::field(false, false).1,
+            selected: 0..0,
+            reversed: false,
+            marked: None,
+            selecting: false,
+            last_layout: None,
+            last_bounds: None,
+            on_input: None,
+            on_submit: None,
+        }
+    }
+
     fn command(e: &KeyDownEvent) -> bool {
         if cfg!(target_os = "macos") {
             e.keystroke.modifiers.platform
@@ -493,7 +504,11 @@ impl Field {
         if self.content.is_empty() || position.x <= bounds.left() {
             return 0;
         }
-        let shown = line.closest_index_for_x(position.x - bounds.left());
+        self.content_index(line.closest_index_for_x(position.x - bounds.left()))
+    }
+
+    /// Where `shown`, a byte in [`shown`](Self::shown), is in the text.
+    fn content_index(&self, shown: usize) -> usize {
         if !self.secure {
             return shown.min(self.content.len());
         }
@@ -502,6 +517,14 @@ impl Field {
             .char_indices()
             .nth(chars)
             .map_or(self.content.len(), |(i, _)| i)
+    }
+
+    /// Tells the app the text, once it's text and not a composition still going.
+    fn report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reported = self.content.clone();
+        if let Some(on_input) = self.on_input.clone() {
+            on_input(self.content.clone(), window, cx);
+        }
     }
 
     fn replace(
@@ -525,9 +548,7 @@ impl Field {
         self.reversed = false;
         self.marked = None;
         cx.notify();
-        if let Some(on_input) = self.on_input.clone() {
-            on_input(self.content.clone(), window, cx);
-        }
+        self.report(window, cx);
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -594,9 +615,11 @@ impl EntityInputHandler for Field {
         self.marked.as_ref().map(|r| self.range_to_utf16(r))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
-        cx.notify();
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            cx.notify();
+            self.report(window, cx);
+        }
     }
 
     fn replace_text_in_range(
@@ -615,7 +638,7 @@ impl EntityInputHandler for Field {
         range: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let range = range
@@ -638,9 +661,6 @@ impl EntityInputHandler for Field {
             .unwrap_or(range.start + text.len()..range.start + text.len());
         self.reversed = false;
         cx.notify();
-        if let Some(on_input) = self.on_input.clone() {
-            on_input(self.content.clone(), window, cx);
-        }
     }
 
     fn bounds_for_range(
@@ -652,13 +672,15 @@ impl EntityInputHandler for Field {
     ) -> Option<Bounds<Pixels>> {
         let line = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range);
+        // Where the text starts, scrolled left when it's longer than the field.
+        let left = self.last_bounds.map_or(bounds.left(), |b| b.left());
         Some(Bounds::from_corners(
             point(
-                bounds.left() + line.x_for_index(self.shown_index(range.start)),
+                left + line.x_for_index(self.shown_index(range.start)),
                 bounds.top(),
             ),
             point(
-                bounds.left() + line.x_for_index(self.shown_index(range.end)),
+                left + line.x_for_index(self.shown_index(range.end)),
                 bounds.bottom(),
             ),
         ))
@@ -672,8 +694,8 @@ impl EntityInputHandler for Field {
     ) -> Option<usize> {
         let local = self.last_bounds?.localize(&p)?;
         let line = self.last_layout.as_ref()?;
-        let i = line.closest_index_for_x(local.x);
-        Some(self.offset_to_utf16(i.min(self.content.len())))
+        let i = self.content_index(line.closest_index_for_x(local.x));
+        Some(self.offset_to_utf16(i))
     }
 }
 
@@ -825,7 +847,12 @@ impl Element for Line {
             underline: None,
             strikethrough: None,
         };
-        let runs = match f.marked.as_ref().filter(|_| !empty) {
+        let marked = f
+            .marked
+            .as_ref()
+            .filter(|_| !empty)
+            .map(|m| f.shown_index(m.start)..f.shown_index(m.end));
+        let runs = match marked {
             Some(m) => [
                 TextRun {
                     len: m.start,
@@ -1276,5 +1303,84 @@ mod tests {
             b.keys("cmd-right shift-cmd-left a");
             assert_eq!(b.text(), "a");
         }
+    }
+
+    /// An IME's composition stays in the field until it's committed: a search mustn't run
+    /// on half a word. A secure field maps a point to the character under its dot.
+    #[test]
+    fn a_composition_reaches_the_app_once_committed() {
+        use gpui::{Bounds, EntityInputHandler};
+
+        use super::Field;
+
+        let mut b = Bench::new(false);
+        let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+        let field = b.win(|_, cx| {
+            let log = sent.clone();
+            cx.new(|cx| {
+                let mut f = Field::new(cx.focus_handle());
+                f.on_input = Some(Rc::new(move |s, _, _| log.borrow_mut().push(s)));
+                f
+            })
+        });
+        let ime = |b: &mut Bench, f: &dyn Fn(&mut Field, &mut Window, &mut Context<Field>)| {
+            b.win(|window, cx| field.update(cx, |field, cx| f(field, window, cx)));
+        };
+        ime(&mut b, &|f, w, cx| {
+            f.replace_and_mark_text_in_range(None, "k", None, w, cx)
+        });
+        ime(&mut b, &|f, w, cx| {
+            f.replace_and_mark_text_in_range(None, "か", None, w, cx)
+        });
+        assert!(sent.borrow().is_empty(), "nothing sent while composing");
+        ime(&mut b, &|f, w, cx| {
+            f.replace_text_in_range(None, "火", w, cx)
+        });
+        assert_eq!(*sent.borrow(), ["火"], "the committed text was sent");
+        ime(&mut b, &|f, w, cx| {
+            f.replace_and_mark_text_in_range(None, "y", None, w, cx)
+        });
+        ime(&mut b, &|f, w, cx| f.unmark_text(w, cx));
+        assert_eq!(
+            *sent.borrow(),
+            ["火", "火y"],
+            "a composition left as it is counts"
+        );
+
+        // Scrolled 30 px left, the composition's box moves with the text.
+        let shown = Bounds::new(point(px(70.), px(0.)), gpui::size(px(300.), px(20.)));
+        let field_box = Bounds::new(point(px(100.), px(0.)), gpui::size(px(200.), px(20.)));
+        let at = b.win(|window, cx| {
+            field.update(cx, |f, cx| {
+                f.last_bounds = Some(shown);
+                f.last_layout = Some(window.text_system().shape_line(
+                    f.content.clone().into(),
+                    px(14.),
+                    &[gpui::TextRun {
+                        len: f.content.len(),
+                        font: gpui::font("x"),
+                        color: gpui::black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }],
+                    None,
+                ));
+                f.bounds_for_range(0..0, field_box, window, cx)
+            })
+        });
+        assert_eq!(at.map(|b| b.left()), Some(px(70.)));
+
+        b.win(|_, cx| {
+            field.update(cx, |f, _| {
+                f.secure = true;
+                f.content = "aé€".into();
+                let shown = f.shown();
+                let dots = |n: usize| n * '•'.len_utf8();
+                assert_eq!(f.content_index(dots(0)), 0);
+                assert_eq!(f.content_index(dots(2)), 3, "after the é, two bytes");
+                assert_eq!(f.content_index(shown.len()), f.content.len());
+            })
+        });
     }
 }
