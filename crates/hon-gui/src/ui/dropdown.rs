@@ -98,18 +98,26 @@ impl RenderOnce for Dropdown {
             .items_center()
             .justify_between()
             .gap(px(10.))
-            .px(px(12.))
-            .py(px(7.))
+            .px(px(if self.action { 22. } else { 12. }))
+            .py(px(if self.action { 12. } else { 7. }))
             .cursor_pointer()
             .when_some(self.width, |d, w| d.w(px(w)))
             .hover(move |s| lit.on(s))
             .on_click(toggle)
             .child(
-                super::text(label, self.size, theme::BODY)
-                    .text_color(ink)
-                    .whitespace_nowrap(),
+                super::text(
+                    label,
+                    self.size,
+                    if self.action {
+                        theme::BOLD
+                    } else {
+                        theme::BODY
+                    },
+                )
+                .text_color(ink)
+                .whitespace_nowrap(),
             )
-            .child(super::icon('\u{e06d}', 14.).text_color(if self.action {
+            .child(super::icon('\u{e071}', 14.).text_color(if self.action {
                 c.text
             } else {
                 c.muted
