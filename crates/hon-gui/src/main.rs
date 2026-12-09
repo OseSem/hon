@@ -6,7 +6,6 @@
 // the warnings.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod art;
 mod covers;
 mod downloads;
 #[cfg(target_os = "macos")]
@@ -15,23 +14,34 @@ mod instance;
 mod local;
 mod look;
 mod reader;
+mod root;
 mod settings;
 #[cfg(test)]
 mod snapshots;
 mod sources;
 mod strip;
+mod task;
+#[allow(dead_code, reason = "phase B draws the screens that use these")]
 mod theme;
 mod tracking;
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "phase B draws the screens that use these"
+)]
+mod ui;
+#[allow(dead_code, reason = "phase B draws the screens that use these")]
 mod views;
 mod watch;
 mod welcome;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui::AnyElement;
 use hon::commands::Ctx;
 use hon::commands::all_chapters;
 use hon::commands::track::{Choice as LinkChoice, Tracking, note, record, take_in, with_timeout};
@@ -47,19 +57,36 @@ use hon_core::search::{SearchOutcome, SourceSummary, TitleGroup, known, search_a
 use hon_core::sources::Source;
 use hon_core::track::library::{first_status, missing_from_list, take_in_list};
 use hon_core::track::{ANILIST, Listed, Match, local_number};
-use iced::keyboard::{self, Key, key::Named};
-use iced::{Element, Size, Subscription, Task, Theme, mouse, window};
 use tokio::runtime::Handle;
 
 use crate::covers::{Cover, Covers, Trend};
 use crate::reader::{Opening, Reader};
+pub use crate::root::{read_app, send, send_with};
 use crate::settings::{Backdrop, Fit, Magnifier, Mode, OpenTab, Prefs, Sort, View};
+use crate::task::{Task, window};
 use crate::theme::source::{Choice, Loaded, Places, Source as Look};
 use crate::theme::watch::Desktop;
+use crate::ui::Picture;
+use crate::ui::keyboard::{self, Key, Named};
 use crate::welcome::Welcome;
 use crate::welcome::gate::{self, Decision, Evidence};
 
+/// A width and height, in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Size {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Size {
+    pub const fn new(width: f32, height: f32) -> Size {
+        Size { width, height }
+    }
+}
+
 const WINDOW: Size = Size::new(1180.0, 900.0);
+/// The smallest the window goes.
+const MIN_WINDOW: Size = Size::new(940.0, 620.0);
 const SEARCH_INPUT: &str = "search";
 /// How long fetching the whole AniList list may take.
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -70,7 +97,7 @@ const CHECKS_AT_ONCE: usize = 4;
 /// New chapters the Updates screen lists.
 const UPDATES_SHOWN: usize = 200;
 
-fn main() -> iced::Result {
+fn main() {
     abort_on_panic();
     std::thread::spawn(reader::kept::sweep);
     let launch = Launch::parse(std::env::args().skip(1));
@@ -84,7 +111,7 @@ fn main() -> iced::Result {
         && let Some(dir) = &data
         && instance::hand_over(dir, &launch)
     {
-        return Ok(());
+        return;
     }
     let _listening = data.as_deref().filter(|_| one_window).and_then(|dir| {
         instance::listen(dir)
@@ -100,55 +127,41 @@ fn main() -> iced::Result {
         start().map_err(|e| format!("{e:#}"))
     };
     let latest = started.as_ref().ok().map(|s| s.latest.clone());
-    let boot = Cell::new(Some((started, launch)));
     let handle = rt.handle().clone();
-    let result = iced::application(
-        move || {
-            let (started, launch) = boot.take().expect("booted once");
-            App::boot(started, launch, handle.clone())
-        },
-        App::update,
-        App::view,
-    )
-    .title("hon")
-    .window(window_settings())
-    .default_font(theme::BODY)
-    .theme(App::theme)
-    .style(|_, _| iced::theme::Style {
-        // See-through where glass shows; the window always is on macOS, so glass can be
-        // turned on and off while hon runs.
-        background_color: if theme::glass() {
-            iced::Color::TRANSPARENT
-        } else {
-            theme::colors().bg
-        },
-        text_color: theme::colors().text,
-    })
-    .subscription(App::subscription);
-    let result = theme::FONTS
-        .into_iter()
-        .fold(result, |app, font| app.font(font))
-        .run();
+    gpui_platform::application().run(move |cx: &mut gpui::App| {
+        if let Err(e) = theme::load_fonts(cx) {
+            eprintln!("warning: hon's fonts didn't load: {e:#}");
+        }
+        let (app, boot) = App::boot(started, launch, handle);
+        let opening = cx.open_window(window_options(cx), move |window, cx| {
+            window.set_window_title("hon");
+            gpui::AppContext::new(cx, |cx| root::Root::new(app, boot, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            if let Err(e) = opening.await {
+                eprintln!("error: hon's window didn't open: {e:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        cx.activate(true);
+    });
     if let Some(latest) = latest {
         let ctx = latest.borrow().clone();
         rt.block_on(ctx.finish_tracking());
     }
-    result
 }
 
 /// Puts Liquid Glass (or the older frosted view) behind the window's see-through parts, or
 /// takes it out, and matches the window's own light or dark look to the palette.
 fn glass(on: bool, light: bool) -> Task<Message> {
     #[cfg(target_os = "macos")]
-    return window::oldest()
-        .and_then(move |id| {
-            window::run(id, move |w| {
-                if let Err(e) = glass::apply(w, on, light) {
-                    eprintln!("warning: no glass: {e}");
-                }
-            })
-        })
-        .discard();
+    return window::run(move |w, _| {
+        if let Err(e) = glass::apply(&*w, on, light) {
+            eprintln!("warning: no glass: {e}");
+        }
+    });
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (on, light);
@@ -157,25 +170,31 @@ fn glass(on: bool, light: bool) -> Task<Message> {
 }
 
 /// The window: content runs under a hidden title bar on macOS, as media apps do.
-fn window_settings() -> window::Settings {
-    window::Settings {
-        size: WINDOW,
-        min_size: Some(Size::new(940.0, 620.0)),
-        #[cfg(target_os = "macos")]
-        platform_specific: window::settings::PlatformSpecific {
-            title_hidden: true,
-            titlebar_transparent: true,
-            fullsize_content_view: true,
+fn window_options(cx: &gpui::App) -> gpui::WindowOptions {
+    let size = gpui::size(gpui::px(WINDOW.width), gpui::px(WINDOW.height));
+    gpui::WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+            None, size, cx,
+        ))),
+        window_min_size: Some(gpui::size(
+            gpui::px(MIN_WINDOW.width),
+            gpui::px(MIN_WINDOW.height),
+        )),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("hon".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(gpui::point(gpui::px(12.), gpui::px(12.))),
+        }),
+        // See-through on macOS, so glass can be turned on and off while hon runs.
+        window_background: if cfg!(target_os = "macos") {
+            gpui::WindowBackgroundAppearance::Transparent
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
         },
         // Matches the desktop entry's name and StartupWMClass, so docks group the window
         // with it.
-        #[cfg(target_os = "linux")]
-        platform_specific: window::settings::PlatformSpecific {
-            application_id: "hon-gui".into(),
-            ..Default::default()
-        },
-        transparent: cfg!(target_os = "macos"),
-        ..window::Settings::default()
+        app_id: Some("hon-gui".into()),
+        ..Default::default()
     }
 }
 
@@ -469,7 +488,6 @@ pub enum Message {
     Sources(sources::Msg),
     Key(keyboard::Event),
     Resized(Size),
-    WindowOpened(window::Id),
     Scale(f32),
     Dismiss,
     /// A series in the library folders, by its folder or file.
@@ -499,7 +517,7 @@ pub enum Message {
     /// Asks again which AniList entry a series is, to change it.
     ChangeLink(i64),
     /// A match's poster: series id, entry id, and the image when it came.
-    Poster(i64, i64, Option<iced::widget::image::Handle>),
+    Poster(i64, i64, Option<Picture>),
     /// The AniList list, to take into the library.
     Listed(Result<Vec<Listed>, String>),
     /// How many library series went on the AniList list.
@@ -921,6 +939,42 @@ pub fn cover_key(title: &str) -> String {
 
 impl App {
     fn boot(started: Result<Started, String>, launch: Launch, rt: Handle) -> (App, Task<Message>) {
+        let mut app = App::assemble(started, &launch, rt);
+        if app.welcome.is_some()
+            && let (Some(page), Ok(ctx)) = (&mut app.sources_page, &app.ctx)
+        {
+            page.refresh(&ctx.db);
+        }
+        app.desktop = theme::watch::desktop_now();
+        let mut tasks = vec![
+            app.apply_theme(),
+            app.refresh_library(),
+            app.load_trending(),
+            app.rescan(),
+        ];
+        if let Ok(ctx) = app.ctx.clone() {
+            tasks.push(app.restore_tabs(&ctx));
+        }
+        if let Ok(ctx) = app.ctx.clone() {
+            tasks.push(app.sync_list(&ctx));
+        }
+        if let Ok(ctx) = app.ctx.clone() {
+            tasks.push(app.launch(&ctx, launch));
+        }
+        if app.welcome.is_none() && app.check_due() {
+            tasks.push(app.update(Message::CheckUpdates));
+        }
+        (app, Task::batch(tasks))
+    }
+
+    /// An app with nothing in it, that has done nothing: to hold a place.
+    #[cfg(test)]
+    fn empty(rt: Handle) -> App {
+        App::assemble(Err(String::new()), &Launch::default(), rt)
+    }
+
+    /// The app's state from what `start` found, before anything runs.
+    fn assemble(started: Result<Started, String>, launch: &Launch, rt: Handle) -> App {
         let (ctx, latest, sources, page, covers, store, paths, config, local) = match started {
             Ok(s) => (
                 Ok(s.ctx),
@@ -952,7 +1006,7 @@ impl App {
         let decision = gate::decide(evidence, settings::WELCOME);
         let welcome = (decision == Decision::Welcome)
             .then(|| Welcome::at(welcome::Step::from_index(prefs.welcome_step)));
-        let mut app = App {
+        App {
             rt,
             ctx,
             latest,
@@ -1006,36 +1060,7 @@ impl App {
             updates: Vec::new(),
             checking: None,
             unseen: 0,
-        };
-        if app.welcome.is_some()
-            && let (Some(page), Ok(ctx)) = (&mut app.sources_page, &app.ctx)
-        {
-            page.refresh(&ctx.db);
         }
-        app.desktop = theme::watch::desktop_now();
-        let mut tasks = vec![
-            app.apply_theme(),
-            app.refresh_library(),
-            app.load_trending(),
-            app.rescan(),
-        ];
-        if let Ok(ctx) = app.ctx.clone() {
-            tasks.push(app.restore_tabs(&ctx));
-        }
-        if let Ok(ctx) = app.ctx.clone() {
-            tasks.push(app.sync_list(&ctx));
-        }
-        if let Ok(ctx) = app.ctx.clone() {
-            tasks.push(app.launch(&ctx, launch));
-        }
-        if app.welcome.is_none() && app.check_due() {
-            tasks.push(app.update(Message::CheckUpdates));
-        }
-        (app, Task::batch(tasks))
-    }
-
-    fn theme(&self) -> Theme {
-        theme::theme()
     }
 
     /// Whether the look in use is the desktop's light or dark mode and accent.
@@ -1089,52 +1114,13 @@ impl App {
         }
     }
 
-    fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![
-            keyboard::listen().map(Message::Key),
-            window::resize_events().map(|(_, size)| Message::Resized(size)),
-        ];
-        if let Some(tab) = self.tab()
-            && tab.reader.as_ref().is_some_and(Reader::autoscrolling)
-        {
-            subs.push(
-                window::frames()
-                    .with(tab.id)
-                    .map(|(id, at)| Message::Reader(id, reader::Msg::Frame(at))),
-            );
-        }
-        if let Some(local) = &self.local {
-            subs.push(Subscription::run_with(local.roots(), watch::changes).map(Message::Watch));
-        }
-        subs.push(Subscription::run(instance::launches).map(Message::Launched));
-        // Always, so the desktop's card shows its accent even when it isn't the look in use.
-        subs.push(Subscription::run(theme::watch::desktop).map(Message::Desktop));
-        if let Some(places) = &self.places
-            && !self.prefs.theme.watches(places).is_empty()
-        {
-            subs.push(
-                Subscription::run_with(
-                    (self.prefs.theme.clone(), places.clone()),
-                    theme::watch::changes,
-                )
-                .map(Message::ThemeRead),
-            );
-        }
-        subs.push(iced::event::listen_with(|event, _, id| match event {
-            iced::Event::Window(window::Event::FileDropped(path)) => {
-                Some(Message::OpenPath(path, None))
-            }
-            iced::Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(id)),
-            iced::Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => {
-                Some(Message::MouseBack)
-            }
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => {
-                Some(Message::Forward)
-            }
-            _ => None,
-        }));
-        Subscription::batch(subs)
+    /// The tab whose reader scrolls by itself, which wants a tick each frame.
+    fn autoscrolling(&self) -> Option<u64> {
+        let tab = self.tab()?;
+        tab.reader
+            .as_ref()
+            .is_some_and(Reader::autoscrolling)
+            .then_some(tab.id)
     }
 
     fn window_size(&self) -> (f32, f32) {
@@ -1506,7 +1492,7 @@ impl App {
                 self.leave();
                 self.screen = screen;
                 match screen {
-                    Screen::Discover => iced::widget::operation::focus(SEARCH_INPUT),
+                    Screen::Discover => task::widget::focus(SEARCH_INPUT),
                     Screen::Sources => {
                         if let Some(page) = &mut self.sources_page {
                             page.refresh(&ctx.db);
@@ -1653,7 +1639,7 @@ impl App {
                 if let Some(reader) = self.tab_mut().and_then(|t| t.reader.as_mut()) {
                     reader.set_fullscreen(false);
                 }
-                window::latest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
+                window::set_mode(window::Mode::Windowed)
             }
             Message::ReaderEscape(_) => {
                 self.close_reader(&ctx);
@@ -1787,7 +1773,7 @@ impl App {
             Message::OpenEntry { id, read } => self.open_by_id(&ctx, id, read, None),
             Message::OpenPath(path, page) => self.open_path(&ctx, &path, page),
             Message::Launched(launch) => {
-                let focus = window::latest().and_then(window::gain_focus);
+                let focus = window::gain_focus();
                 Task::batch([focus, self.launch(&ctx, launch)])
             }
             Message::Known(id, read, group) => {
@@ -1901,7 +1887,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Drag => window::latest().and_then(window::drag),
+            Message::Drag => window::drag(),
             Message::PickSource(views::SourceChoice(id)) => {
                 if let Some(tab) = self.tab_mut() {
                     tab.series.set_source(id);
@@ -2056,7 +2042,7 @@ impl App {
                 if !full {
                     return Task::none();
                 }
-                window::latest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
+                window::set_mode(window::Mode::Windowed)
             }
             Message::Reader(_, reader::Msg::Drag) => self.update(Message::Drag),
             Message::Reader(id, msg) => {
@@ -2102,12 +2088,9 @@ impl App {
                             .map(move |m| Message::Reader(id, m)),
                     )
                 });
-                let mode = window::latest()
-                    .and_then(window::mode)
-                    .map(Message::WindowMode);
+                let mode = window::mode().map(Message::WindowMode);
                 Task::batch(tasks.chain([mode]).collect::<Vec<_>>())
             }
-            Message::WindowOpened(id) => window::scale_factor(id).map(Message::Scale),
             Message::Scale(scale) => {
                 self.scale = scale;
                 let tasks = self.tabs.iter_mut().filter_map(|tab| {
@@ -3258,9 +3241,7 @@ impl App {
             if tab.reader.is_some() {
                 // Full screen however it was entered (F, the window's button, the window
                 // manager) is left first; the next Esc closes the reader.
-                return window::latest()
-                    .and_then(window::mode)
-                    .map(Message::ReaderEscape);
+                return window::mode().map(Message::ReaderEscape);
             }
         }
         if let Some(i) = self.active {
@@ -3502,13 +3483,16 @@ impl App {
         }
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, shell: &views::shell::Shell) -> AnyElement {
+        use gpui::prelude::FluentBuilder;
+        use gpui::{IntoElement, ParentElement, Styled, div};
+        use views::shell::{help, with_notes};
         let ctx = match &self.ctx {
             Ok(ctx) => ctx,
             Err(e) => return views::failed_to_start(e),
         };
         if let Some(w) = &self.welcome {
-            return views::with_notes(welcome::view(self, w), &self.notes);
+            return with_notes(welcome::view(self, w), &self.notes);
         }
         let reading = self.tab().and_then(|t| Some((t.id, t.reader.as_ref()?)));
         let opening = self
@@ -3517,9 +3501,13 @@ impl App {
         let screen = if let Some(tab) = opening {
             views::opening(self, tab)
         } else if let Some((id, reader)) = reading {
-            let view = reader.view().map(move |m| Message::Reader(id, m));
+            let view = reader.view(id);
             if theme::glass() {
-                iced::widget::container(view).style(theme::page).into()
+                theme::page()
+                    .on(div())
+                    .size_full()
+                    .child(view)
+                    .into_any_element()
             } else {
                 view
             }
@@ -3540,24 +3528,24 @@ impl App {
                     Screen::Downloads => views::downloads(self),
                     Screen::Discover => views::discover(self),
                     Screen::Sources => match &self.sources_page {
-                        Some(page) => views::scroll_page(page.view().map(Message::Sources)),
+                        Some(page) => views::common::scroll_page("page:sources", page.view()),
                         None => views::no_sources(),
                     },
                     Screen::Settings => views::settings(self, ctx),
                 }
             };
-            views::shell(self, main)
+            shell.frame(main)
         };
         // While tabs are open, the screen stays the column's second child with the strip
-        // hidden too: hiding the reader's bars hides the strip, and a reader that moved in
-        // the widget tree would lose its scroll position.
+        // hidden too, as it did under iced.
         let screen = if self.prefs.tabs && self.tabs.iter().any(Tab::reading) {
-            let strip = if self.tab_strip_shown() {
-                views::tab_strip(self)
-            } else {
-                iced::widget::space().into()
-            };
-            iced::widget::column![strip, screen].into()
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .when(self.tab_strip_shown(), |d| d.child(shell.strip()))
+                .child(div().flex_1().min_h_0().w_full().child(screen))
+                .into_any_element()
         } else {
             screen
         };
@@ -3568,12 +3556,8 @@ impl App {
             Some((picking, view)) => views::link_popup(screen, picking, view),
             None => screen,
         };
-        let screen = if self.help {
-            views::help(screen)
-        } else {
-            screen
-        };
-        views::with_notes(screen, &self.notes)
+        let screen = if self.help { help(screen) } else { screen };
+        with_notes(screen, &self.notes)
     }
 
     /// Tabs are on and open, and no reader wants the whole window.
@@ -3850,14 +3834,7 @@ mod tests {
     fn press(key: Named) -> keyboard::Event {
         keyboard::Event::KeyPressed {
             key: Key::Named(key),
-            modified_key: Key::Named(key),
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
             modifiers: keyboard::Modifiers::default(),
-            text: None,
-            repeat: false,
         }
     }
 

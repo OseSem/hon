@@ -5,12 +5,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::theme::Color;
+use crate::ui::Picture;
 use anyhow::Context;
 use hon_core::local::LocalSeries;
 use hon_core::model::normalize_title;
 use hon_core::search::TitleGroup;
-use iced::Color;
-use iced::widget::image;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -22,7 +22,7 @@ const AT_ONCE: usize = 3;
 const VERSION: u64 = 3;
 /// The version before, whose art files had no image extension: renamed, not fetched again.
 const UNNAMED: u64 = 2;
-/// The extensions art is kept under. iced reads a file as what its name says it is.
+/// The extensions art is kept under. A file is decoded as what its name says it is.
 const EXTENSIONS: [&str; 4] = ["jpg", "png", "webp", "gif"];
 /// The widest a cover is drawn, on a screen with two pixels to the point.
 const COVER_SIZE: (u32, u32) = (480, 720);
@@ -65,11 +65,11 @@ const NAMES: &str = "fragment m on Media { id title { english romaji native } sy
 /// covers aren't in memory, only the ones on screen are.
 #[derive(Debug, Clone, Default)]
 pub struct Cover {
-    pub image: Option<image::Handle>,
+    pub image: Option<Picture>,
     /// Wide key art, when AniList has it and the series' header asked for it.
-    pub banner: Option<image::Handle>,
+    pub banner: Option<Picture>,
     /// The cover shrunk and blurred, to stretch behind a header that has no banner.
-    pub backdrop: Option<image::Handle>,
+    pub backdrop: Option<Picture>,
     pub color: Option<Color>,
     pub info: Info,
     /// The art is the series folder's own cover file, which AniList's never replaces.
@@ -89,8 +89,8 @@ impl Cover {
 /// What goes behind a series' header: its banner, else its cover blurred.
 #[derive(Debug, Clone, Default)]
 pub struct Header {
-    pub banner: Option<image::Handle>,
-    pub backdrop: Option<image::Handle>,
+    pub banner: Option<Picture>,
+    pub backdrop: Option<Picture>,
 }
 
 /// A trending manga: its title and the key its cover is cached under.
@@ -182,7 +182,7 @@ impl Covers {
             None => None,
         };
         if let Some(file) = art {
-            cover.image = Some(image::Handle::from_path(&file));
+            cover.image = Some(Picture::from_path(&file));
             cover.file = Some(file);
             cover.own = series.cover.is_some();
         }
@@ -242,7 +242,7 @@ impl Covers {
         };
         if let Some(file) = banner {
             return Header {
-                banner: Some(image::Handle::from_path(file)),
+                banner: Some(Picture::from_path(file)),
                 backdrop: None,
             };
         }
@@ -317,9 +317,9 @@ impl Covers {
     }
 
     /// A poster at `url`, as AniList's search links it.
-    pub async fn poster(&self, url: &str) -> Option<image::Handle> {
+    pub async fn poster(&self, url: &str) -> Option<Picture> {
         let _turn = self.gate.acquire().await.ok()?;
-        self.download(url).await.ok().map(image::Handle::from_bytes)
+        self.download(url).await.ok().map(Picture::from_bytes)
     }
 
     async fn download(&self, url: &str) -> anyhow::Result<Vec<u8>> {
@@ -428,12 +428,12 @@ fn write_jpeg(path: &Path, img: &::image::DynamicImage) -> Option<()> {
 }
 
 /// A small, soft version of the cover: drawn large, it reads as the cover's colors only.
-fn backdrop(bytes: &[u8]) -> Option<image::Handle> {
+fn backdrop(bytes: &[u8]) -> Option<Picture> {
     let img = ::image::load_from_memory(bytes).ok()?;
     let small = img.resize_exact(36, 52, ::image::imageops::FilterType::Triangle);
     let soft = ::image::imageops::blur(&small.into_rgba8(), 2.4);
     let (w, h) = soft.dimensions();
-    Some(image::Handle::from_rgba(w, h, soft.into_raw()))
+    Some(Picture::from_rgba(w, h, soft.into_raw()))
 }
 
 /// `base` with `suffix` after a dot. A key's file name has no dots of its own.
@@ -524,7 +524,7 @@ fn cached(base: &Path) -> Option<Cover> {
     let info: Info = serde_json::from_value(meta).ok()?;
     let file = find(base, None);
     Some(Cover {
-        image: file.as_ref().map(image::Handle::from_path),
+        image: file.as_ref().map(Picture::from_path),
         banner: None,
         backdrop: None,
         color: info.color.as_deref().and_then(parse_hex),
@@ -625,7 +625,7 @@ mod tests {
         let cover = cached(&base).unwrap();
         assert_eq!(
             cover.image,
-            Some(image::Handle::from_path(dir.path().join("x.png")))
+            Some(Picture::from_path(dir.path().join("x.png")))
         );
         assert_eq!(cover.color, Some(Color::from_rgb8(0x10, 0x20, 0x30)));
         assert_eq!(cover.info, info);

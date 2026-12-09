@@ -21,15 +21,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::task::widget::{self as operation, AbsoluteOffset};
+use crate::task::{Task, window};
+use crate::theme::Color;
+use crate::ui::Picture;
 use futures::{SinkExt, StreamExt};
 use hon::commands::Ctx;
 use hon_core::db::Series;
 use hon_core::model::{ChapterRef, PageRef, SourceId};
 use hon_core::sources::Source;
-use iced::widget::image;
-use iced::widget::operation::{self, AbsoluteOffset};
-use iced::widget::scrollable;
-use iced::{Color, Point, Task, window};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
@@ -83,17 +83,18 @@ pub enum Kept {
     Memory(Arc<Vec<u8>>),
 }
 /// A decoded page, its size in pixels, and the look and widest size it was decoded for.
-type Decoded = (image::Handle, (u32, u32), Look, u32);
+type Decoded = (Picture, (u32, u32), Look, u32);
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Listed(u64, Result<Arc<Vec<PageRef>>, String>),
     Fetched(u64, usize, Result<Fetched, String>),
     Decoded(u64, usize, Result<Decoded, String>),
-    Thumb(u64, usize, Result<image::Handle, String>),
+    Thumb(u64, usize, Result<Picture, String>),
     /// Jumps to a page.
     Seek(u16),
-    Scrolled(scrollable::Viewport),
+    /// Where the strip is scrolled to: its top, in points.
+    Scrolled(f32),
     /// Opens a chapter at its first page.
     Chapter(usize),
     /// Opens a chapter at its last page, for reading backwards into it.
@@ -104,7 +105,7 @@ pub enum Msg {
     /// Turns this many pages forward (back when negative) in page mode.
     Turn(i32),
     /// Where the pointer is over the pages.
-    Pointer(Point),
+    Pointer(gpui::Point<f32>),
     Click,
     DoubleClick,
     Set(Setting),
@@ -186,6 +187,7 @@ impl std::fmt::Display for ChapterChoice {
 enum Load {
     Listing,
     Ready,
+    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     Failed(String),
 }
 
@@ -195,12 +197,12 @@ struct Slot {
     fetched: bool,
     /// Its bytes, kept only for a page that isn't read from a file.
     bytes: Option<Kept>,
-    image: Option<image::Handle>,
+    image: Option<Picture>,
     /// The decoded image's look and the widest it was decoded for.
     shown: Option<(Look, u32)>,
     decoding: bool,
     error: Option<String>,
-    thumb: Option<image::Handle>,
+    thumb: Option<Picture>,
     thumbing: bool,
 }
 
@@ -219,7 +221,7 @@ struct Section {
     /// Where downloaded pages are kept, deleted with the section.
     kept: Option<kept::ChapterDir>,
     /// Dropping it stops the running fetch.
-    _fetch: Option<iced::task::Handle>,
+    _fetch: Option<crate::task::AbortOnDrop>,
 }
 
 impl Section {
@@ -440,6 +442,7 @@ pub struct Reader {
     source: Arc<dyn Source>,
     /// The source's chapters, ascending.
     chapters: Vec<ChapterRef>,
+    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     choices: Vec<ChapterChoice>,
     /// The chapter being read.
     sec: Section,
@@ -471,7 +474,7 @@ pub struct Reader {
     rotation: u8,
     fullscreen: bool,
     transition: Option<Edge>,
-    pointer: Option<Point>,
+    pointer: Option<gpui::Point<f32>>,
     /// When auto-scroll last moved the strip, while it runs.
     autoscroll: Option<Instant>,
     /// Shown again, so the strip is drawn anew: the first offset it reports may be its own
@@ -952,7 +955,7 @@ impl Reader {
                 tasks.push(self.decode_window(rt));
                 (Task::batch(tasks), note)
             }
-            Msg::Scrolled(viewport) => self.scrolled(viewport.absolute_offset().y, ctx, rt),
+            Msg::Scrolled(y) => self.scrolled(y, ctx, rt),
             Msg::Turn(by) => self.turn(by, ctx, rt),
             Msg::Chapter(index) => self.go_to_chapter(index, 0, ctx, rt),
             Msg::ChapterFromEnd(index) => self.go_to_chapter(index, u32::MAX, ctx, rt),
@@ -1000,10 +1003,7 @@ impl Reader {
                 } else {
                     window::Mode::Windowed
                 };
-                (
-                    window::latest().and_then(move |id| window::set_mode(id, mode)),
-                    None,
-                )
+                (window::set_mode(mode), None)
             }
             Msg::TogglePanel => {
                 self.panel = !self.panel;
@@ -1047,7 +1047,7 @@ impl Reader {
                 (self.scroll_by(dy), None)
             }
             Msg::Retry => (self.list(self.sec.index, rt), None),
-            Msg::Drag => (window::latest().and_then(window::drag), None),
+            Msg::Drag => (window::drag(), None),
             // The app closes the reader.
             Msg::Close => (Task::none(), None),
         }
@@ -1548,6 +1548,7 @@ impl Reader {
     }
 
     /// Whether a page of a chapter, by its index, is bookmarked.
+    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     fn bookmarked(&self, index: usize, page: usize) -> bool {
         let chapter = self.chapters[index].number.to_string();
         self.bookmarks
@@ -1598,7 +1599,7 @@ fn decode(bytes: &[u8], max_width: u32, look: Look) -> anyhow::Result<Decoded> {
     let rgba = look::render(bytes, max_width, look)?;
     let (w, h) = rgba.dimensions();
     Ok((
-        image::Handle::from_rgba(w, h, rgba.into_raw()),
+        Picture::from_rgba(w, h, rgba.into_raw()),
         (w, h),
         look,
         max_width,
@@ -1781,7 +1782,7 @@ mod tests {
     /// Hands the reader a decoded first page of the chapter being read.
     fn decode_first(r: &mut Reader, ctx: &Ctx, rt: &tokio::runtime::Runtime) {
         let g = r.sec.generation;
-        let handle = image::Handle::from_rgba(1, 1, vec![0; 4]);
+        let handle = Picture::from_rgba(1, 1, vec![0; 4]);
         let decoded = (handle, (800, 1000), r.look(), r.decode_width());
         let _ = r.update(Msg::Decoded(g, 0, Ok(decoded)), ctx, rt.handle());
     }

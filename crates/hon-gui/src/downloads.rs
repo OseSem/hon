@@ -4,10 +4,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::task::Task;
 use hon_core::download::{Format, chapter_path, fetch_pages, write_chapter};
 use hon_core::model::{ChapterNo, ChapterRef};
 use hon_core::sources::Source;
-use iced::Task;
 use tokio::runtime::Handle;
 
 /// A chapter to download into its series' folder.

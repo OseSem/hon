@@ -7,14 +7,14 @@
 
 use std::path::PathBuf;
 
+use gpui::{AnyElement, IntoElement};
 use hon_core::db::Db;
 use hon_core::plugins::runtime::display_text;
 use hon_core::plugins::store::{RepoInfo, SourceRow, Status, Store, UpdateReport};
-use iced::widget::{Column, Row, button, column, container, row, space, text, text_input};
-use iced::{Alignment, Background, Border, Element, Length, Padding, Task, Theme};
 use tokio::runtime::Handle;
 
-use crate::theme::{self, colors, icon};
+use crate::task::Task;
+use crate::views::common::placeholder;
 
 const REPO_INPUT: &str = "repo-location";
 
@@ -95,11 +95,13 @@ impl Op {
 }
 
 /// A source as the list shows it: the row that speaks for it, and every repo's row for it.
+#[allow(dead_code, reason = "phase B draws the screens that use these")]
 struct Listed<'a> {
     row: &'a SourceRow,
     offers: Vec<&'a SourceRow>,
 }
 
+#[allow(dead_code, reason = "phase B draws the screens that use these")]
 impl Listed<'_> {
     /// More than one repo offers it and none of them is installed, so installing asks which.
     fn asks(&self) -> bool {
@@ -190,7 +192,7 @@ impl Page {
             Msg::AddRepo => {
                 let location = self.location.trim().to_string();
                 if location.is_empty() {
-                    return (iced::widget::operation::focus(REPO_INPUT), false);
+                    return (crate::task::widget::focus(REPO_INPUT), false);
                 }
                 let key = Some(self.key.trim().to_string()).filter(|k| !k.is_empty());
                 let op = Op::Add {
@@ -341,6 +343,7 @@ impl Page {
 
     /// The sources the tab and the search leave, one each however many repos offer it. The
     /// search matches the name, id, repo or language, ignoring case.
+    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     fn shown(&self) -> Vec<Listed<'_>> {
         let query = self.search.trim().to_lowercase();
         let matches = |r: &SourceRow| {
@@ -377,512 +380,28 @@ impl Page {
         out
     }
 
+    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     fn idle(&self) -> bool {
         self.busy.is_none()
     }
 
-    pub fn view(&self) -> Element<'_, Msg> {
-        let updates = self
-            .rows
-            .iter()
-            .filter(|r| r.status == Status::UpdateAvailable)
-            .count();
-        let check = button(
-            row![
-                icon(icon::REFRESH, 15.0),
-                text(if self.busy == Some(Busy::Updating) {
-                    "Checking…"
-                } else {
-                    "Check for updates"
-                })
-                .font(theme::BOLD)
-                .size(14)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .on_press_maybe((self.idle() && !self.repos.is_empty()).then_some(Msg::UpdateAll))
-        .padding([10, 20])
-        .style(theme::secondary);
-        let header = row![
-            column![
-                text("Sources").font(theme::BLACK).size(38),
-                text(
-                    "Sources come from repos other people maintain. hon ships none: add a \
-                     repo, then install the sources you want from it."
-                )
-                .size(14)
-                .color(colors().muted),
-            ]
-            .spacing(6)
-            .width(Length::Fill),
-            check,
-        ]
-        .spacing(24)
-        .align_y(Alignment::End);
-
-        let mut page = column![header].spacing(18).max_width(920);
-        if let Some(status) = self.status() {
-            page = page.push(status);
-        }
-        page = page.push(self.repos_section());
-        page = page.push(self.sources_section(updates));
-        page.into()
-    }
-
-    fn status(&self) -> Option<Element<'_, Msg>> {
-        let (glyph, color, message) = match (&self.error, &self.notice) {
-            (Some(e), _) => (icon::ALERT, colors().danger, e.as_str()),
-            (None, Some(n)) => (icon::CIRCLE_CHECK, colors().accent, n.as_str()),
-            (None, None) => return None,
-        };
-        Some(
-            container(
-                row![
-                    icon(glyph, 16.0).color(color),
-                    text(message).size(13).width(Length::Fill)
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .padding([12, 16])
-            .width(Length::Fill)
-            .style(theme::fill(theme::alpha(color, 0.1), 10.0))
-            .into(),
-        )
-    }
-
+    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     pub fn repo_count(&self) -> usize {
         self.repos.len()
     }
 
+    /// The sources screen. Its messages go out as `Message::Sources(msg)`.
+    ///
+    /// Phase B ports this screen; until then it shows its name. The iced version is in git
+    /// (`crates/hon-gui/src/sources.rs` on main).
+    pub fn view(&self) -> AnyElement {
+        placeholder("Sources").into_any_element()
+    }
+
     /// Adding a repo, with what came of it and the repos added: for the welcome.
-    pub fn add_form(&self) -> Element<'_, Msg> {
-        let mut col = column![self.repo_form()].spacing(14);
-        if let Some(status) = self.status() {
-            col = col.push(status);
-        }
-        let mut list = Column::new().spacing(2);
-        for repo in &self.repos {
-            list = list.push(self.repo_row(repo));
-        }
-        col.push(list).into()
-    }
-
-    fn repos_section(&self) -> Element<'_, Msg> {
-        let form = self.repo_form();
-        let mut list = Column::new().spacing(2);
-        for repo in &self.repos {
-            list = list.push(self.repo_row(repo));
-        }
-        let mut body = column![form].spacing(16);
-        if self.repos.is_empty() {
-            body = body.push(text("No repos yet.").size(13).color(colors().muted));
-        } else {
-            body = body.push(list);
-        }
-        section("Repos", body.into())
-    }
-
-    fn repo_form(&self) -> Element<'_, Msg> {
-        let input = text_input(
-            "Repo address: an https URL, a folder, or a git URL",
-            &self.location,
-        )
-        .id(REPO_INPUT)
-        .on_input(Msg::Location)
-        .on_submit(Msg::AddRepo)
-        .icon(text_input::Icon {
-            font: theme::ICONS,
-            code_point: if self.git { icon::GIT } else { icon::GLOBE },
-            size: Some(15.0.into()),
-            spacing: 10.0,
-            side: text_input::Side::Left,
-        })
-        .padding([10, 16])
-        .size(14)
-        .style(theme::search);
-        let adding = self.busy == Some(Busy::Adding);
-        let add = button(
-            row![
-                icon(icon::PLUS, 15.0),
-                text(if adding { "Adding…" } else { "Add repo" })
-                    .font(theme::BOLD)
-                    .size(14)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .on_press_maybe((self.idle() && !self.location.trim().is_empty()).then_some(Msg::AddRepo))
-        .padding([10, 20])
-        .style(theme::primary);
-        let key = text_input("Signing key, only for a repo without key.pub", &self.key)
-            .on_input(Msg::Key)
-            .on_submit(Msg::AddRepo)
-            .icon(text_input::Icon {
-                font: theme::ICONS,
-                code_point: icon::KEY,
-                size: Some(14.0.into()),
-                spacing: 10.0,
-                side: text_input::Side::Left,
-            })
-            .padding([8, 16])
-            .size(13)
-            .style(theme::search);
-        let fetch = segmented(vec![
-            seg("Download", !self.git, Msg::Git(false)),
-            seg("git clone", self.git, Msg::Git(true)),
-        ]);
-        let form = column![
-            row![input, add].spacing(10).align_y(Alignment::Center),
-            row![key, fetch,].spacing(10).align_y(Alignment::Center),
-            text(
-                "hon pins the repo's signing key when you add it, and only installs files \
-                 that key signed. Use git clone for a private repo your git can reach."
-            )
-            .size(12)
-            .color(colors().faint),
-        ]
-        .spacing(10);
-        form.into()
-    }
-
-    fn repo_row<'a>(&'a self, repo: &'a RepoInfo) -> Element<'a, Msg> {
-        let glyph = if repo.location.starts_with("git:") {
-            icon::GIT
-        } else if repo.location.starts_with("https://") {
-            icon::GLOBE
-        } else {
-            icon::FOLDER
-        };
-        let offered = self.rows.iter().filter(|r| r.repo == repo.name).count();
-        let installed = self
-            .rows
-            .iter()
-            .filter(|r| r.repo == repo.name && r.installed.is_some())
-            .count();
-        let count = match (offered, installed) {
-            (1, 0) => "1 source".to_string(),
-            (n, 0) => format!("{n} sources"),
-            (n, i) => format!("{i} of {n} installed"),
-        };
-        let actions: Element<'a, Msg> = if self.confirm.as_deref() == Some(&repo.location) {
-            let warning = match installed {
-                0 => "Remove this repo?".to_string(),
-                1 => "Remove it and its installed source?".to_string(),
-                n => format!("Remove it and its {n} installed sources?"),
-            };
-            row![
-                text(warning).size(13).color(colors().muted),
-                button(text("Cancel").font(theme::SEMI).size(13))
-                    .on_press(Msg::CancelRemove)
-                    .padding([6, 12])
-                    .style(theme::ghost),
-                button(text("Remove").font(theme::BOLD).size(13))
-                    .on_press(Msg::RemoveRepo(repo.location.clone()))
-                    .padding([6, 14])
-                    .style(danger),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            row![
-                text(count).size(12).color(colors().faint),
-                button(icon(icon::TRASH, 15.0))
-                    .on_press_maybe(
-                        self.idle()
-                            .then(|| Msg::AskRemoveRepo(repo.location.clone()))
-                    )
-                    .padding(8)
-                    .style(theme::round_icon(false)),
-            ]
-            .spacing(14)
-            .align_y(Alignment::Center)
-            .into()
-        };
-        container(
-            row![
-                tile(glyph, colors().muted),
-                column![
-                    text(&repo.name).font(theme::SEMI).size(15),
-                    container(
-                        text(&repo.location)
-                            .size(12)
-                            .color(colors().faint)
-                            .wrapping(text::Wrapping::None)
-                    )
-                    .width(Length::Fill)
-                    .clip(true),
-                ]
-                .spacing(3)
-                .width(Length::Fill),
-                actions,
-            ]
-            .spacing(14)
-            .align_y(Alignment::Center),
-        )
-        .padding([10, 0])
-        .clip(true)
-        .into()
-    }
-
-    fn sources_section(&self, updates: usize) -> Element<'_, Msg> {
-        let installed = self.rows.iter().filter(|r| r.installed.is_some()).count();
-        let tabs = row![
-            tab("All".to_string(), self.filter == Filter::All, Filter::All),
-            tab(
-                format!("Installed {installed}"),
-                self.filter == Filter::Installed,
-                Filter::Installed
-            ),
-            tab(
-                format!("Updates {updates}"),
-                self.filter == Filter::Updates,
-                Filter::Updates
-            ),
-            space().width(Length::Fill),
-            text("NSFW").size(12).color(colors().muted),
-            segmented(vec![
-                seg("Hide", !self.nsfw, Msg::Nsfw(false)),
-                seg("Show", self.nsfw, Msg::Nsfw(true)),
-            ]),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let search = text_input("Search sources", &self.search)
-            .on_input(Msg::Search)
-            .icon(text_input::Icon {
-                font: theme::ICONS,
-                code_point: icon::SEARCH,
-                size: Some(15.0.into()),
-                spacing: 10.0,
-                side: text_input::Side::Left,
-            })
-            .size(14)
-            .style(theme::search);
-        let search = theme::clearable(search, !self.search.is_empty(), Msg::Search(String::new()));
-
-        let shown = self.shown();
-        let mut list = Column::new().spacing(2);
-        for l in &shown {
-            list = list.push(self.source_row(l));
-        }
-        let query = self.search.trim();
-        let body: Element<'_, Msg> = if shown.is_empty() {
-            let note = match (self.repos.is_empty(), self.filter) {
-                (true, _) => "Add a repo above to see the sources it offers.".to_string(),
-                _ if !query.is_empty() => format!("No sources match \u{201c}{query}\u{201d}."),
-                (false, Filter::All) => "Your repos offer no sources.".to_string(),
-                (false, Filter::Installed) => "Nothing installed yet.".to_string(),
-                (false, Filter::Updates) => "Everything is up to date.".to_string(),
-            };
-            text(note).size(13).color(colors().muted).into()
-        } else {
-            list.into()
-        };
-        let mut col = Column::new().spacing(14);
-        if !self.rows.is_empty() {
-            col = col.push(search);
-        }
-        section("Sources", col.push(tabs).push(body).into())
-    }
-
-    fn source_row<'a>(&'a self, listed: &Listed<'a>) -> Element<'a, Msg> {
-        let r = listed.row;
-        let working = self.busy.as_ref() == Some(&Busy::Source(r.id.clone()));
-        let version = match (r.installed, r.available) {
-            (Some(i), Some(a)) if i != a => format!("v{i} → v{a}"),
-            (Some(v), _) | (None, Some(v)) => format!("v{v}"),
-            (None, None) => String::new(),
-        };
-        let action = |label: &'a str, msg: Msg, primary: bool| -> Element<'a, Msg> {
-            button(text(label).font(theme::BOLD).size(13))
-                .on_press_maybe(self.idle().then_some(msg))
-                .padding([7, 16])
-                .style(if primary {
-                    theme::primary
-                } else {
-                    theme::secondary
-                })
-                .into()
-        };
-        let remove = || -> Element<'a, Msg> {
-            button(icon(icon::TRASH, 15.0))
-                .on_press_maybe(self.idle().then(|| Msg::Remove(r.id.clone())))
-                .padding(8)
-                .style(theme::round_icon(false))
-                .into()
-        };
-        let note =
-            |s: &'a str| -> Element<'a, Msg> { text(s).size(12).color(colors().faint).into() };
-        let controls: Vec<Element<'a, Msg>> = if working {
-            vec![note(if r.installed.is_some() {
-                "Updating…"
-            } else {
-                "Installing…"
-            })]
-        } else {
-            match r.status {
-                Status::Available if listed.asks() => {
-                    vec![action("Install", Msg::ChooseRepo(r.id.clone()), true)]
-                }
-                Status::Available => vec![action(
-                    "Install",
-                    Msg::Install(r.id.clone(), r.repo_location.clone()),
-                    true,
-                )],
-                Status::UpdateAvailable => vec![
-                    action("Update", Msg::UpdateSource(r.id.clone()), true),
-                    remove(),
-                ],
-                Status::Installed => vec![note("Installed"), remove()],
-                Status::RemovedFromRepo => vec![note("Gone from its repo"), remove()],
-                Status::NeedsNewerHon => vec![note("Needs a newer hon")],
-                Status::LanguageNotSupported => vec![note("Language not supported yet")],
-            }
-        };
-        let (glyph, tint) = match r.status {
-            Status::Installed => (icon::PUZZLE, colors().accent),
-            Status::UpdateAvailable => (icon::DOWNLOADED, colors().accent),
-            Status::RemovedFromRepo => (icon::ALERT, colors().danger),
-            _ => (icon::PUZZLE, colors().faint),
-        };
-        let mut facts = Row::new().spacing(8).align_y(Alignment::Center);
-        let repo = if listed.asks() {
-            format!("In {} repos", listed.offers.len())
-        } else {
-            r.repo.clone()
-        };
-        facts = facts.push(text(repo).size(12).color(colors().faint));
-        facts = facts.push(text("·").size(12).color(colors().faint));
-        facts = facts.push(
-            text(r.lang.to_uppercase())
-                .font(theme::BOLD)
-                .size(11)
-                .color(colors().muted),
-        );
-        if !version.is_empty() {
-            facts = facts.push(text("·").size(12).color(colors().faint));
-            facts = facts.push(text(version).size(12).color(colors().faint));
-        }
-        let line = row![
-            tile(glyph, tint),
-            column![text(&r.name).font(theme::SEMI).size(15), facts]
-                .spacing(3)
-                .width(Length::Fill),
-            Row::with_children(controls)
-                .spacing(10)
-                .align_y(Alignment::Center),
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center);
-        let mut body = column![line].spacing(12);
-        if self.choosing.as_deref() == Some(&r.id) && !working {
-            body = body.push(self.repo_choice(listed));
-        }
-        container(body).padding([8, 0]).into()
-    }
-
-    /// The repos offering a source, to install it from one of them.
-    fn repo_choice<'a>(&'a self, listed: &Listed<'a>) -> Element<'a, Msg> {
-        let mut options = Row::new().spacing(8).align_y(Alignment::Center);
-        for offer in &listed.offers {
-            let version = offer
-                .available
-                .map(|v| format!(" · v{v}"))
-                .unwrap_or_default();
-            let usable = offer.status == Status::Available;
-            let label = if usable {
-                format!("{}{version}", offer.repo)
-            } else {
-                format!("{}{version} · {}", offer.repo, offer.status)
-            };
-            options = options.push(
-                button(text(label).font(theme::SEMI).size(13))
-                    .on_press_maybe(
-                        usable.then(|| Msg::Install(offer.id.clone(), offer.repo_location.clone())),
-                    )
-                    .padding([7, 14])
-                    .style(theme::secondary),
-            );
-        }
-        options = options.push(
-            button(text("Cancel").font(theme::SEMI).size(13))
-                .on_press(Msg::CancelChoose)
-                .padding([7, 12])
-                .style(theme::ghost),
-        );
-        container(
-            column![
-                text("Install from which repo?")
-                    .size(13)
-                    .color(colors().muted),
-                options.wrap(),
-            ]
-            .spacing(10),
-        )
-        .padding(Padding {
-            left: 54.0,
-            ..Padding::ZERO
-        })
-        .into()
-    }
-}
-
-fn section<'a>(title: &'a str, body: Element<'a, Msg>) -> Element<'a, Msg> {
-    container(column![text(title).font(theme::HEAVY).size(20), body].spacing(14))
-        .padding([22, 26])
-        .width(Length::Fill)
-        .style(theme::fill(theme::colors().surface, 14.0))
-        .into()
-}
-
-/// An icon in a rounded square, the way a row starts.
-fn tile<'a>(glyph: char, tint: iced::Color) -> Element<'a, Msg> {
-    container(icon(glyph, 18.0).color(tint))
-        .center_x(40)
-        .center_y(40)
-        .style(theme::fill(theme::alpha(colors().text, 0.06), 10.0))
-        .into()
-}
-
-fn tab<'a>(label: String, on: bool, filter: Filter) -> Element<'a, Msg> {
-    button(text(label).font(theme::SEMI).size(13))
-        .on_press(Msg::Filter(filter))
-        .padding([6, 14])
-        .style(theme::tab(on))
-        .into()
-}
-
-fn segmented<'a>(segments: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
-    container(Row::with_children(segments).spacing(2))
-        .padding(3)
-        .style(theme::segments)
-        .into()
-}
-
-fn seg<'a>(label: &'a str, on: bool, msg: Msg) -> Element<'a, Msg> {
-    button(text(label).font(theme::SEMI).size(12))
-        .on_press(msg)
-        .padding([6, 12])
-        .style(theme::segment(on))
-        .into()
-}
-
-/// A destructive confirmation: a red pill.
-fn danger(_: &Theme, status: button::Status) -> button::Style {
-    let a = match status {
-        button::Status::Hovered => 0.9,
-        button::Status::Pressed => 0.75,
-        _ => 1.0,
-    };
-    button::Style {
-        background: Some(Background::Color(theme::alpha(colors().danger, a))),
-        text_color: theme::colors().bg,
-        border: Border::default().rounded(100.0),
-        ..button::Style::default()
+    #[allow(dead_code, reason = "phase B draws the screens that use these")]
+    pub fn add_form(&self) -> AnyElement {
+        placeholder("Add a repo").into_any_element()
     }
 }
 
@@ -1197,15 +716,13 @@ fn picker_snapshot() {
         row("weebcentral", "WeebCentral", "hon-sources", None),
     ];
     p.choosing = Some("mangadex".into());
-    let settings = iced::Settings {
-        fonts: crate::theme::FONTS.iter().map(|f| (*f).into()).collect(),
-        default_font: crate::theme::BODY,
-        ..iced::Settings::default()
-    };
-    let view = container(p.view()).padding(24);
-    let mut ui = iced_test::Simulator::with_size(settings, iced::Size::new(960.0, 1000.0), view);
-    let snapshot = ui.snapshot(&crate::theme::theme()).unwrap();
-    snapshot
-        .matches_image(out.join("sources-picker.png"))
-        .unwrap();
+    let shot = crate::snapshots::render(960.0, 1000.0, move || {
+        use gpui::{ParentElement, Styled};
+        gpui::div()
+            .p(gpui::px(24.))
+            .size_full()
+            .child(p.view())
+            .into_any_element()
+    });
+    shot.save(out.join("sources-picker.png")).unwrap();
 }
