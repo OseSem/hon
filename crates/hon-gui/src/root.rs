@@ -369,10 +369,22 @@ impl Root {
     }
 
     fn key(&mut self, event: keyboard::Event, window: &mut Window, cx: &mut Context<Root>) {
-        if ui::input::typing(window) {
+        if ui::input::typing(window) && !past_typing(&event) {
             return;
         }
         self.steps(vec![Step::Message(Message::Key(event))], window, cx);
+    }
+}
+
+/// Whether a key a text field left alone still goes to the app, as iced's fields let it:
+/// ⌘ (Ctrl) shortcuts as ⌘W and ⌘1-9, Ctrl+Tab, and every release.
+fn past_typing(event: &keyboard::Event) -> bool {
+    match event {
+        keyboard::Event::KeyReleased { .. } => true,
+        keyboard::Event::KeyPressed { key, modifiers } => {
+            modifiers.command()
+                || (modifiers.control() && key.as_ref() == Key::Named(keyboard::Named::Tab))
+        }
     }
 }
 
@@ -435,5 +447,46 @@ impl Render for Root {
             })
             .child(screen);
         crate::chrome::frame(root.into_any_element(), window)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::past_typing;
+    use crate::ui::keyboard::{Event, Key, Modifiers, Named};
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::KeyPressed { key, modifiers }
+    }
+
+    #[test]
+    fn shortcuts_get_past_a_text_field() {
+        let command = Modifiers {
+            platform: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Modifiers::default()
+        };
+        let control = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let char = |c: &str| Key::Character(c.to_string());
+        assert!(past_typing(&press(char("w"), command)), "⌘W closes the tab");
+        assert!(past_typing(&press(char("2"), command)), "⌘2 shows a tab");
+        assert!(past_typing(&press(Key::Named(Named::Tab), control)));
+        assert!(past_typing(&Event::KeyReleased {
+            key: char("g"),
+            modifiers: Modifiers::default(),
+        }));
+        assert!(!past_typing(&press(char("j"), Modifiers::default())));
+        assert!(!past_typing(&press(char("?"), Modifiers::SHIFT)));
+        assert!(!past_typing(&press(
+            Key::Named(Named::Escape),
+            Modifiers::default()
+        )));
+        assert!(!past_typing(&press(
+            Key::Named(Named::Tab),
+            Modifiers::default()
+        )));
     }
 }
