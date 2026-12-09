@@ -59,6 +59,7 @@ pub struct Loaded {
 /// A look to offer, with how it reads now: its palette for the swatches, or why it can't be
 /// read.
 #[derive(Debug, Clone)]
+#[allow(dead_code, reason = "phase B draws the screens that use these")]
 pub struct Choice {
     pub source: Source,
     pub read: Result<Loaded, String>,
