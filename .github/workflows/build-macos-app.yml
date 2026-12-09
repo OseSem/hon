@@ -20,6 +20,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Install the Metal shader compiler
+        # gpui compiles its shaders at build time; Xcode 26 ships the compiler separately.
+        run: xcrun --sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
       - name: Build hon-gui
         run: |
           cargo build --locked --profile dist -p hon-gui --target aarch64-apple-darwin
