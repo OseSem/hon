@@ -123,7 +123,9 @@ impl Root {
         root.watch_window(window, cx);
         root.start_always();
         let scale = crate::task::window::scale_factor().map(Message::Scale);
-        let mut steps = Vec::new();
+        // The window may not be the size asked for: a small screen or a tiling window
+        // manager decides, and gpui reports only later changes.
+        let mut steps = vec![Step::Message(resized(window))];
         for task in [boot, scale] {
             let (now, later) = task.into_parts();
             steps.extend(now);
@@ -190,9 +192,7 @@ impl Root {
         cx.observe_window_appearance(window, |_, window, _| window.refresh())
             .detach();
         cx.observe_window_bounds(window, |root, window, cx| {
-            let s = window.viewport_size();
-            let message = Message::Resized(Size::new(f32::from(s.width), f32::from(s.height)));
-            root.steps(vec![Step::Message(message)], window, cx);
+            root.steps(vec![Step::Message(resized(window))], window, cx);
         })
         .detach();
         let mut scale = window.scale_factor();
@@ -374,6 +374,11 @@ impl Root {
         }
         self.steps(vec![Step::Message(Message::Key(event))], window, cx);
     }
+}
+
+fn resized(window: &Window) -> Message {
+    let s = window.viewport_size();
+    Message::Resized(Size::new(f32::from(s.width), f32::from(s.height)))
 }
 
 /// Whether a key a text field left alone still goes to the app, as iced's fields let it:
