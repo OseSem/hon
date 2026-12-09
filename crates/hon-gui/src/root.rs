@@ -181,6 +181,9 @@ impl Root {
     }
 
     fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        // Wayland settles on who draws the frame after the window opens.
+        cx.observe_window_appearance(window, |_, window, _| window.refresh())
+            .detach();
         cx.observe_window_bounds(window, |root, window, cx| {
             let s = window.viewport_size();
             let message = Message::Resized(Size::new(f32::from(s.width), f32::from(s.height)));
@@ -369,7 +372,7 @@ impl Root {
 }
 
 impl Render for Root {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         ui::image::next_frame();
         let c = theme::colors();
         let background = if theme::glass() && !self.opaque {
@@ -389,7 +392,7 @@ impl Render for Root {
         };
         let down = on_key.clone();
         let up = on_key;
-        ui::text::font_of(div(), theme::BODY)
+        let root = ui::text::font_of(div(), theme::BODY)
             .id("root")
             .track_focus(&self.focus)
             .size_full()
@@ -424,6 +427,7 @@ impl Render for Root {
                     send(Message::OpenPath(path.clone(), None))(window, cx);
                 }
             })
-            .child(screen)
+            .child(screen);
+        crate::chrome::frame(root.into_any_element(), window)
     }
 }
