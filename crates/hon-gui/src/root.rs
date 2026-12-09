@@ -432,27 +432,47 @@ impl Render for Root {
                 };
                 up(event)(window, cx);
             })
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Back),
-                |_, window, cx| send(Message::MouseBack)(window, cx),
-            )
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Forward),
-                |_, window, cx| send(Message::Forward)(window, cx),
-            )
-            .on_drop(|paths: &ExternalPaths, window, cx| {
-                for path in paths.paths() {
-                    send(Message::OpenPath(path.clone(), None))(window, cx);
-                }
-            })
-            .child(screen);
+            .child(screen)
+            .child(window_wide(
+                send(Message::MouseBack),
+                send(Message::Forward),
+                Rc::new(|path, window, cx| send(Message::OpenPath(path, None))(window, cx)),
+            ));
         crate::chrome::frame(root.into_any_element(), window)
     }
 }
 
+/// Listens for the mouse's back and forward buttons and for dropped files over the whole
+/// window, as iced's global listeners did. It's laid over everything else and blocks
+/// nothing, so a scrim that keeps the pointer from what's under it (the help, the AniList
+/// picker) doesn't keep these from it.
+fn window_wide(
+    back: Handler,
+    forward: Handler,
+    dropped: ui::ValueHandler<PathBuf>,
+) -> impl IntoElement {
+    div()
+        .id("window-wide")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Navigate(NavigationDirection::Back),
+            move |_, window, cx| back(window, cx),
+        )
+        .on_mouse_down(
+            MouseButton::Navigate(NavigationDirection::Forward),
+            move |_, window, cx| forward(window, cx),
+        )
+        .on_drop(move |paths: &ExternalPaths, window, cx| {
+            for path in paths.paths() {
+                dropped(path.clone(), window, cx);
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::past_typing;
+    use super::{past_typing, window_wide};
     use crate::ui::keyboard::{Event, Key, Modifiers, Named};
 
     fn press(key: Key, modifiers: Modifiers) -> Event {
@@ -488,5 +508,84 @@ mod tests {
             Key::Named(Named::Tab),
             Modifiers::default()
         )));
+    }
+
+    /// The back button and a dropped file still reach the app under a scrim that blocks the
+    /// pointer, as the help overlay's does.
+    #[test]
+    fn the_back_button_and_drops_work_under_a_scrim() {
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        use gpui::{
+            AppContext, Context, ExternalPaths, FileDropEvent, HeadlessAppContext,
+            InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent,
+            NavigationDirection, ParentElement, PlatformInput, Render, Styled, Window, div, point,
+            px,
+        };
+
+        #[derive(Default)]
+        struct Got {
+            back: usize,
+            forward: usize,
+            dropped: Vec<PathBuf>,
+        }
+        struct Probe(Rc<RefCell<Got>>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (b, f, d) = (self.0.clone(), self.0.clone(), self.0.clone());
+                div()
+                    .size_full()
+                    .child(div().id("scrim").absolute().inset_0().occlude())
+                    .child(window_wide(
+                        Rc::new(move |_, _| b.borrow_mut().back += 1),
+                        Rc::new(move |_, _| f.borrow_mut().forward += 1),
+                        Rc::new(move |p, _, _| d.borrow_mut().dropped.push(p)),
+                    ))
+            }
+        }
+
+        let got = Rc::new(RefCell::new(Got::default()));
+        let text = Arc::new(gpui::NoopTextSystem::new());
+        let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+        let probe = Probe(got.clone());
+        let window = cx
+            .open_window(gpui::size(px(400.), px(300.)), |_, cx| cx.new(|_| probe))
+            .unwrap();
+        cx.run_until_parked();
+        let position = point(px(200.), px(150.));
+        let mut send = |input: PlatformInput| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(input, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        // A move first, so the window knows where the pointer is.
+        send(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        }));
+        for direction in [NavigationDirection::Back, NavigationDirection::Forward] {
+            send(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Navigate(direction),
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }));
+        }
+        let path = PathBuf::from("/tmp/chapter.cbz");
+        send(PlatformInput::FileDrop(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths(vec![path.clone()].into()),
+        }));
+        send(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+        let got = got.borrow();
+        assert_eq!((got.back, got.forward), (1, 1));
+        assert_eq!(got.dropped, [path]);
     }
 }
