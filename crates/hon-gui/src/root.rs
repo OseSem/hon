@@ -11,7 +11,8 @@
 //!   from the root element's listeners.
 //!
 //! After each batch the root syncs the shell's cached parts ([`Shell::sync`]), restarts any
-//! subscription whose key changed, frees textures of pictures gone, and redraws.
+//! subscription whose key changed, and redraws. Each frame it draws starts by letting go of
+//! decoded pictures over budget ([`ui::image::next_frame`]).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -313,9 +314,6 @@ impl Root {
                 }
             });
         }
-        if ui::image::trim(window, cx) {
-            window.refresh();
-        }
         cx.notify();
     }
 
@@ -369,8 +367,8 @@ impl Root {
 }
 
 impl Render for Root {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        ui::image::next_frame();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ui::image::next_frame(window, cx);
         let c = theme::colors();
         let background = if theme::glass() && !self.opaque {
             Color::TRANSPARENT

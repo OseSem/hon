@@ -359,6 +359,8 @@ pub struct BodyProps {
 /// The covers or rows of a shelf: a cached entity.
 pub struct Body {
     props: BodyProps,
+    /// Keeps the covers on screen while gpui reuses the body's last paint.
+    held: ui::image::Held,
 }
 
 /// The body in the page's element state, made again when its props change.
@@ -379,7 +381,10 @@ impl RenderOnce for Slot {
             .clone()
             .filter(|body| body.read(cx).props == self.props);
         let body = current.unwrap_or_else(|| {
-            let body = cx.new(|_| Body { props: self.props });
+            let body = cx.new(|cx| Body {
+                props: self.props,
+                held: ui::image::Held::new(cx.entity_id()),
+            });
             kept.update(cx, |k, _| k.0 = Some(body.clone()));
             body
         });
@@ -390,6 +395,7 @@ impl RenderOnce for Slot {
 impl Render for Body {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         BODY_RENDERS.fetch_add(1, Ordering::Relaxed);
+        self.held.redraw();
         let p = &self.props;
         let items = p.items.clone();
         let width = p.width;

@@ -271,6 +271,8 @@ pub struct Page {
     list: ListState,
     /// Where a scrollbar drag started: the pointer's y and the list's offset then.
     drag: Option<(Pixels, f32)>,
+    /// Keeps the covers and art drawn while gpui reuses the page's last paint.
+    held: ui::image::Held,
     _watch: Subscription,
 }
 
@@ -292,6 +294,7 @@ impl Page {
             order,
             list,
             drag: None,
+            held: ui::image::Held::new(cx.entity_id()),
             _watch: cx.observe(watched, |page, _, cx| page.sync(cx)),
         }
     }
@@ -389,6 +392,7 @@ impl Page {
 impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         PAGE_RENDERS.fetch_add(1, Ordering::Relaxed);
+        self.held.redraw();
         let find = self.find.clone();
         let series = self.series;
         let order = self.order.clone();

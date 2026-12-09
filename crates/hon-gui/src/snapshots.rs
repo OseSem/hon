@@ -310,6 +310,160 @@ fn scrolling_leaves_the_shell_cached() {
     assert_eq!(topbar, before.1, "the top bar had nothing new");
 }
 
+/// Wheeling through 200 covers keeps the decoded ones off screen within the budget, as it
+/// goes rather than at the next message; covers gone have their textures dropped; and the
+/// covers a cached view shows stay, though gpui draws that view from its last paint.
+#[test]
+fn scrolling_covers_keeps_to_the_budget() {
+    use crate::ui::image::{BUDGET, Held, kept};
+    use crate::ui::{Picture, picture};
+    use gpui::{Entity, ParentElement, StyleRefinement, Styled, div, point};
+    use std::rc::Rc;
+
+    const MIB: usize = 1 << 20;
+
+    /// A cached part showing two covers, never notified: as the tab strip over a page.
+    struct Strip {
+        covers: Vec<Picture>,
+        held: Held,
+    }
+    impl Render for Strip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.held.redraw();
+            div()
+                .flex()
+                .children(self.covers.iter().map(|c| picture(c).w(px(60.)).h(px(80.))))
+        }
+    }
+    /// The window's root, which counts frames as Root does, over a list of covers.
+    struct Shelf {
+        strip: Entity<Strip>,
+        covers: Rc<Vec<Picture>>,
+    }
+    impl Render for Shelf {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            crate::ui::image::next_frame(window, cx);
+            let covers = self.covers.clone();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    self.strip
+                        .clone()
+                        .cached(StyleRefinement::default().w_full().h(px(80.))),
+                )
+                .child(
+                    crate::ui::rows("page:covers", covers.len(), move |i, _, _| {
+                        picture(&covers[i])
+                            .w(px(100.))
+                            .h(px(100.))
+                            .into_any_element()
+                    })
+                    .flex_1()
+                    .w_full(),
+                )
+        }
+    }
+
+    let _turn = one_at_a_time();
+    crate::ui::image::decode_now(true);
+    // A 512 × 512 cover is 1 MiB decoded.
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(512, 512)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let cover = || Picture::from_bytes(png.clone());
+    let covers: Rc<Vec<Picture>> = Rc::new((0..200).map(|_| cover()).collect());
+    let strip = vec![cover(), cover()];
+
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let window = {
+        let (covers, strip) = (covers.clone(), strip.clone());
+        cx.open_window(gpui::size(px(400.), px(900.)), move |_, cx| {
+            cx.new(|cx| Shelf {
+                strip: cx.new(|cx| Strip {
+                    covers: strip,
+                    held: Held::new(cx.entity_id()),
+                }),
+                covers,
+            })
+        })
+        .unwrap()
+    };
+    cx.run_until_parked();
+
+    let mut seen = std::collections::HashMap::new();
+    let mut most = 0;
+    for _ in 0..90 {
+        window
+            .update(&mut cx, |_, window, cx| {
+                let wheel = gpui::ScrollEvent {
+                    position: point(px(200.), px(500.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-250.))),
+                    ..Default::default()
+                };
+                window.dispatch_event(gpui::PlatformInput::Scroll(wheel), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        for (i, c) in covers.iter().enumerate() {
+            if let (_, _, Some(image)) = kept(c) {
+                seen.insert(i, image.id);
+            }
+        }
+        let (total, idle, _) = kept(&covers[0]);
+        assert!(idle <= BUDGET, "{} MiB off screen", idle / MIB);
+        most = most.max(total);
+        for c in &strip {
+            assert!(kept(c).2.is_some(), "a cover the strip shows went");
+        }
+    }
+    assert!(
+        crate::ui::scroll::offset("page:covers").1 > 19_000.0,
+        "the list scrolled to its end"
+    );
+    assert_eq!(seen.len(), covers.len(), "every cover was drawn");
+    // The budget, the covers on screen and those of the last two frames.
+    assert!(
+        most <= BUDGET + 40 * MIB,
+        "{} MiB decoded at most",
+        most / MIB
+    );
+
+    let gone: Vec<_> = seen
+        .iter()
+        .filter(|(i, _)| kept(&covers[**i]).2.is_none())
+        .map(|(_, id)| *id)
+        .collect();
+    assert!(gone.len() > 100, "only {} covers went", gone.len());
+    window
+        .update(&mut cx, |_, window, _| {
+            for id in &gone {
+                assert!(
+                    !window.has_image_frame_atlas_entry(*id, 0),
+                    "a cover that went kept its texture"
+                );
+            }
+            for c in &strip {
+                let id = kept(c).2.unwrap().id;
+                assert!(
+                    window.has_image_frame_atlas_entry(id, 0),
+                    "the strip's covers are drawn"
+                );
+            }
+            let last = kept(&covers[199])
+                .2
+                .expect("the last cover is on screen")
+                .id;
+            assert!(window.has_image_frame_atlas_entry(last, 0));
+        })
+        .unwrap();
+    crate::ui::image::decode_now(false);
+}
+
 #[test]
 #[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
 fn snapshots() {
