@@ -153,6 +153,8 @@ impl RenderOnce for Dropdown {
                         .mt(px(4.))
                         .p(px(4.))
                         .min_w(px(160.))
+                        .max_h(px(420.))
+                        .overflow_y_scroll()
                         .text_color(c.text)
                         .occlude()
                         .on_mouse_down_out(move |_, _, cx| {

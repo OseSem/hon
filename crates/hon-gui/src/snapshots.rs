@@ -211,12 +211,13 @@ impl Harness {
         self.send(Message::Reader(id, crate::reader::Msg::Scrolled(y)));
     }
 
-    /// Draws the screen afresh, as after it was away: the strip, new, says it's at the top.
-    pub fn redraw(&mut self) {
-        self.scroll_reader(0.0);
-    }
+    /// Draws the screen afresh, as after it was away. The strip keeps its scroll position
+    /// by id while it's away, so being drawn again says nothing to the app: unlike iced's,
+    /// there's no message to hand on.
+    pub fn redraw(&mut self) {}
 
-    /// The reader's strip as it is now: scrolled where the reader has it.
+    /// The reader's strip as it is now: scrolled where the reader has it, which the view
+    /// puts it at itself.
     pub fn shot_reader(&mut self, name: &str) {
         self.shot(name);
     }
