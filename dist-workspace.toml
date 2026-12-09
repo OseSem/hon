@@ -32,6 +32,9 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+# Build only the packages a target ships. hon-gui doesn't ship for musl, and gpui's
+# fontconfig binding can't cross-compile there.
+precise-builds = true
 
 # Newest GitHub-hosted images (dist 0.32 still defaults to retired macOS 14).
 [dist.github-custom-runners]
