@@ -26,11 +26,6 @@ pub fn font_of<E: Styled>(e: E, font: Font) -> E {
     e.font_family(font.family).font_weight(font.weight)
 }
 
-/// Text that keeps to `lines` lines, cutting the rest with an ellipsis.
-pub fn clamp(s: impl Into<SharedString>, size: f32, font: Font, lines: usize) -> Div {
-    text(s, size, font).line_clamp(lines).text_ellipsis()
-}
-
 /// The line height iced used, which hon's spacing was set by.
 pub fn line_height() -> gpui::DefiniteLength {
     relative(1.3)

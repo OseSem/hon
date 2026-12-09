@@ -21,16 +21,9 @@ mod snapshots;
 mod sources;
 mod strip;
 mod task;
-#[allow(dead_code, reason = "phase B draws the screens that use these")]
 mod theme;
 mod tracking;
-#[allow(
-    dead_code,
-    unused_imports,
-    reason = "phase B draws the screens that use these"
-)]
 mod ui;
-#[allow(dead_code, reason = "phase B draws the screens that use these")]
 mod views;
 mod watch;
 mod welcome;

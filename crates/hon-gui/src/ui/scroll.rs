@@ -137,12 +137,6 @@ impl Scrollable {
         self
     }
 
-    /// The scrollbar's width; 0 hides it.
-    pub fn bar(mut self, width: f32) -> Self {
-        self.bar = width;
-        self
-    }
-
     pub fn on_scroll(mut self, handler: ValueHandler<f32>) -> Self {
         self.on_scroll = Some(handler);
         self

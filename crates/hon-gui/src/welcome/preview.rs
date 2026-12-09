@@ -16,7 +16,6 @@ const COVERS: [(Color, &str, u32); 4] = [
     (Color::from_rgb(0.6, 0.35, 0.8), "Night Market", 5),
 ];
 
-#[allow(dead_code, reason = "phase B draws the screens that use these")]
 pub fn preview() -> AnyElement {
     let c = colors();
     let mut nav = column(2.);

@@ -387,7 +387,6 @@ impl Page {
         self.busy.is_none()
     }
 
-    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     pub fn repo_count(&self) -> usize {
         self.repos.len()
     }
@@ -471,7 +470,6 @@ impl Page {
     }
 
     /// Adding a repo, with what came of it and the repos added: for the welcome.
-    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     pub fn add_form(&self) -> AnyElement {
         column(14.)
             .w_full()

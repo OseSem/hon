@@ -11,8 +11,8 @@
 //! ```
 
 use gpui::{
-    Div, ElementId, InteractiveElement, MouseButton, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, div,
+    Div, ElementId, InteractiveElement, MouseButton, Stateful, StatefulInteractiveElement, Styled,
+    div,
 };
 
 use super::{Handler, Look, Status};
@@ -40,16 +40,4 @@ pub fn on_middle_click(e: Stateful<Div>, handler: Handler) -> Stateful<Div> {
     e.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
         handler(window, cx)
     })
-}
-
-/// A button that's only its content, as an icon in a bar.
-pub fn bare(
-    id: impl Into<ElementId>,
-    child: impl gpui::IntoElement,
-    on_press: Handler,
-) -> Stateful<Div> {
-    super::claim_press(div().id(id))
-        .cursor_pointer()
-        .child(child)
-        .on_click(move |_, window, cx| on_press(window, cx))
 }

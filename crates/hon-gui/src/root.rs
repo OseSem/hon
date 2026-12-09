@@ -26,7 +26,7 @@ use futures::stream::BoxStream;
 use gpui::{
     AnyElement, Context, ExternalPaths, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     KeyUpEvent, MouseButton, NavigationDirection, ParentElement, Render, Styled, WeakEntity,
-    Window, div, px, size,
+    Window, div, px,
 };
 use tokio::runtime::Handle;
 
@@ -138,6 +138,7 @@ impl Root {
     /// go nowhere.
     #[cfg(test)]
     pub fn still(app: App, cx: &mut Context<Root>) -> Root {
+        ROOT.set(Some(cx.entity().downgrade()));
         Root {
             shell: Shell::new(&app, cx),
             rt: app.rt.clone(),
@@ -340,18 +341,6 @@ impl Root {
                 Done::Nothing
             }
             Op::ScaleFactor => Done::Scale(window.scale_factor()),
-            Op::Close => {
-                window.remove_window();
-                Done::Nothing
-            }
-            Op::Resize(w, h) => {
-                window.resize(size(px(w), px(h)));
-                Done::Nothing
-            }
-            Op::Title(title) => {
-                window.set_window_title(&title);
-                Done::Nothing
-            }
             Op::Focus(id) => {
                 ui::input::focus(&id, window, cx);
                 Done::Nothing

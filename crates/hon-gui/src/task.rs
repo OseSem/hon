@@ -49,9 +49,6 @@ pub enum Op {
     GainFocus,
     /// Reports [`Done::Scale`].
     ScaleFactor,
-    Close,
-    Resize(f32, f32),
-    Title(String),
     Focus(String),
     ScrollTo(String, widget::AbsoluteOffset),
     ScrollBy(String, widget::AbsoluteOffset),
@@ -67,9 +64,6 @@ impl std::fmt::Debug for Op {
             Op::Drag => write!(f, "Drag"),
             Op::GainFocus => write!(f, "GainFocus"),
             Op::ScaleFactor => write!(f, "ScaleFactor"),
-            Op::Close => write!(f, "Close"),
-            Op::Resize(w, h) => write!(f, "Resize({w}, {h})"),
-            Op::Title(t) => write!(f, "Title({t:?})"),
             Op::Focus(id) => write!(f, "Focus({id:?})"),
             Op::ScrollTo(id, o) => write!(f, "ScrollTo({id:?}, {o:?})"),
             Op::ScrollBy(id, o) => write!(f, "ScrollBy({id:?}, {o:?})"),
@@ -273,21 +267,6 @@ pub mod window {
             Done::Scale(s) => Some(s),
             _ => None,
         })
-    }
-
-    #[allow(dead_code, reason = "a window op for later")]
-    pub fn close<M: Send + 'static>() -> Task<M> {
-        Task::op(Op::Close, |_| None)
-    }
-
-    #[allow(dead_code, reason = "a window op for later")]
-    pub fn resize<M: Send + 'static>(width: f32, height: f32) -> Task<M> {
-        Task::op(Op::Resize(width, height), |_| None)
-    }
-
-    #[allow(dead_code, reason = "a window op for later")]
-    pub fn set_title<M: Send + 'static>(title: impl Into<String>) -> Task<M> {
-        Task::op(Op::Title(title.into()), |_| None)
     }
 
     /// Runs `f` on the window, on the main thread.

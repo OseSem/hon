@@ -11,22 +11,9 @@ use gpui::{
 use super::{CARD_W, CONTENT_MAX, COVER_RATIO, GLASS_BLEND, HERO_H, SIDEBAR_W, SYNOPSIS};
 use crate::covers::Cover;
 use crate::theme::{self, Color, alpha, colors, icon};
-use crate::ui::{self, Handler, Look, ValueHandler};
+use crate::ui::{self, Handler, ValueHandler};
 use crate::{App, Message, send};
 use hon_core::db::LibraryEntry;
-
-/// A screen's name where its content will be, for screens still to be drawn.
-pub fn placeholder(name: &str) -> Div {
-    div()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            ui::text(SharedString::from(name.to_string()), 30., theme::BLACK)
-                .text_color(colors().faint),
-        )
-}
 
 /// The width a page's content gets inside the shell: the window less the sidebar, kept
 /// to [`CONTENT_MAX`], less the page's margins.
@@ -602,11 +589,6 @@ pub fn chapter_count(n: usize) -> String {
         1 => "1 chapter".into(),
         n => format!("{n} chapters"),
     }
-}
-
-/// A `Look` as a plain box, for a quick panel: `boxed(theme::floating())`.
-pub fn boxed(look: Look) -> Div {
-    look.on(div())
 }
 
 #[cfg(test)]

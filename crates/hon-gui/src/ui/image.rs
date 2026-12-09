@@ -170,6 +170,7 @@ pub fn picture(picture: &Picture) -> Img {
 
 /// Decodes pictures as they're drawn instead of in the background, so a single frame
 /// shows them all.
+#[cfg(test)]
 pub fn decode_now(on: bool) {
     CACHE.with_borrow_mut(|c| c.now = on);
 }
@@ -307,11 +308,6 @@ pub fn trim(window: &mut Window, cx: &mut App) -> bool {
         cx.drop_image(image, Some(window));
     }
     freed
-}
-
-/// Forgets pictures that are gone without a window to free their textures in: for tests.
-pub fn forget_dropped() {
-    DROPPED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[cfg(test)]
