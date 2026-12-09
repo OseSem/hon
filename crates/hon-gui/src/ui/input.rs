@@ -619,6 +619,9 @@ struct Line {
 
 struct Painted {
     line: Option<ShapedLine>,
+    /// Where the whole line sits: shifted left when it's longer than the field, so the
+    /// caret stays in view.
+    text: Bounds<Pixels>,
     caret: Option<gpui::PaintQuad>,
     selection: Option<gpui::PaintQuad>,
 }
@@ -711,6 +714,11 @@ impl Element for Line {
             )
         };
         let cursor = if f.reversed { start } else { end };
+        let shift = (line.x_for_index(cursor) + px(2.) - bounds.size.width).max(px(0.));
+        let bounds = Bounds::new(
+            point(bounds.left() - shift, bounds.top()),
+            size(bounds.size.width + shift, bounds.size.height),
+        );
         let (selection, caret) = if start == end {
             let x = if empty {
                 px(0.)
@@ -741,6 +749,7 @@ impl Element for Line {
         };
         Painted {
             line: Some(line),
+            text: bounds,
             caret,
             selection,
         }
@@ -763,26 +772,29 @@ impl Element for Line {
             cx,
         );
         let focused = focus.is_focused(window);
-        if focused && let Some(selection) = painted.selection.take() {
-            window.paint_quad(selection);
-        }
         let Some(line) = painted.line.take() else {
             return;
         };
-        let _ = line.paint(
-            bounds.origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-        if focused && let Some(caret) = painted.caret.take() {
-            window.paint_quad(caret);
-        }
+        let text = painted.text;
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            if focused && let Some(selection) = painted.selection.take() {
+                window.paint_quad(selection);
+            }
+            let _ = line.paint(
+                text.origin,
+                window.line_height(),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            if focused && let Some(caret) = painted.caret.take() {
+                window.paint_quad(caret);
+            }
+        });
         self.field.update(cx, |f, _| {
             f.last_layout = Some(line);
-            f.last_bounds = Some(bounds);
+            f.last_bounds = Some(text);
         });
     }
 }
