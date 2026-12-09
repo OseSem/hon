@@ -123,7 +123,9 @@ impl Root {
         root.watch_window(window, cx);
         root.start_always();
         let scale = crate::task::window::scale_factor().map(Message::Scale);
-        let mut steps = Vec::new();
+        // The window may not be the size asked for: a small screen or a tiling window
+        // manager decides, and gpui reports only later changes.
+        let mut steps = vec![Step::Message(resized(window))];
         for task in [boot, scale] {
             let (now, later) = task.into_parts();
             steps.extend(now);
@@ -131,6 +133,11 @@ impl Root {
         }
         root.steps(steps, window, cx);
         window.focus(&root.focus, cx);
+        ui::input::set_home(root.focus.clone());
+        // An input that goes while it has the keyboard takes it nowhere: the keys would
+        // reach no handler of the app's.
+        cx.on_focus_lost(window, |root, window, cx| window.focus(&root.focus, cx))
+            .detach();
         root
     }
 
@@ -181,10 +188,11 @@ impl Root {
     }
 
     fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        // Wayland settles on who draws the frame after the window opens.
+        cx.observe_window_appearance(window, |_, window, _| window.refresh())
+            .detach();
         cx.observe_window_bounds(window, |root, window, cx| {
-            let s = window.viewport_size();
-            let message = Message::Resized(Size::new(f32::from(s.width), f32::from(s.height)));
-            root.steps(vec![Step::Message(message)], window, cx);
+            root.steps(vec![Step::Message(resized(window))], window, cx);
         })
         .detach();
         let mut scale = window.scale_factor();
@@ -337,6 +345,9 @@ impl Root {
                 Done::Nothing
             }
             Op::GainFocus => {
+                // On a Mac the window alone comes forward only inside hon: a handover from
+                // a terminal leaves it behind the terminal unless the app comes forward too.
+                cx.activate(true);
                 window.activate_window();
                 Done::Nothing
             }
@@ -361,16 +372,34 @@ impl Root {
     }
 
     fn key(&mut self, event: keyboard::Event, window: &mut Window, cx: &mut Context<Root>) {
-        if ui::input::typing(window) {
+        if ui::input::typing(window) && !past_typing(&event) {
             return;
         }
         self.steps(vec![Step::Message(Message::Key(event))], window, cx);
     }
 }
 
+fn resized(window: &Window) -> Message {
+    let s = window.viewport_size();
+    Message::Resized(Size::new(f32::from(s.width), f32::from(s.height)))
+}
+
+/// Whether a key a text field left alone still goes to the app, as iced's fields let it:
+/// ⌘ (Ctrl) shortcuts as ⌘W and ⌘1-9, Ctrl+Tab, and every release.
+fn past_typing(event: &keyboard::Event) -> bool {
+    match event {
+        keyboard::Event::KeyReleased { .. } => true,
+        keyboard::Event::KeyPressed { key, modifiers } => {
+            modifiers.command()
+                || (modifiers.control() && key.as_ref() == Key::Named(keyboard::Named::Tab))
+        }
+    }
+}
+
 impl Render for Root {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         ui::image::next_frame();
+        ui::input::frame();
         let c = theme::colors();
         let background = if theme::glass() && !self.opaque {
             Color::TRANSPARENT
@@ -389,7 +418,7 @@ impl Render for Root {
         };
         let down = on_key.clone();
         let up = on_key;
-        ui::text::font_of(div(), theme::BODY)
+        let root = ui::text::font_of(div(), theme::BODY)
             .id("root")
             .track_focus(&self.focus)
             .size_full()
@@ -411,19 +440,160 @@ impl Render for Root {
                 };
                 up(event)(window, cx);
             })
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Back),
-                |_, window, cx| send(Message::MouseBack)(window, cx),
-            )
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Forward),
-                |_, window, cx| send(Message::Forward)(window, cx),
-            )
-            .on_drop(|paths: &ExternalPaths, window, cx| {
-                for path in paths.paths() {
-                    send(Message::OpenPath(path.clone(), None))(window, cx);
-                }
-            })
             .child(screen)
+            .child(window_wide(
+                send(Message::MouseBack),
+                send(Message::Forward),
+                Rc::new(|path, window, cx| send(Message::OpenPath(path, None))(window, cx)),
+            ));
+        crate::chrome::frame(root.into_any_element(), window)
+    }
+}
+
+/// Listens for the mouse's back and forward buttons and for dropped files over the whole
+/// window, as iced's global listeners did. It's laid over everything else and blocks
+/// nothing, so a scrim that keeps the pointer from what's under it (the help, the AniList
+/// picker) doesn't keep these from it.
+fn window_wide(
+    back: Handler,
+    forward: Handler,
+    dropped: ui::ValueHandler<PathBuf>,
+) -> impl IntoElement {
+    div()
+        .id("window-wide")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Navigate(NavigationDirection::Back),
+            move |_, window, cx| back(window, cx),
+        )
+        .on_mouse_down(
+            MouseButton::Navigate(NavigationDirection::Forward),
+            move |_, window, cx| forward(window, cx),
+        )
+        .on_drop(move |paths: &ExternalPaths, window, cx| {
+            for path in paths.paths() {
+                dropped(path.clone(), window, cx);
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{past_typing, window_wide};
+    use crate::ui::keyboard::{Event, Key, Modifiers, Named};
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::KeyPressed { key, modifiers }
+    }
+
+    #[test]
+    fn shortcuts_get_past_a_text_field() {
+        let command = Modifiers {
+            platform: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Modifiers::default()
+        };
+        let control = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let char = |c: &str| Key::Character(c.to_string());
+        assert!(past_typing(&press(char("w"), command)), "⌘W closes the tab");
+        assert!(past_typing(&press(char("2"), command)), "⌘2 shows a tab");
+        assert!(past_typing(&press(Key::Named(Named::Tab), control)));
+        assert!(past_typing(&Event::KeyReleased {
+            key: char("g"),
+            modifiers: Modifiers::default(),
+        }));
+        assert!(!past_typing(&press(char("j"), Modifiers::default())));
+        assert!(!past_typing(&press(char("?"), Modifiers::SHIFT)));
+        assert!(!past_typing(&press(
+            Key::Named(Named::Escape),
+            Modifiers::default()
+        )));
+        assert!(!past_typing(&press(
+            Key::Named(Named::Tab),
+            Modifiers::default()
+        )));
+    }
+
+    /// The back button and a dropped file still reach the app under a scrim that blocks the
+    /// pointer, as the help overlay's does.
+    #[test]
+    fn the_back_button_and_drops_work_under_a_scrim() {
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        use gpui::{
+            AppContext, Context, ExternalPaths, FileDropEvent, HeadlessAppContext,
+            InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent,
+            NavigationDirection, ParentElement, PlatformInput, Render, Styled, Window, div, point,
+            px,
+        };
+
+        #[derive(Default)]
+        struct Got {
+            back: usize,
+            forward: usize,
+            dropped: Vec<PathBuf>,
+        }
+        struct Probe(Rc<RefCell<Got>>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (b, f, d) = (self.0.clone(), self.0.clone(), self.0.clone());
+                div()
+                    .size_full()
+                    .child(div().id("scrim").absolute().inset_0().occlude())
+                    .child(window_wide(
+                        Rc::new(move |_, _| b.borrow_mut().back += 1),
+                        Rc::new(move |_, _| f.borrow_mut().forward += 1),
+                        Rc::new(move |p, _, _| d.borrow_mut().dropped.push(p)),
+                    ))
+            }
+        }
+
+        let got = Rc::new(RefCell::new(Got::default()));
+        let text = Arc::new(gpui::NoopTextSystem::new());
+        let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+        let probe = Probe(got.clone());
+        let window = cx
+            .open_window(gpui::size(px(400.), px(300.)), |_, cx| cx.new(|_| probe))
+            .unwrap();
+        cx.run_until_parked();
+        let position = point(px(200.), px(150.));
+        let mut send = |input: PlatformInput| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(input, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        // A move first, so the window knows where the pointer is.
+        send(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        }));
+        for direction in [NavigationDirection::Back, NavigationDirection::Forward] {
+            send(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Navigate(direction),
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }));
+        }
+        let path = PathBuf::from("/tmp/chapter.cbz");
+        send(PlatformInput::FileDrop(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths(vec![path.clone()].into()),
+        }));
+        send(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+        let got = got.borrow();
+        assert_eq!((got.back, got.forward), (1, 1));
+        assert_eq!(got.dropped, [path]);
     }
 }

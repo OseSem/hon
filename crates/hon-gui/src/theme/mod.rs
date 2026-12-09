@@ -138,6 +138,9 @@ pub mod icon {
     pub const EXTERNAL: char = '\u{e0bd}';
     pub const ARROW_LEFT: char = '\u{e04c}';
     pub const ARROW_RIGHT: char = '\u{e04d}';
+    pub const MINUS: char = '\u{e11f}';
+    pub const MAXIMIZE: char = '\u{e16a}';
+    pub const RESTORE: char = '\u{e0a2}';
 }
 
 /// A series' color for marks on the background: its cover's hue, saturated, and bright on a
