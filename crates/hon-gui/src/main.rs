@@ -107,7 +107,7 @@ fn main() {
     {
         return;
     }
-    let _listening = data.as_deref().filter(|_| one_window).and_then(|dir| {
+    let listening = data.as_deref().filter(|_| one_window).and_then(|dir| {
         instance::listen(dir)
             .map_err(|e| eprintln!("warning: other hon-guis can't hand over to this one: {e:#}"))
             .ok()
@@ -122,11 +122,12 @@ fn main() {
     };
     let latest = started.as_ref().ok().map(|s| s.latest.clone());
     let handle = rt.handle().clone();
+    let boot_handle = handle.clone();
     gpui_platform::application().run(move |cx: &mut gpui::App| {
         if let Err(e) = theme::load_fonts(cx) {
             eprintln!("warning: hon's fonts didn't load: {e:#}");
         }
-        let (app, boot) = App::boot(started, launch, handle);
+        let (app, boot) = App::boot(started, launch, boot_handle);
         let opening = cx.open_window(window_options(cx), move |window, cx| {
             window.set_window_title("hon");
             gpui::AppContext::new(cx, |cx| root::Root::new(app, boot, window, cx))
@@ -139,11 +140,33 @@ fn main() {
         })
         .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
+        // On a Mac gpui's quit ends the process, so `run` never returns: a quit hook is the
+        // last that runs, on every platform.
+        cx.on_app_quit(on_quit(latest, listening, handle)).detach();
         cx.activate(true);
     });
-    if let Some(latest) = latest {
-        let ctx = latest.borrow().clone();
-        rt.block_on(ctx.finish_tracking());
+}
+
+/// What's left to do as hon quits: send AniList what's still waiting, and remove the file
+/// other hon-guis find this one by.
+fn on_quit(
+    latest: Option<Rc<RefCell<Rc<Ctx>>>>,
+    listening: Option<instance::Listening>,
+    rt: Handle,
+) -> impl FnMut(&mut gpui::App) -> std::future::Ready<()> {
+    let mut last = Some((latest, listening));
+    move |_| {
+        if let Some((latest, listening)) = last.take() {
+            // Blocks rather than handing gpui a future: gpui waits 200 ms for those, and
+            // AniList may take up to FINISH_TIMEOUT. iced's did the same once its window
+            // was gone.
+            if let Some(latest) = latest {
+                let ctx = latest.borrow().clone();
+                rt.block_on(ctx.finish_tracking());
+            }
+            drop(listening);
+        }
+        std::future::ready(())
     }
 }
 
@@ -3641,6 +3664,26 @@ fn not_found(title: &str, outcome: &SearchOutcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// gpui runs the quit hook as it shuts down, wherever `run` returns or not.
+    #[test]
+    fn quitting_removes_the_port_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gui.instance");
+        let listening = instance::Listening::fake(file.clone(), "token");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let text = Arc::new(gpui::NoopTextSystem::new());
+        let mut cx = gpui::HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+        cx.update(|cx| {
+            cx.on_app_quit(on_quit(None, Some(listening), rt.handle().clone()))
+                .detach()
+        });
+        assert!(file.exists());
+        cx.update(|cx| cx.shutdown());
+        assert!(!file.exists(), "the port file went with the app");
+    }
     use hon_core::model::MangaRef;
     use hon_core::model::test_ids::{alpha, beta};
     use hon_core::search::SourceSummary;
