@@ -1,18 +1,22 @@
-//! Screens rendered to PNG without opening a window, to look at by eye:
+//! Screens rendered to PNG in a headless gpui window, to look at by eye:
 //!
-//! `HON_HOME=<a copy of hon's files> HON_SNAPSHOTS=<dir> cargo test -p hon-gui snapshots -- --ignored`
+//! `HON_HOME=<a copy of hon's files> HON_SNAPSHOTS=<dir> cargo test -p hon-gui --features runtime-shaders snapshots -- --ignored --test-threads=1`
 //!
 //! Tasks run here as the app would run them (searches, covers, scans), so use a copy of
-//! hon's files without `anilist.json`: reading to a chapter's end marks it read.
+//! hon's files without `anilist.json`: reading to a chapter's end marks it read. Window
+//! and widget operations (full screen, focus, scrolling) do nothing here.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::StreamExt;
-use iced::{Size, Task};
-use iced_test::runtime::Action;
+use gpui::{AnyElement, AppContext, Context, HeadlessAppContext, IntoElement, Render, Window, px};
+use image::RgbaImage;
 
-use crate::{App, Launch, Message, Screen, Shelf, start, views};
+use crate::root::Root;
+use crate::task::{Done, Step, Task};
+use crate::{App, Launch, Message, Screen, Shelf, Size, start, views};
 
 /// The palette is one global, so two harnesses at once would draw in each other's colours.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -21,8 +25,76 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A headless gpui app that draws with the platform's renderer and text, with hon's fonts.
+fn headless() -> HeadlessAppContext {
+    let text = text_system();
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || {
+        gpui_platform::current_headless_renderer()
+    });
+    cx.update(|cx| crate::theme::load_fonts(cx)).unwrap();
+    crate::ui::image::decode_now(true);
+    cx
+}
+
+/// The platform's text system. On macOS it's made directly: the platform it comes with
+/// starts only on the main thread, and tests run on others.
+fn text_system() -> Arc<dyn gpui::PlatformTextSystem> {
+    #[cfg(target_os = "macos")]
+    return Arc::new(gpui_platform_apple::AppleTextSystem::new());
+    #[cfg(not(target_os = "macos"))]
+    gpui_platform::current_platform(true).text_system()
+}
+
+/// Draws a window of `size` with `build`'s view, and takes its picture.
+fn capture<V: Render + 'static, R>(
+    cx: &mut HeadlessAppContext,
+    size: Size,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
+    after: impl FnOnce(&mut V) -> R,
+) -> (RgbaImage, R) {
+    let window = cx
+        .open_window(gpui::size(px(size.width), px(size.height)), |window, cx| {
+            cx.new(|cx| build(window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // A second frame draws what the first one asked to decode.
+    window.update(cx, |_, window, _| window.refresh()).unwrap();
+    cx.run_until_parked();
+    let image = cx.capture_screenshot(window.into()).unwrap();
+    let r = window
+        .update(cx, |view, window, _| {
+            let r = after(view);
+            window.remove_window();
+            r
+        })
+        .unwrap();
+    cx.run_until_parked();
+    (image, r)
+}
+
+/// `view` drawn alone in a window of `width` by `height`.
+pub fn render(width: f32, height: f32, view: impl Fn() -> AnyElement + 'static) -> RgbaImage {
+    struct Alone(Box<dyn Fn() -> AnyElement>);
+    impl Render for Alone {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            (self.0)()
+        }
+    }
+    let mut cx = headless();
+    let view: Box<dyn Fn() -> AnyElement> = Box::new(view);
+    capture(
+        &mut cx,
+        Size::new(width, height),
+        move |_, _| Alone(view),
+        |_| (),
+    )
+    .0
+}
+
 pub struct Harness {
     pub app: App,
+    gpui: Option<HeadlessAppContext>,
     rt: tokio::runtime::Runtime,
     out: PathBuf,
     pub size: Size,
@@ -44,6 +116,7 @@ impl Harness {
         let (app, task) = App::boot(started, launch, rt.handle().clone());
         let mut harness = Harness {
             app,
+            gpui: None,
             rt,
             out: out.to_path_buf(),
             size: crate::WINDOW,
@@ -59,6 +132,7 @@ impl Harness {
         let (app, task) = App::boot(Ok(started), Launch::default(), rt.handle().clone());
         let mut harness = Harness {
             app,
+            gpui: None,
             rt,
             out: PathBuf::new(),
             size: crate::WINDOW,
@@ -70,31 +144,33 @@ impl Harness {
 
     /// Runs `task` and every task its messages lead to, until all are done.
     pub fn run(&mut self, task: Task<Message>) {
-        let mut queue = vec![task];
-        while let Some(task) = queue.pop() {
-            let Some(mut stream) = iced_test::runtime::task::into_stream(task) else {
-                continue;
-            };
-            while let Some(action) = self.rt.block_on(stream.next()) {
-                if let Action::Output(message) = action {
-                    queue.push(self.app.update(message));
-                }
-            }
-        }
+        self.run_watching(task, |_| {});
     }
 
     /// As `run`, calling `watch` after each message the app takes, to look at it midway.
     pub fn run_watching(&mut self, task: Task<Message>, mut watch: impl FnMut(&mut Harness)) {
         let mut queue = vec![task];
         while let Some(task) = queue.pop() {
-            let Some(mut stream) = iced_test::runtime::task::into_stream(task) else {
-                continue;
-            };
-            while let Some(action) = self.rt.block_on(stream.next()) {
-                if let Action::Output(message) = action {
-                    queue.push(self.app.update(message));
-                    watch(self);
-                }
+            let (now, later) = task.into_parts();
+            let mut later = futures::stream::select_all(later);
+            let mut take =
+                |h: &mut Harness, step: Step<Message>, queue: &mut Vec<Task<Message>>| {
+                    let message = match step {
+                        Step::Message(m) => m,
+                        // Nothing to work on here: no window, no widgets.
+                        Step::Op(_, then) => match then(Done::Nothing) {
+                            Some(m) => m,
+                            None => return,
+                        },
+                    };
+                    queue.push(h.app.update(message));
+                    watch(h);
+                };
+            for step in now {
+                take(self, step, &mut queue);
+            }
+            while let Some(step) = self.rt.block_on(later.next()) {
+                take(self, step, &mut queue);
             }
         }
     }
@@ -104,104 +180,133 @@ impl Harness {
         self.run(task);
     }
 
-    /// Writes the screen as `<name>-<renderer>.png`.
-    pub fn shot(&self, name: &str) {
-        self.shot_after(name, Vec::new());
-    }
-
-    /// Scrolls the reader's strip, simulated, to `y`, and hands the app what it says.
-    /// The simulation starts at the top each time, so the wheel goes all the way at once.
-    pub fn scroll_reader(&mut self, y: f32) {
-        let messages: Vec<Message> = {
-            let mut ui = iced_test::Simulator::with_size(
-                iced::Settings::default(),
-                self.size,
-                self.app.view(),
-            );
-            ui.point_at(self.middle());
-            ui.simulate([wheel(y)]);
-            ui.into_messages().collect()
-        };
-        for message in messages {
-            self.send(message);
+    /// Writes the screen as `<name>.png`.
+    pub fn shot(&mut self, name: &str) {
+        if self.app.window != self.size {
+            self.send(Message::Resized(self.size));
         }
-    }
-
-    /// Draws the screen afresh, as after it was away, and hands the app what it says: a
-    /// scrollable new to the screen reports where it starts.
-    pub fn redraw(&mut self) {
-        let messages: Vec<Message> = {
-            let mut ui = iced_test::Simulator::with_size(
-                iced::Settings::default(),
-                self.size,
-                self.app.view(),
-            );
-            ui.simulate([iced::Event::Window(iced::window::Event::RedrawRequested(
-                std::time::Instant::now(),
-            ))]);
-            ui.into_messages().collect()
-        };
-        for message in messages {
-            self.send(message);
-        }
-    }
-
-    /// The reader's strip as it is now: scrolled where the reader has it.
-    pub fn shot_reader(&self, name: &str) {
-        let y = self
-            .app
-            .tab()
-            .and_then(|t| t.reader.as_ref())
-            .unwrap()
-            .offset();
-        self.shot_after(name, vec![wheel(y)]);
-    }
-
-    fn middle(&self) -> iced::Point {
-        iced::Point::new(self.size.width / 2.0, self.size.height / 2.0)
-    }
-
-    fn shot_after(&self, name: &str, events: Vec<iced::Event>) {
-        let settings = iced::Settings {
-            fonts: crate::theme::FONTS.iter().map(|f| (*f).into()).collect(),
-            default_font: crate::theme::BODY,
-            ..iced::Settings::default()
-        };
-        let mut ui = iced_test::Simulator::with_size(settings, self.size, self.app.view());
-        if !events.is_empty() {
-            ui.point_at(self.middle());
-            ui.simulate(events);
-        }
-        // Images decode in the background; the first frame draws without them.
-        let _ = ui.snapshot(&self.app.theme()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        let snapshot = ui.snapshot(&self.app.theme()).unwrap();
+        let app = std::mem::replace(&mut self.app, App::empty(self.rt.handle().clone()));
+        let cx = self.gpui.get_or_insert_with(headless);
+        let (image, app) = capture(cx, self.size, |_, cx| Root::still(app, cx), Root::take_app);
+        self.app = app;
         let path = self.out.join(format!("{name}.png"));
-        // Only `<name>-<renderer>.png`: `home` mustn't take `home-light-<renderer>.png` with it.
+        // `<name>-<renderer>.png` from iced's days: `home` mustn't take `home-light.png` with it.
         for old in std::fs::read_dir(&self.out).into_iter().flatten().flatten() {
             let file = old.file_name().to_string_lossy().into_owned();
             let renderer = file
                 .strip_prefix(&format!("{name}-"))
                 .and_then(|rest| rest.strip_suffix(".png"));
-            if renderer.is_some_and(|r| !r.contains('-')) {
+            if renderer.is_some_and(|r| r == "tiny-skia" || r == "wgpu") {
                 let _ = std::fs::remove_file(old.path());
             }
         }
-        snapshot.matches_image(&path).unwrap();
+        image.save(&path).unwrap();
     }
-}
 
-/// The mouse wheel scrolling down by `y` points.
-fn wheel(y: f32) -> iced::Event {
-    iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
-        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -y },
-    })
+    /// Scrolls the reader's strip to `y`, as the wheel would, and hands the app what it says.
+    pub fn scroll_reader(&mut self, y: f32) {
+        let Some(id) = self.app.tab().map(|t| t.id) else {
+            return;
+        };
+        self.send(Message::Reader(id, crate::reader::Msg::Scrolled(y)));
+    }
+
+    /// Draws the screen afresh, as after it was away: the strip, new, says it's at the top.
+    pub fn redraw(&mut self) {
+        self.scroll_reader(0.0);
+    }
+
+    /// The reader's strip as it is now: scrolled where the reader has it.
+    pub fn shot_reader(&mut self, name: &str) {
+        self.shot(name);
+    }
 }
 
 fn out_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("HON_SNAPSHOTS")?);
     std::fs::create_dir_all(&dir).unwrap();
     Some(dir)
+}
+
+/// Scrolling a page draws the page again, but not the sidebar or top bar; a message that
+/// changes what the sidebar shows draws it again.
+#[test]
+fn scrolling_leaves_the_shell_cached() {
+    use crate::views::shell::{SIDEBAR_RENDERS, Shell, TOPBAR_RENDERS};
+    use gpui::{ParentElement, Styled, div, point};
+
+    struct Page {
+        app: App,
+        shell: Shell,
+        renders: usize,
+    }
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let rows = (0..80).map(|i| div().h(px(40.)).child(format!("row {i}")));
+            let page = crate::ui::scrollable("page:cache-test", div().children(rows)).size_full();
+            self.shell.frame(page.into_any_element())
+        }
+    }
+
+    let _turn = one_at_a_time();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // No text or GPU needed: only what gets drawn is counted.
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let app = App::empty(rt.handle().clone());
+    let window = cx
+        .open_window(gpui::size(px(1180.), px(900.)), |_, cx| {
+            cx.new(|cx| Page {
+                shell: Shell::new(&app, cx),
+                app,
+                renders: 0,
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let shell = || {
+        (
+            SIDEBAR_RENDERS.load(Ordering::Relaxed),
+            TOPBAR_RENDERS.load(Ordering::Relaxed),
+        )
+    };
+    let page = |cx: &mut HeadlessAppContext| window.update(cx, |p, _, _| p.renders).unwrap();
+    let (before, pages) = (shell(), page(&mut cx));
+    for _ in 0..3 {
+        window
+            .update(&mut cx, |_, window, cx| {
+                let wheel = gpui::ScrollEvent {
+                    position: point(px(700.), px(400.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                    ..Default::default()
+                };
+                window.dispatch_event(gpui::PlatformInput::Scroll(wheel), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+    assert!(
+        crate::ui::scroll::offset("page:cache-test").1 > 0.0,
+        "the page scrolled"
+    );
+    assert!(page(&mut cx) > pages, "the page drew again");
+    assert_eq!(
+        shell(),
+        before,
+        "the shell drew again while the page scrolled"
+    );
+
+    window
+        .update(&mut cx, |p, _, cx| {
+            p.app.screen = Screen::History;
+            p.shell.sync(&p.app, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (sidebar, topbar) = shell();
+    assert_eq!(sidebar, before.0 + 1, "the sidebar drew the new screen");
+    assert_eq!(topbar, before.1, "the top bar had nothing new");
 }
 
 #[test]
@@ -391,9 +496,9 @@ fn reader_panel() {
     // Esc in full screen only leaves full screen; out of it, Esc closes the reader.
     let reading = |h: &Harness| h.app.tab().is_some_and(|t| t.reader.is_some());
     assert!(reading(&h), "reading before Esc");
-    h.send(Message::ReaderEscape(iced::window::Mode::Fullscreen));
+    h.send(Message::ReaderEscape(crate::task::window::Mode::Fullscreen));
     assert!(reading(&h), "still reading");
-    h.send(Message::ReaderEscape(iced::window::Mode::Windowed));
+    h.send(Message::ReaderEscape(crate::task::window::Mode::Windowed));
     assert!(!reading(&h), "back to the chapters");
 }
 
@@ -546,7 +651,7 @@ fn tabs_are_for_reading() {
     let reading = h.app.reading_tabs()[0];
     h.send(Message::SelectTab(Some(reading)));
     assert_eq!(h.app.tabs().len(), 1, "leaving the series page closes it");
-    h.send(Message::ReaderEscape(iced::window::Mode::Windowed));
+    h.send(Message::ReaderEscape(crate::task::window::Mode::Windowed));
     assert!(h.app.reading_tabs().is_empty(), "done reading, no tab");
     assert!(h.app.tab().is_some(), "its chapters still show");
 }
