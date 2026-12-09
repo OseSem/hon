@@ -40,6 +40,17 @@ use crate::{App, Message, Size};
 
 thread_local! {
     static ROOT: RefCell<Option<WeakEntity<Root>>> = const { RefCell::new(None) };
+    static REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts the app's changes: each batch of messages, and each root made. What a view works
+/// out from the app alone holds until this moves on.
+pub fn revision() -> u64 {
+    REVISION.get()
+}
+
+fn changed() {
+    REVISION.set(REVISION.get() + 1);
 }
 
 /// A handler that hands `message` to `update`.
@@ -107,6 +118,7 @@ impl Root {
     /// The root of a real window: runs `boot`'s task and the subscriptions.
     pub fn new(app: App, boot: Task<Message>, window: &mut Window, cx: &mut Context<Root>) -> Root {
         ROOT.set(Some(cx.entity().downgrade()));
+        changed();
         let (tx, rx) = unbounded();
         let rt = app.rt.clone();
         let mut root = Root {
@@ -140,6 +152,7 @@ impl Root {
     #[cfg(test)]
     pub fn still(app: App, cx: &mut Context<Root>) -> Root {
         ROOT.set(Some(cx.entity().downgrade()));
+        changed();
         Root {
             shell: Shell::new(&app, cx),
             rt: app.rt.clone(),
@@ -184,8 +197,12 @@ impl Root {
     fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Root>) {
         cx.observe_window_bounds(window, |root, window, cx| {
             let s = window.viewport_size();
-            let message = Message::Resized(Size::new(f32::from(s.width), f32::from(s.height)));
-            root.steps(vec![Step::Message(message)], window, cx);
+            let size = Size::new(f32::from(s.width), f32::from(s.height));
+            // Bounds change when the window moves too; only a new size is news to the app.
+            if size == root.app.window {
+                return;
+            }
+            root.steps(vec![Step::Message(Message::Resized(size))], window, cx);
         })
         .detach();
         let mut scale = window.scale_factor();
@@ -294,6 +311,7 @@ impl Root {
     }
 
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        changed();
         let shown = (self.app.screen, self.app.tab().map(|t| t.id));
         if shown != self.shown {
             self.shown = shown;
