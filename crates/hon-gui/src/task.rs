@@ -270,6 +270,10 @@ pub mod window {
     }
 
     /// Runs `f` on the window, on the main thread.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "only macOS's glass runs code on the window")
+    )]
     pub fn run<M: Send + 'static>(
         f: impl FnOnce(&mut gpui::Window, &mut gpui::App) + Send + 'static,
     ) -> Task<M> {
