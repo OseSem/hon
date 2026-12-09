@@ -169,8 +169,11 @@ impl RenderOnce for Scrollable {
         });
 
         let inner = div().id(self.id.clone()).size_full().track_scroll(&handle);
+        // A sideways rail lays its content out in a row, so the content keeps its own width
+        // rather than the rail's and has somewhere to scroll; and it takes only sideways
+        // scrolling, so the wheel over it moves the page around it, as iced's did.
         let inner = if self.horizontal {
-            inner.overflow_x_scroll()
+            inner.flex().overflow_x_scroll().restrict_scroll_to_axis()
         } else {
             inner.overflow_y_scroll()
         };

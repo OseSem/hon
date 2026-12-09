@@ -602,6 +602,81 @@ fn scrollbars_drag_past_their_page() {
     assert_eq!(page(), jumped, "the page beside it didn't move");
 }
 
+/// The wheel over a sideways rail scrolls the page it's on, not the rail; a sideways swipe
+/// scrolls the rail.
+#[test]
+fn the_wheel_over_a_rail_scrolls_the_page() {
+    use gpui::{ParentElement, PlatformInput, ScrollDelta, ScrollEvent, Styled, div, point};
+
+    struct Page;
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let tiles = (0..30).map(|i| {
+                div()
+                    .w(px(150.))
+                    .h(px(200.))
+                    .flex_none()
+                    .child(format!("{i}"))
+            });
+            let rail = crate::ui::scrollable("rail-test", div().flex().children(tiles))
+                .horizontal()
+                .w_full()
+                .h(px(200.));
+            let rows = (0..40).map(|i| div().h(px(60.)).child(format!("row {i}")));
+            crate::ui::scrollable("page:rail-test", div().child(rail).children(rows)).size_full()
+        }
+    }
+
+    let _turn = one_at_a_time();
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let window = cx
+        .open_window(gpui::size(px(800.), px(600.)), |_, cx| cx.new(|_| Page))
+        .unwrap();
+    cx.run_until_parked();
+    let wheel = |cx: &mut HeadlessAppContext, x: f32, y: f32| {
+        window
+            .update(cx, |_, window, cx| {
+                let event = ScrollEvent {
+                    position: point(px(400.), px(100.)),
+                    delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::Scroll(event), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let offset = crate::ui::scroll::offset;
+    let rail = crate::ui::scroll::handle("rail-test").max_offset().x;
+    assert_eq!(
+        rail,
+        px(30. * 150. - 800.),
+        "the rail scrolls as far as its tiles go"
+    );
+    wheel(&mut cx, 0., -120.);
+    assert_eq!(offset("rail-test").0, 0.0, "the rail moved with the wheel");
+    assert_eq!(offset("page:rail-test").1, 120.0, "the page didn't move");
+    // The rail is now partly above the top; swipe sideways where it still shows.
+    window
+        .update(&mut cx, |_, window, cx| {
+            let event = ScrollEvent {
+                position: point(px(400.), px(40.)),
+                delta: ScrollDelta::Pixels(point(px(-90.), px(0.))),
+                touch_phase: gpui::TouchPhase::Started,
+                ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::Scroll(event), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        offset("rail-test").0,
+        90.0,
+        "a sideways swipe didn't move the rail"
+    );
+}
+
 #[test]
 #[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
 fn snapshots() {
