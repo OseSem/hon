@@ -345,6 +345,9 @@ impl Root {
                 Done::Nothing
             }
             Op::GainFocus => {
+                // On a Mac the window alone comes forward only inside hon: a handover from
+                // a terminal leaves it behind the terminal unless the app comes forward too.
+                cx.activate(true);
                 window.activate_window();
                 Done::Nothing
             }
