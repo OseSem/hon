@@ -10,8 +10,9 @@
 //!
 //! The id finds it from `update`: `task::widget::focus(SEARCH_INPUT)` puts the caret in it,
 //! now or as soon as it's drawn. Typing, IME composition, the arrows, Home and End (with
-//! Shift to select), ⌘A/⌘C/⌘X/⌘V (Ctrl elsewhere), Backspace and Delete work as usual; Enter
-//! calls `on_submit`. Escape, or a press anywhere outside the input, hands the keyboard back
+//! Shift to select, ⌥ for a word and ⌘ for the line on a Mac, Ctrl for a word elsewhere),
+//! ⌘A/⌘C/⌘X/⌘V (Ctrl elsewhere), Backspace and Delete work as usual, a double-click picks a
+//! word and a triple-click the lot; Enter calls `on_submit`. Escape, or a press anywhere outside the input, hands the keyboard back
 //! to the window's root ([`set_home`]). While an input has the focus, the app's own
 //! shortcuts are off ([`typing`]).
 
@@ -239,7 +240,6 @@ impl RenderOnce for TextInput {
 
         let keys = field.clone();
         let down = field.clone();
-        let moved = field.clone();
         let up = field.clone();
         let up_out = field.clone();
         let out = focus.clone();
@@ -260,9 +260,6 @@ impl RenderOnce for TextInput {
             .on_mouse_down(MouseButton::Left, move |e, window, cx| {
                 window.prevent_default();
                 down.update(cx, |f, cx| f.mouse_down(e, window, cx));
-            })
-            .on_mouse_move(move |e, window, cx| {
-                moved.update(cx, |f, cx| f.mouse_move(e, window, cx));
             })
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                 up.update(cx, |f, _| f.selecting = false);
@@ -290,51 +287,62 @@ impl Field {
         }
     }
 
+    /// How far an arrow, Backspace or Delete goes with these modifiers: ⌥ jumps a word and
+    /// ⌘ the whole line on a Mac, Ctrl a word elsewhere. A secure field has no words to
+    /// show, so a word jump goes the whole way, as iced's did.
+    fn reach(&self, m: &gpui::Modifiers) -> Reach {
+        let (word, line) = if cfg!(target_os = "macos") {
+            (m.alt, m.platform)
+        } else {
+            (m.control, false)
+        };
+        if line || (word && self.secure) {
+            Reach::Line
+        } else if word {
+            Reach::Word
+        } else {
+            Reach::Char
+        }
+    }
+
+    /// Where the caret goes from `from`, backwards or not, this far.
+    fn step(&self, from: usize, back: bool, reach: Reach) -> usize {
+        match (reach, back) {
+            (Reach::Char, true) => self.previous_boundary(from),
+            (Reach::Char, false) => self.next_boundary(from),
+            (Reach::Word, true) => word_before(&self.content, from),
+            (Reach::Word, false) => word_after(&self.content, from),
+            (Reach::Line, true) => 0,
+            (Reach::Line, false) => self.content.len(),
+        }
+    }
+
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let shift = e.keystroke.modifiers.shift;
+        let reach = self.reach(&e.keystroke.modifiers);
         let handled = match e.keystroke.key.as_str() {
-            "backspace" => {
+            key @ ("backspace" | "delete") => {
                 if self.selected.is_empty() {
-                    let to = self.previous_boundary(self.cursor());
+                    let to = self.step(self.cursor(), key == "backspace", reach);
                     self.select_to(to, cx);
                 }
                 self.replace(None, "", window, cx);
                 true
             }
-            "delete" => {
-                if self.selected.is_empty() {
-                    let to = self.next_boundary(self.cursor());
-                    self.select_to(to, cx);
-                }
-                self.replace(None, "", window, cx);
-                true
-            }
-            "left" if shift => {
-                let to = self.previous_boundary(self.cursor());
-                self.select_to(to, cx);
-                true
-            }
-            "right" if shift => {
-                let to = self.next_boundary(self.cursor());
-                self.select_to(to, cx);
-                true
-            }
-            "left" => {
-                let to = if self.selected.is_empty() {
-                    self.previous_boundary(self.cursor())
-                } else {
+            key @ ("left" | "right") => {
+                let back = key == "left";
+                let to = if shift || reach != Reach::Char || self.selected.is_empty() {
+                    self.step(self.cursor(), back, reach)
+                } else if back {
                     self.selected.start
-                };
-                self.move_to(to, cx);
-                true
-            }
-            "right" => {
-                let to = if self.selected.is_empty() {
-                    self.next_boundary(self.cursor())
                 } else {
                     self.selected.end
                 };
-                self.move_to(to, cx);
+                if shift {
+                    self.select_to(to, cx);
+                } else {
+                    self.move_to(to, cx);
+                }
                 true
             }
             "home" | "up" if shift => {
@@ -399,6 +407,10 @@ impl Field {
         let at = self.index_for(e.position);
         if e.modifiers.shift {
             self.select_to(at, cx);
+        } else if e.click_count == 2 && !self.secure {
+            let word = word_at(&self.content, at);
+            self.move_to(word.start, cx);
+            self.select_to(word.end, cx);
         } else if e.click_count >= 2 {
             self.move_to(0, cx);
             self.select_to(self.content.len(), cx);
@@ -665,6 +677,90 @@ impl EntityInputHandler for Field {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Char,
+    Word,
+    Line,
+}
+
+/// What a character is to a word jump or a double-click: words are runs of letters, digits
+/// and `_`, and the rest splits them.
+#[derive(PartialEq)]
+enum Class {
+    Space,
+    Word,
+    Other,
+}
+
+fn class(c: char) -> Class {
+    if c.is_whitespace() {
+        Class::Space
+    } else if c.is_alphanumeric() || c == '_' {
+        Class::Word
+    } else {
+        Class::Other
+    }
+}
+
+/// The start of the word before `at`, past any space or punctuation in between.
+fn word_before(s: &str, at: usize) -> usize {
+    let mut chars = s[..at].char_indices().rev().peekable();
+    while chars.next_if(|(_, c)| class(*c) != Class::Word).is_some() {}
+    let mut start = chars.peek().map_or(0, |(i, _)| *i);
+    for (i, c) in chars {
+        if class(c) != Class::Word {
+            break;
+        }
+        start = i;
+    }
+    start
+}
+
+/// The end of the word after `at`, past any space or punctuation in between.
+fn word_after(s: &str, at: usize) -> usize {
+    let mut chars = s[at..].char_indices().peekable();
+    while chars.next_if(|(_, c)| class(*c) != Class::Word).is_some() {}
+    for (i, c) in chars {
+        if class(c) != Class::Word {
+            return at + i;
+        }
+    }
+    s.len()
+}
+
+/// The run of one kind of character around `at`, as a double-click selects: a word, a run
+/// of spaces, or one mark.
+fn word_at(s: &str, at: usize) -> Range<usize> {
+    let Some(c) = s[at..]
+        .chars()
+        .next()
+        .or_else(|| s[..at].chars().next_back())
+    else {
+        return at..at;
+    };
+    let at = if s[at..].is_empty() {
+        at - c.len_utf8()
+    } else {
+        at
+    };
+    let kind = class(c);
+    if kind == Class::Other {
+        return at..at + c.len_utf8();
+    }
+    let start = s[..at]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| class(*c) == kind)
+        .last()
+        .map_or(at, |(i, _)| i);
+    let end = s[at..]
+        .char_indices()
+        .find(|(_, c)| class(*c) != kind)
+        .map_or(s.len(), |(i, _)| at + i);
+    start..end
+}
+
 /// The text, caret and selection, drawn with the input's text style.
 struct Line {
     field: Entity<Field>,
@@ -819,6 +915,13 @@ impl Element for Line {
         cx: &mut App,
     ) {
         let focus = self.field.read(cx).focus.clone();
+        // Anywhere in the window, so a selection drag goes on past the field's edge.
+        let moved = self.field.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+            if phase == gpui::DispatchPhase::Bubble {
+                moved.update(cx, |f, cx| f.mouse_move(e, window, cx));
+            }
+        });
         window.handle_input(
             &focus,
             ElementInputHandler::new(bounds, self.field.clone()),
@@ -1103,5 +1206,75 @@ mod tests {
         assert!(!b.typing(), "the input came too late to take the keyboard");
         b.keys("j");
         assert_eq!(b.root_keys(), ["j"]);
+    }
+
+    /// ⌥ on a Mac, Ctrl elsewhere.
+    const WORD: &str = if cfg!(target_os = "macos") {
+        "alt"
+    } else {
+        "ctrl"
+    };
+
+    fn word(key: &str) -> &'static str {
+        Box::leak(format!("{WORD}-{key}").into_boxed_str())
+    }
+
+    #[test]
+    fn words_are_runs_of_letters() {
+        use super::{word_after, word_at, word_before};
+        let s = "one, two  three";
+        assert_eq!(word_before(s, s.len()), 10);
+        assert_eq!(word_before(s, 10), 5, "past the spaces to the start of two");
+        assert_eq!(word_before(s, 5), 0, "past the comma");
+        assert_eq!(word_before(s, 0), 0);
+        assert_eq!(word_after(s, 0), 3);
+        assert_eq!(
+            word_after(s, 3),
+            8,
+            "past the comma and space to the end of two"
+        );
+        assert_eq!(word_after(s, 8), s.len());
+        assert_eq!(word_at(s, 6), 5..8, "inside two");
+        assert_eq!(word_at(s, 5), 5..8, "at its start");
+        assert_eq!(word_at(s, 3), 3..4, "the comma alone");
+        assert_eq!(word_at(s, 8), 8..10, "the run of spaces");
+        assert_eq!(word_at(s, s.len()), 10..15, "at the end, the last word");
+        assert_eq!(word_at("", 0), 0..0);
+        assert_eq!(word_at("日本 語", 3), 0..6, "characters, not bytes");
+    }
+
+    #[test]
+    fn word_keys_jump_and_delete_a_word() {
+        let mut b = Bench::new(false);
+        b.focus("field");
+        b.keys("o n e space t w o space t h r e e");
+        assert_eq!(b.text(), "one two three");
+        b.keys(word("left"));
+        b.keys("x");
+        assert_eq!(
+            b.text(),
+            "one two xthree",
+            "the caret jumped to three's start"
+        );
+        b.keys(word("left"));
+        b.keys(word("left"));
+        b.keys(word("right"));
+        b.keys("y");
+        assert_eq!(b.text(), "one twoy xthree", "and on to two's end");
+        b.keys("end");
+        b.keys(word("backspace"));
+        assert_eq!(b.text(), "one twoy ", "the word before the caret went");
+        b.keys("home");
+        b.keys(word("delete"));
+        assert_eq!(b.text(), " twoy ");
+        b.keys(word("shift-right"));
+        b.keys("z");
+        assert_eq!(b.text(), "z ", "the selected word was typed over");
+        if cfg!(target_os = "macos") {
+            b.keys("cmd-backspace");
+            assert_eq!(b.text(), " ", "⌘ deletes to the line's start");
+            b.keys("cmd-right shift-cmd-left a");
+            assert_eq!(b.text(), "a");
+        }
     }
 }
