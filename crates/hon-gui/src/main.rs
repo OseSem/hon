@@ -14,6 +14,7 @@ mod glass;
 mod instance;
 mod local;
 mod look;
+mod menus;
 mod reader;
 mod root;
 mod settings;
@@ -127,6 +128,7 @@ fn main() {
         if let Err(e) = theme::load_fonts(cx) {
             eprintln!("warning: hon's fonts didn't load: {e:#}");
         }
+        menus::install(cx);
         let (app, boot) = App::boot(started, launch, boot_handle);
         let opening = cx.open_window(window_options(cx), move |window, cx| {
             window.set_window_title("hon");

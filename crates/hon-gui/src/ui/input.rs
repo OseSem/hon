@@ -20,6 +20,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Div, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, GlobalElementId, InteractiveElement, IntoElement,
@@ -101,6 +102,9 @@ pub fn frame() {
         None => {}
     });
 }
+
+// The Edit menu's items, for the field with the focus.
+gpui::actions!(input, [Cut, Copy, Paste, SelectAll]);
 
 #[derive(IntoElement)]
 pub struct TextInput {
@@ -231,6 +235,7 @@ impl RenderOnce for TextInput {
         }
 
         let keys = field.clone();
+        let edit = field.clone();
         let down = field.clone();
         let up = field.clone();
         let up_out = field.clone();
@@ -249,6 +254,7 @@ impl RenderOnce for TextInput {
             .on_key_down(move |e, window, cx| {
                 keys.update(cx, |f, cx| f.key(e, window, cx));
             })
+            .map(|d| edit_actions(d, edit))
             .on_mouse_down(MouseButton::Left, move |e, window, cx| {
                 window.prevent_default();
                 down.update(cx, |f, cx| f.mouse_down(e, window, cx));
@@ -384,31 +390,53 @@ impl Field {
                 true
             }
             "a" if Self::command(e) => {
-                self.move_to(0, cx);
-                self.select_to(self.content.len(), cx);
+                self.select_all(cx);
                 true
             }
-            "c" | "x" if Self::command(e) => {
-                if !self.selected.is_empty() && !self.secure {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        self.content[self.selected.clone()].to_string(),
-                    ));
-                    if e.keystroke.key == "x" {
-                        self.replace(None, "", window, cx);
-                    }
-                }
+            "c" if Self::command(e) => {
+                self.copy(cx);
+                true
+            }
+            "x" if Self::command(e) => {
+                self.cut(window, cx);
                 true
             }
             "v" if Self::command(e) => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.replace(None, &text.replace('\n', " "), window, cx);
-                }
+                self.paste(window, cx);
                 true
             }
             _ => false,
         };
         if handled {
             cx.stop_propagation();
+        }
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.move_to(0, cx);
+        self.select_to(self.content.len(), cx);
+    }
+
+    /// Copies the selection; a secure field keeps its text to itself.
+    fn copy(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.selected.is_empty() || self.secure {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            self.content[self.selected.clone()].to_string(),
+        ));
+        true
+    }
+
+    fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy(cx) {
+            self.replace(None, "", window, cx);
+        }
+    }
+
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.replace(None, &text.replace('\n', " "), window, cx);
         }
     }
 
@@ -697,6 +725,19 @@ impl EntityInputHandler for Field {
         let i = self.content_index(line.closest_index_for_x(local.x));
         Some(self.offset_to_utf16(i))
     }
+}
+
+/// The Edit menu's items, and the keys bound to them, act on the field with the focus.
+fn edit_actions<E: InteractiveElement>(e: E, field: Entity<Field>) -> E {
+    let (cut, copy, paste, all) = (field.clone(), field.clone(), field.clone(), field);
+    e.on_action(move |_: &Cut, window, cx| cut.update(cx, |f, cx| f.cut(window, cx)))
+        .on_action(move |_: &Copy, _, cx| {
+            copy.update(cx, |f, cx| {
+                f.copy(cx);
+            })
+        })
+        .on_action(move |_: &Paste, window, cx| paste.update(cx, |f, cx| f.paste(window, cx)))
+        .on_action(move |_: &SelectAll, _, cx| all.update(cx, |f, cx| f.select_all(cx)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1382,5 +1423,34 @@ mod tests {
                 assert_eq!(f.content_index(shown.len()), f.content.len());
             })
         });
+    }
+
+    /// The Edit menu's items reach the focused field through actions, as its keys do on a
+    /// Mac; with no field focused, the keys bound to them go on to the app.
+    #[test]
+    fn the_edit_menu_acts_on_the_focused_field() {
+        use gpui::KeyBinding;
+
+        use super::{Copy, Paste, SelectAll};
+
+        let mut b = Bench::new(false);
+        b.cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-c", Copy, None),
+                KeyBinding::new("cmd-a", SelectAll, None),
+            ])
+        });
+        b.focus("field");
+        b.keys("h i cmd-a cmd-c");
+        let copied =
+            b.cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(copied.as_deref(), Some("hi"));
+        b.keys("end");
+        b.win(|window, cx| window.dispatch_action(Box::new(Paste), cx));
+        assert_eq!(b.text(), "hihi", "Paste from the menu");
+        assert!(b.root_keys().is_empty());
+
+        b.keys("escape cmd-a");
+        assert_eq!(b.root_keys(), ["a"], "⌘A with no field is the app's");
     }
 }
