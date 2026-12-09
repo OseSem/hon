@@ -84,10 +84,12 @@ pub fn frame(content: AnyElement, window: &mut Window) -> AnyElement {
 /// The strip or corner of the band that resizes by `edge`.
 fn grip(edge: ResizeEdge) -> impl IntoElement {
     let inset = px(INSET);
-    let d = div().absolute().on_mouse_down(MouseButton::Left, move |_, window, cx| {
-        cx.stop_propagation();
-        window.start_window_resize(edge);
-    });
+    let d = div()
+        .absolute()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            window.start_window_resize(edge);
+        });
     let d = match edge {
         ResizeEdge::Top => d.top_0().left(inset).right(inset).h(inset),
         ResizeEdge::Bottom => d.bottom_0().left(inset).right(inset).h(inset),

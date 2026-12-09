@@ -131,6 +131,11 @@ impl Root {
         }
         root.steps(steps, window, cx);
         window.focus(&root.focus, cx);
+        ui::input::set_home(root.focus.clone());
+        // An input that goes while it has the keyboard takes it nowhere: the keys would
+        // reach no handler of the app's.
+        cx.on_focus_lost(window, |root, window, cx| window.focus(&root.focus, cx))
+            .detach();
         root
     }
 

@@ -11,8 +11,9 @@
 //! The id finds it from `update`: `task::widget::focus(SEARCH_INPUT)` puts the caret in it,
 //! now or as soon as it's drawn. Typing, IME composition, the arrows, Home and End (with
 //! Shift to select), ⌘A/⌘C/⌘X/⌘V (Ctrl elsewhere), Backspace and Delete work as usual; Enter
-//! calls `on_submit` and Escape lets go of the focus. While an input has the focus, the
-//! app's own shortcuts are off ([`typing`]).
+//! calls `on_submit`. Escape, or a press anywhere outside the input, hands the keyboard back
+//! to the window's root ([`set_home`]). While an input has the focus, the app's own
+//! shortcuts are off ([`typing`]).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -41,6 +42,9 @@ pub struct Ink {
 thread_local! {
     static FOCUS: RefCell<HashMap<String, FocusHandle>> = RefCell::new(HashMap::new());
     static PENDING: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Where the keyboard goes when an input lets go of it: the root's own focus, which the
+    /// app's key handlers hang off.
+    static HOME: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
 }
 
 /// Puts the keyboard focus in the input `id`, or in it once it's drawn.
@@ -55,6 +59,19 @@ pub fn focus(id: &str, window: &mut Window, cx: &mut App) {
 /// Whether a text input has the keyboard focus, so keys are for it.
 pub fn typing(window: &Window) -> bool {
     FOCUS.with_borrow(|f| f.values().any(|h| h.is_focused(window)))
+}
+
+/// Sets where the keyboard goes when an input lets go of it.
+pub fn set_home(handle: FocusHandle) {
+    HOME.set(Some(handle));
+}
+
+/// Hands the keyboard back to the root, or to nothing when there's no root.
+pub fn release(window: &mut Window, cx: &mut App) {
+    match HOME.with_borrow(Clone::clone) {
+        Some(home) => window.focus(&home, cx),
+        None => window.blur(cx),
+    }
 }
 
 #[derive(IntoElement)]
@@ -197,6 +214,7 @@ impl RenderOnce for TextInput {
         let moved = field.clone();
         let up = field.clone();
         let up_out = field.clone();
+        let out = focus.clone();
         let outer = super::text::font_of(self.outer, self.font)
             .text_size(px(self.size))
             .line_height(super::text::line_height());
@@ -223,6 +241,13 @@ impl RenderOnce for TextInput {
             })
             .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
                 up_out.update(cx, |f, _| f.selecting = false);
+            })
+            // Buttons keep a press to themselves, so the root never takes the focus back on
+            // its own.
+            .on_mouse_down_out(move |_, window, cx| {
+                if out.is_focused(window) {
+                    release(window, cx);
+                }
             })
             .child(Line { field })
     }
@@ -307,7 +332,7 @@ impl Field {
                 true
             }
             "escape" => {
-                window.blur(cx);
+                release(window, cx);
                 cx.notify();
                 true
             }
@@ -796,5 +821,225 @@ impl Element for Line {
             f.last_layout = Some(line);
             f.last_bounds = Some(text);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui::prelude::FluentBuilder;
+    use gpui::{
+        AppContext, Context, FocusHandle, HeadlessAppContext, InteractiveElement, IntoElement,
+        KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+        ParentElement, PlatformInput, Render, Styled, Window, WindowHandle, div, point, px,
+    };
+
+    use super::super::{Look, button};
+    use super::{set_home, text_input, typing};
+
+    /// A root as hon's: it takes the keys the inputs leave, and only while nobody types.
+    struct Probe {
+        focus: FocusHandle,
+        shown: bool,
+        keys: Vec<String>,
+        text: Rc<RefCell<String>>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let text = self.text.clone();
+            div()
+                .id("root")
+                .track_focus(&self.focus)
+                .size_full()
+                .on_key_down(cx.listener(|p, e: &KeyDownEvent, window, _| {
+                    if !typing(window) {
+                        p.keys.push(e.keystroke.key.clone());
+                    }
+                }))
+                .when(self.shown, |d| {
+                    d.child(
+                        text_input("field", &self.text.borrow(), "")
+                            .on_input(Rc::new(move |s, window, _| {
+                                *text.borrow_mut() = s;
+                                window.refresh();
+                            }))
+                            .w(px(200.))
+                            .h(px(30.)),
+                    )
+                })
+                .child(
+                    button("button", |_| Look::default(), Some(Rc::new(|_, _| {})))
+                        .absolute()
+                        .left(px(300.))
+                        .top_0()
+                        .size(px(40.)),
+                )
+        }
+    }
+
+    struct Bench {
+        cx: HeadlessAppContext,
+        window: WindowHandle<Probe>,
+    }
+
+    impl Bench {
+        /// With `fallback`, the probe takes the keyboard back when an input goes with it,
+        /// as the root does; without, only the input's own letting go hands it back.
+        fn new(fallback: bool) -> Bench {
+            let text = Arc::new(gpui::NoopTextSystem::new());
+            let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+            let window = cx
+                .open_window(gpui::size(px(600.), px(200.)), |window, cx| {
+                    cx.new(|cx| {
+                        let focus = cx.focus_handle();
+                        window.focus(&focus, cx);
+                        set_home(focus.clone());
+                        if fallback {
+                            cx.on_focus_lost(window, |p: &mut Probe, window, cx| {
+                                window.focus(&p.focus, cx)
+                            })
+                            .detach();
+                        }
+                        Probe {
+                            focus,
+                            shown: true,
+                            keys: Vec::new(),
+                            text: Rc::default(),
+                        }
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+            Bench { cx, window }
+        }
+
+        fn with<R>(
+            &mut self,
+            f: impl FnOnce(&mut Probe, &mut Window, &mut Context<Probe>) -> R,
+        ) -> R {
+            let r = self.window.update(&mut self.cx, f).unwrap();
+            self.cx.run_until_parked();
+            r
+        }
+
+        /// Runs `f` on the window, with the probe free for its listeners to update.
+        fn win<R>(&mut self, f: impl FnOnce(&mut Window, &mut gpui::App) -> R) -> R {
+            let r = self
+                .cx
+                .update_window(self.window.into(), |_, window, cx| f(window, cx))
+                .unwrap();
+            self.cx.run_until_parked();
+            r
+        }
+
+        fn focus(&mut self, id: &'static str) {
+            self.win(|window, cx| super::focus(id, window, cx));
+        }
+
+        fn keys(&mut self, keys: &'static str) {
+            for key in keys.split(' ') {
+                let key = Keystroke::parse(key).unwrap();
+                self.win(|window, cx| {
+                    window.dispatch_keystroke(key, cx);
+                });
+            }
+        }
+
+        fn click(&mut self, x: f32, y: f32) {
+            let position = point(px(x), px(y));
+            self.win(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            });
+        }
+
+        fn show(&mut self, shown: bool) {
+            self.with(|p, _, cx| {
+                p.shown = shown;
+                cx.notify();
+            });
+        }
+
+        fn typing(&mut self) -> bool {
+            self.win(|window, _| typing(window))
+        }
+
+        /// The keys the root got, taken.
+        fn root_keys(&mut self) -> Vec<String> {
+            self.with(|p, _, _| std::mem::take(&mut p.keys))
+        }
+
+        fn text(&mut self) -> String {
+            self.with(|p, _, _| p.text.borrow().clone())
+        }
+    }
+
+    #[test]
+    fn escape_hands_the_keyboard_back_to_the_root() {
+        let mut b = Bench::new(false);
+        b.focus("field");
+        b.keys("h i");
+        assert_eq!(b.text(), "hi");
+        assert!(b.root_keys().is_empty(), "the root left the typing alone");
+        b.keys("escape");
+        assert!(!b.typing(), "the input let go");
+        b.keys("j escape");
+        assert_eq!(
+            b.root_keys(),
+            ["j", "escape"],
+            "the root has the keys again"
+        );
+        assert_eq!(b.text(), "hi");
+    }
+
+    #[test]
+    fn a_press_outside_the_input_lets_go_of_it() {
+        let mut b = Bench::new(false);
+        b.focus("field");
+        b.keys("a");
+        b.click(320., 20.);
+        assert!(
+            !b.typing(),
+            "a button's press took the keyboard from the input"
+        );
+        b.keys("j");
+        assert_eq!(b.root_keys(), ["j"]);
+        assert_eq!(b.text(), "a");
+
+        b.click(20., 15.);
+        assert!(b.typing(), "a press in the input takes the keyboard");
+        b.click(500., 150.);
+        assert!(!b.typing(), "so does a press on bare background");
+    }
+
+    #[test]
+    fn an_input_that_goes_takes_the_keyboard_with_it_no_more() {
+        let mut b = Bench::new(true);
+        b.focus("field");
+        b.show(false);
+        assert!(!b.typing());
+        b.keys("j");
+        assert_eq!(b.root_keys(), ["j"], "the root has the keys again");
     }
 }
