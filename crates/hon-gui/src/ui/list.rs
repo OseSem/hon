@@ -18,8 +18,9 @@
 //! the app inside the builder with `crate::read_app(cx, |app| …)`, which is free: gpui calls
 //! the builder during layout, when nothing has the app borrowed.
 //!
-//! The list scrolls on its own and is reachable from `update` by its id, as a
-//! [`scrollable`](super::scroll) is: `task::widget::scroll_to("chapters", …)`.
+//! The list scrolls on its own, with the same scrollbar as a [`scrollable`](super::scroll),
+//! and is reachable from `update` by its id as a scrollable is:
+//! `task::widget::scroll_to("chapters", …)`.
 
 use std::ops::Range;
 
@@ -73,11 +74,8 @@ impl RenderOnce for Rows {
             }
             h.entry(key.clone()).or_default().clone()
         });
-        super::scroll::adopt(
-            &key,
-            handle.0.borrow().base_handle.clone(),
-            window.current_view(),
-        );
+        let base = handle.0.borrow().base_handle.clone();
+        super::scroll::adopt(&key, base.clone(), window.current_view());
         let row = self.row;
         let list = uniform_list(
             self.id,
@@ -88,6 +86,9 @@ impl RenderOnce for Rows {
         )
         .track_scroll(&handle)
         .size_full();
-        self.outer.child(list)
+        self.outer
+            .relative()
+            .child(list)
+            .child(super::scroll::Bar::new(format!("{key}-bar"), base))
     }
 }
