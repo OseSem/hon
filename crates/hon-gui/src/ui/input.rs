@@ -24,7 +24,7 @@ use gpui::{
     Entity, EntityInputHandler, FocusHandle, GlobalElementId, InteractiveElement, IntoElement,
     KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels,
     Point, RenderOnce, ShapedLine, SharedString, Style, StyleRefinement, Styled, TextRun,
-    UTF16Selection, UnderlineStyle, Window, div, fill, point, px, relative, size,
+    UTF16Selection, UnderlineStyle, WeakFocusHandle, Window, div, fill, point, px, relative, size,
 };
 
 use super::{Handler, Look, ValueHandler};
@@ -40,25 +40,42 @@ pub struct Ink {
 }
 
 thread_local! {
-    static FOCUS: RefCell<HashMap<String, FocusHandle>> = RefCell::new(HashMap::new());
-    static PENDING: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Each input's focus, by id, as last drawn. A field that stops being drawn loses its
+    /// state, and one drawn again later has a new handle.
+    static FOCUS: RefCell<HashMap<String, WeakFocusHandle>> = RefCell::new(HashMap::new());
+    /// An input to focus once it's drawn, and how many more root frames to wait for it.
+    static PENDING: RefCell<Option<(String, u8)>> = const { RefCell::new(None) };
     /// Where the keyboard goes when an input lets go of it: the root's own focus, which the
     /// app's key handlers hang off.
     static HOME: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
 }
 
+/// Root frames a focus request waits for its input to be drawn. The frame right after the
+/// message that asked for it draws the new screen; a request still waiting after that is
+/// for an input that isn't there.
+const PENDING_FRAMES: u8 = 1;
+
 /// Puts the keyboard focus in the input `id`, or in it once it's drawn.
 pub fn focus(id: &str, window: &mut Window, cx: &mut App) {
-    let handle = FOCUS.with_borrow(|f| f.get(id).cloned());
+    let handle = FOCUS
+        .with_borrow(|f| f.get(id).and_then(WeakFocusHandle::upgrade))
+        .filter(|h| h.is_rendered(window));
     match handle {
-        Some(h) => window.focus(&h, cx),
-        None => PENDING.set(Some(id.to_string())),
+        Some(h) => {
+            PENDING.set(None);
+            window.focus(&h, cx);
+        }
+        None => PENDING.set(Some((id.to_string(), PENDING_FRAMES))),
     }
 }
 
 /// Whether a text input has the keyboard focus, so keys are for it.
 pub fn typing(window: &Window) -> bool {
-    FOCUS.with_borrow(|f| f.values().any(|h| h.is_focused(window)))
+    FOCUS.with_borrow(|f| {
+        f.values()
+            .filter_map(WeakFocusHandle::upgrade)
+            .any(|h| h.is_focused(window))
+    })
 }
 
 /// Sets where the keyboard goes when an input lets go of it.
@@ -72,6 +89,16 @@ pub fn release(window: &mut Window, cx: &mut App) {
         Some(home) => window.focus(&home, cx),
         None => window.blur(cx),
     }
+}
+
+/// Counts a root frame against a waiting focus request, and drops it once it has waited
+/// long enough. The root calls this as it draws, before the inputs are.
+pub fn frame() {
+    PENDING.with_borrow_mut(|p| match p {
+        Some((_, 0)) => *p = None,
+        Some((_, left)) => *left -= 1,
+        None => {}
+    });
 }
 
 #[derive(IntoElement)]
@@ -201,9 +228,10 @@ impl RenderOnce for TextInput {
         });
         let id = self.id.to_string();
         FOCUS.with_borrow_mut(|f| {
-            f.insert(id.clone(), focus.clone());
+            f.retain(|_, h| h.upgrade().is_some());
+            f.insert(id.clone(), focus.downgrade());
         });
-        if PENDING.with_borrow(|p| p.as_deref() == Some(id.as_str())) {
+        if PENDING.with_borrow(|p| p.as_ref().is_some_and(|(p, _)| *p == id)) {
             PENDING.set(None);
             let focus = focus.clone();
             window.defer(cx, move |window, cx| window.focus(&focus, cx));
@@ -850,6 +878,7 @@ mod tests {
 
     impl Render for Probe {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            super::frame();
             let text = self.text.clone();
             div()
                 .id("root")
@@ -1041,5 +1070,38 @@ mod tests {
         assert!(!b.typing());
         b.keys("j");
         assert_eq!(b.root_keys(), ["j"], "the root has the keys again");
+    }
+
+    /// An input drawn before, gone, then asked for in the same update that brings it back:
+    /// its old focus is dead, so the new one gets the keyboard once it's drawn.
+    #[test]
+    fn focusing_an_input_that_comes_back_focuses_the_new_one() {
+        let mut b = Bench::new(false);
+        b.focus("field");
+        b.keys("escape");
+        b.show(false);
+        b.with(|p, window, cx| {
+            p.shown = true;
+            super::focus("field", window, cx);
+            cx.notify();
+        });
+        assert!(b.typing(), "the input that came back has the keyboard");
+        b.keys("o k");
+        assert_eq!(b.text(), "ok");
+        assert!(b.root_keys().is_empty());
+    }
+
+    #[test]
+    fn a_focus_request_for_an_input_not_drawn_lapses() {
+        let mut b = Bench::new(false);
+        b.show(false);
+        b.focus("field");
+        for _ in 0..2 {
+            b.with(|_, _, cx| cx.notify());
+        }
+        b.show(true);
+        assert!(!b.typing(), "the input came too late to take the keyboard");
+        b.keys("j");
+        assert_eq!(b.root_keys(), ["j"]);
     }
 }
