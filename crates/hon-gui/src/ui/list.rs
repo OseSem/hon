@@ -65,7 +65,14 @@ impl Styled for Rows {
 impl RenderOnce for Rows {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let key = self.id.to_string();
-        let handle = HANDLES.with_borrow_mut(|h| h.entry(key.clone()).or_default().clone());
+        // A page forgotten since (`scroll::forget_pages`) starts again at its top.
+        let forgotten = !super::scroll::known(&key);
+        let handle = HANDLES.with_borrow_mut(|h| {
+            if forgotten {
+                h.remove(&key);
+            }
+            h.entry(key.clone()).or_default().clone()
+        });
         super::scroll::adopt(
             &key,
             handle.0.borrow().base_handle.clone(),
