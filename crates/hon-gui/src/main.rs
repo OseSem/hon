@@ -173,10 +173,13 @@ fn window_options(cx: &gpui::App) -> gpui::WindowOptions {
             gpui::px(MIN_WINDOW.width),
             gpui::px(MIN_WINDOW.height),
         )),
+        // Elsewhere the system's title bar stays: on Windows a hidden one takes the caption
+        // buttons and the window's move with it.
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("hon".into()),
-            appears_transparent: true,
-            traffic_light_position: Some(gpui::point(gpui::px(12.), gpui::px(12.))),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos")
+                .then(|| gpui::point(gpui::px(12.), gpui::px(12.))),
         }),
         // See-through on macOS, so glass can be turned on and off while hon runs.
         window_background: if cfg!(target_os = "macos") {
