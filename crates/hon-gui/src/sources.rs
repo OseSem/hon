@@ -7,16 +7,22 @@
 
 use std::path::PathBuf;
 
-use gpui::{AnyElement, IntoElement};
+use gpui::prelude::FluentBuilder;
+use gpui::{AnyElement, Div, IntoElement, ParentElement, Styled, div, px};
 use hon_core::db::Db;
 use hon_core::plugins::runtime::display_text;
 use hon_core::plugins::store::{RepoInfo, SourceRow, Status, Store, UpdateReport};
 use tokio::runtime::Handle;
 
 use crate::task::Task;
-use crate::views::common::placeholder;
+use crate::theme::{self, Color, alpha, colors, icon};
+use crate::ui::{self, Handler, Look, input::TextInput};
+use crate::views::common::{column, fill, row, seg_text, segmented};
+use crate::{Message, send, send_with};
 
 const REPO_INPUT: &str = "repo-location";
+const KEY_INPUT: &str = "repo-key";
+const SEARCH_INPUT: &str = "source-search";
 
 /// Which sources the list shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,13 +101,11 @@ impl Op {
 }
 
 /// A source as the list shows it: the row that speaks for it, and every repo's row for it.
-#[allow(dead_code, reason = "phase B draws the screens that use these")]
 struct Listed<'a> {
     row: &'a SourceRow,
     offers: Vec<&'a SourceRow>,
 }
 
-#[allow(dead_code, reason = "phase B draws the screens that use these")]
 impl Listed<'_> {
     /// More than one repo offers it and none of them is installed, so installing asks which.
     fn asks(&self) -> bool {
@@ -343,7 +347,6 @@ impl Page {
 
     /// The sources the tab and the search leave, one each however many repos offer it. The
     /// search matches the name, id, repo or language, ignoring case.
-    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     fn shown(&self) -> Vec<Listed<'_>> {
         let query = self.search.trim().to_lowercase();
         let matches = |r: &SourceRow| {
@@ -380,7 +383,6 @@ impl Page {
         out
     }
 
-    #[allow(dead_code, reason = "phase B draws the screens that use these")]
     fn idle(&self) -> bool {
         self.busy.is_none()
     }
@@ -391,18 +393,580 @@ impl Page {
     }
 
     /// The sources screen. Its messages go out as `Message::Sources(msg)`.
-    ///
-    /// Phase B ports this screen; until then it shows its name. The iced version is in git
-    /// (`crates/hon-gui/src/sources.rs` on main).
     pub fn view(&self) -> AnyElement {
-        placeholder("Sources").into_any_element()
+        let updates = self
+            .rows
+            .iter()
+            .filter(|r| r.status == Status::UpdateAvailable)
+            .count();
+        let check = ui::button(
+            "sources-check",
+            theme::secondary,
+            (self.idle() && !self.repos.is_empty()).then(|| go(Msg::UpdateAll)),
+        )
+        .px(px(20.))
+        .py(px(10.))
+        .gap(px(8.))
+        .child(ui::icon(icon::REFRESH, 15.))
+        .child(ui::text(
+            if self.busy == Some(Busy::Updating) {
+                "Checking…"
+            } else {
+                "Check for updates"
+            },
+            14.,
+            theme::BOLD,
+        ));
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap(px(24.))
+            .child(
+                column(6.)
+                    .flex_1()
+                    .min_w_0()
+                    .child(ui::text("Sources", 38., theme::BLACK))
+                    .child(
+                        ui::text(
+                            "Sources come from repos other people maintain. hon ships none: \
+                             add a repo, then install the sources you want from it.",
+                            14.,
+                            theme::BODY,
+                        )
+                        .text_color(colors().muted),
+                    ),
+            )
+            .child(check);
+        column(18.)
+            .w_full()
+            .max_w(px(920.))
+            .child(header)
+            .children(self.status())
+            .child(self.repos_section())
+            .child(self.sources_section(updates))
+            .into_any_element()
+    }
+
+    /// What the last change did, or why it failed.
+    fn status(&self) -> Option<Div> {
+        let (glyph, color, message) = match (&self.error, &self.notice) {
+            (Some(e), _) => (icon::ALERT, colors().danger, e.as_str()),
+            (None, Some(n)) => (icon::CIRCLE_CHECK, colors().accent, n.as_str()),
+            (None, None) => return None,
+        };
+        Some(
+            theme::fill(alpha(color, 0.1), 10.)
+                .on(row(12.))
+                .w_full()
+                .px(px(16.))
+                .py(px(12.))
+                .child(ui::icon(glyph, 16.).text_color(color))
+                .child(
+                    ui::text(message.to_string(), 13., theme::BODY)
+                        .flex_1()
+                        .min_w_0(),
+                ),
+        )
     }
 
     /// Adding a repo, with what came of it and the repos added: for the welcome.
     #[allow(dead_code, reason = "phase B draws the screens that use these")]
     pub fn add_form(&self) -> AnyElement {
-        placeholder("Add a repo").into_any_element()
+        column(14.)
+            .w_full()
+            .child(self.repo_form())
+            .children(self.status())
+            .child(self.repo_list())
+            .into_any_element()
     }
+
+    fn repo_list(&self) -> Div {
+        column(2.).w_full().children(
+            self.repos
+                .iter()
+                .enumerate()
+                .map(|(i, r)| self.repo_row(i, r)),
+        )
+    }
+
+    fn repos_section(&self) -> Div {
+        let body = column(16.).w_full().child(self.repo_form());
+        let body = if self.repos.is_empty() {
+            body.child(ui::text("No repos yet.", 13., theme::BODY).text_color(colors().muted))
+        } else {
+            body.child(self.repo_list())
+        };
+        section("Repos", body)
+    }
+
+    fn repo_form(&self) -> Div {
+        let location = ui::text_input(
+            REPO_INPUT,
+            &self.location,
+            "Repo address: an https URL, a folder, or a git URL",
+        )
+        .on_input(send_with(|s| Message::Sources(Msg::Location(s))))
+        .on_submit(go(Msg::AddRepo))
+        .look(theme::search)
+        .font(theme::BODY, 14.)
+        .w_full()
+        .h(px(38.))
+        .pl(px(41.))
+        .pr(px(16.));
+        let adding = self.busy == Some(Busy::Adding);
+        let add = ui::button(
+            "repo-add",
+            theme::primary,
+            (self.idle() && !self.location.trim().is_empty()).then(|| go(Msg::AddRepo)),
+        )
+        .px(px(20.))
+        .py(px(10.))
+        .gap(px(8.))
+        .child(ui::icon(icon::PLUS, 15.))
+        .child(ui::text(
+            if adding { "Adding…" } else { "Add repo" },
+            14.,
+            theme::BOLD,
+        ));
+        let key = ui::text_input(
+            KEY_INPUT,
+            &self.key,
+            "Signing key, only for a repo without key.pub",
+        )
+        .on_input(send_with(|s| Message::Sources(Msg::Key(s))))
+        .on_submit(go(Msg::AddRepo))
+        .look(theme::search)
+        .font(theme::BODY, 13.)
+        .w_full()
+        .h(px(33.))
+        .pl(px(40.))
+        .pr(px(16.));
+        let fetch = segmented(vec![
+            seg_text(
+                "repo-download",
+                "Download",
+                !self.git,
+                Message::Sources(Msg::Git(false)),
+            ),
+            seg_text(
+                "repo-git",
+                "git clone",
+                self.git,
+                Message::Sources(Msg::Git(true)),
+            ),
+        ]);
+        column(10.)
+            .w_full()
+            .child(
+                row(10.)
+                    .w_full()
+                    .child(field(
+                        location,
+                        if self.git { icon::GIT } else { icon::GLOBE },
+                        15.,
+                        None,
+                    ))
+                    .child(add),
+            )
+            .child(
+                row(10.)
+                    .w_full()
+                    .child(field(key, icon::KEY, 14., None))
+                    .child(fetch),
+            )
+            .child(
+                ui::text(
+                    "hon pins the repo's signing key when you add it, and only installs files \
+                     that key signed. Use git clone for a private repo your git can reach.",
+                    12.,
+                    theme::BODY,
+                )
+                .text_color(colors().faint),
+            )
+    }
+
+    fn repo_row(&self, i: usize, repo: &RepoInfo) -> Div {
+        let glyph = if repo.location.starts_with("git:") {
+            icon::GIT
+        } else if repo.location.starts_with("https://") {
+            icon::GLOBE
+        } else {
+            icon::FOLDER
+        };
+        let offered = self.rows.iter().filter(|r| r.repo == repo.name).count();
+        let installed = self
+            .rows
+            .iter()
+            .filter(|r| r.repo == repo.name && r.installed.is_some())
+            .count();
+        let count = match (offered, installed) {
+            (1, 0) => "1 source".to_string(),
+            (n, 0) => format!("{n} sources"),
+            (n, i) => format!("{i} of {n} installed"),
+        };
+        let faint = colors().faint;
+        let actions = if self.confirm.as_deref() == Some(&repo.location) {
+            let warning = match installed {
+                0 => "Remove this repo?".to_string(),
+                1 => "Remove it and its installed source?".to_string(),
+                n => format!("Remove it and its {n} installed sources?"),
+            };
+            row(8.)
+                .flex_none()
+                .child(ui::text(warning, 13., theme::BODY).text_color(colors().muted))
+                .child(
+                    ui::button(
+                        ("repo-cancel", i),
+                        theme::ghost,
+                        Some(go(Msg::CancelRemove)),
+                    )
+                    .px(px(12.))
+                    .py(px(6.))
+                    .child(ui::text("Cancel", 13., theme::SEMI)),
+                )
+                .child(
+                    ui::button(
+                        ("repo-remove", i),
+                        danger,
+                        Some(go(Msg::RemoveRepo(repo.location.clone()))),
+                    )
+                    .px(px(14.))
+                    .py(px(6.))
+                    .child(ui::text("Remove", 13., theme::BOLD)),
+                )
+        } else {
+            row(14.)
+                .flex_none()
+                .child(ui::text(count, 12., theme::BODY).text_color(faint))
+                .child(trash(
+                    ("repo-ask-remove", i),
+                    self.idle()
+                        .then(|| go(Msg::AskRemoveRepo(repo.location.clone()))),
+                ))
+        };
+        row(14.)
+            .w_full()
+            .py(px(10.))
+            .overflow_hidden()
+            .child(tile(glyph, colors().muted))
+            .child(
+                column(3.)
+                    .flex_1()
+                    .min_w_0()
+                    .child(ui::text(repo.name.clone(), 15., theme::SEMI))
+                    .child(
+                        ui::text(repo.location.clone(), 12., theme::BODY)
+                            .text_color(faint)
+                            .whitespace_nowrap()
+                            .overflow_hidden(),
+                    ),
+            )
+            .child(actions)
+    }
+
+    fn sources_section(&self, updates: usize) -> Div {
+        let installed = self.rows.iter().filter(|r| r.installed.is_some()).count();
+        let tabs = row(8.)
+            .w_full()
+            .child(tab("All".to_string(), self.filter, Filter::All))
+            .child(tab(
+                format!("Installed {installed}"),
+                self.filter,
+                Filter::Installed,
+            ))
+            .child(tab(
+                format!("Updates {updates}"),
+                self.filter,
+                Filter::Updates,
+            ))
+            .child(fill())
+            .child(ui::text("NSFW", 12., theme::BODY).text_color(colors().muted))
+            .child(segmented(vec![
+                seg_text(
+                    "nsfw-hide",
+                    "Hide",
+                    !self.nsfw,
+                    Message::Sources(Msg::Nsfw(false)),
+                ),
+                seg_text(
+                    "nsfw-show",
+                    "Show",
+                    self.nsfw,
+                    Message::Sources(Msg::Nsfw(true)),
+                ),
+            ]));
+
+        let search = ui::text_input(SEARCH_INPUT, &self.search, "Search sources")
+            .on_input(send_with(|s| Message::Sources(Msg::Search(s))))
+            .look(theme::search)
+            .font(theme::BODY, 14.)
+            .w_full()
+            .h(px(36.))
+            .pl(px(41.))
+            .pr(px(40.));
+        let clear = (!self.search.is_empty()).then(|| go(Msg::Search(String::new())));
+        let search = field(search, icon::SEARCH, 15., clear);
+
+        let shown = self.shown();
+        let query = self.search.trim();
+        let body = if shown.is_empty() {
+            let note = match (self.repos.is_empty(), self.filter) {
+                (true, _) => "Add a repo above to see the sources it offers.".to_string(),
+                _ if !query.is_empty() => format!("No sources match \u{201c}{query}\u{201d}."),
+                (false, Filter::All) => "Your repos offer no sources.".to_string(),
+                (false, Filter::Installed) => "Nothing installed yet.".to_string(),
+                (false, Filter::Updates) => "Everything is up to date.".to_string(),
+            };
+            ui::text(note, 13., theme::BODY).text_color(colors().muted)
+        } else {
+            column(2.)
+                .w_full()
+                .children(shown.iter().map(|l| self.source_row(l)))
+        };
+        let col = column(14.)
+            .w_full()
+            .when(!self.rows.is_empty(), |c| c.child(search))
+            .child(tabs)
+            .child(body);
+        section("Sources", col)
+    }
+
+    fn source_row(&self, listed: &Listed<'_>) -> Div {
+        let r = listed.row;
+        let working = self.busy.as_ref() == Some(&Busy::Source(r.id.clone()));
+        let version = match (r.installed, r.available) {
+            (Some(i), Some(a)) if i != a => format!("v{i} → v{a}"),
+            (Some(v), _) | (None, Some(v)) => format!("v{v}"),
+            (None, None) => String::new(),
+        };
+        let idle = self.idle();
+        let action = |name: &str, label: &'static str, msg: Msg, primary: bool| -> AnyElement {
+            let look = if primary {
+                theme::primary
+            } else {
+                theme::secondary
+            };
+            ui::button(format!("{name}:{}", r.id), look, idle.then(|| go(msg)))
+                .px(px(16.))
+                .py(px(7.))
+                .child(ui::text(label, 13., theme::BOLD))
+                .into_any_element()
+        };
+        let remove = || {
+            trash(
+                format!("remove:{}", r.id),
+                idle.then(|| go(Msg::Remove(r.id.clone()))),
+            )
+            .into_any_element()
+        };
+        let note = |s: &'static str| -> AnyElement {
+            ui::text(s, 12., theme::BODY)
+                .text_color(colors().faint)
+                .into_any_element()
+        };
+        let controls: Vec<AnyElement> = if working {
+            vec![note(if r.installed.is_some() {
+                "Updating…"
+            } else {
+                "Installing…"
+            })]
+        } else {
+            match r.status {
+                Status::Available if listed.asks() => vec![action(
+                    "install",
+                    "Install",
+                    Msg::ChooseRepo(r.id.clone()),
+                    true,
+                )],
+                Status::Available => vec![action(
+                    "install",
+                    "Install",
+                    Msg::Install(r.id.clone(), r.repo_location.clone()),
+                    true,
+                )],
+                Status::UpdateAvailable => vec![
+                    action("update", "Update", Msg::UpdateSource(r.id.clone()), true),
+                    remove(),
+                ],
+                Status::Installed => vec![note("Installed"), remove()],
+                Status::RemovedFromRepo => vec![note("Gone from its repo"), remove()],
+                Status::NeedsNewerHon => vec![note("Needs a newer hon")],
+                Status::LanguageNotSupported => vec![note("Language not supported yet")],
+            }
+        };
+        let (glyph, tint) = match r.status {
+            Status::Installed => (icon::PUZZLE, colors().accent),
+            Status::UpdateAvailable => (icon::DOWNLOADED, colors().accent),
+            Status::RemovedFromRepo => (icon::ALERT, colors().danger),
+            _ => (icon::PUZZLE, colors().faint),
+        };
+        let repo = if listed.asks() {
+            format!("In {} repos", listed.offers.len())
+        } else {
+            r.repo.clone()
+        };
+        let faint = colors().faint;
+        let small = |s: String| ui::text(s, 12., theme::BODY).text_color(faint);
+        let facts = row(8.)
+            .child(small(repo))
+            .child(small("·".into()))
+            .child(ui::text(r.lang.to_uppercase(), 11., theme::BOLD).text_color(colors().muted))
+            .when(!version.is_empty(), |f| {
+                f.child(small("·".into())).child(small(version))
+            });
+        let line = row(14.)
+            .w_full()
+            .child(tile(glyph, tint))
+            .child(
+                column(3.)
+                    .flex_1()
+                    .min_w_0()
+                    .child(ui::text(r.name.clone(), 15., theme::SEMI))
+                    .child(facts),
+            )
+            .child(row(10.).flex_none().children(controls));
+        column(12.)
+            .w_full()
+            .py(px(8.))
+            .child(line)
+            .when(self.choosing.as_deref() == Some(&r.id) && !working, |b| {
+                b.child(self.repo_choice(listed))
+            })
+    }
+
+    /// The repos offering a source, to install it from one of them.
+    fn repo_choice(&self, listed: &Listed<'_>) -> Div {
+        let mut options = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.));
+        for offer in &listed.offers {
+            let version = offer
+                .available
+                .map(|v| format!(" · v{v}"))
+                .unwrap_or_default();
+            let usable = offer.status == Status::Available;
+            let label = if usable {
+                format!("{}{version}", offer.repo)
+            } else {
+                format!("{}{version} · {}", offer.repo, offer.status)
+            };
+            options = options.child(
+                ui::button(
+                    format!("from:{}:{}", offer.id, offer.repo_location),
+                    theme::secondary,
+                    usable.then(|| go(Msg::Install(offer.id.clone(), offer.repo_location.clone()))),
+                )
+                .px(px(14.))
+                .py(px(7.))
+                .child(ui::text(label, 13., theme::SEMI)),
+            );
+        }
+        options = options.child(
+            ui::button("choose-cancel", theme::ghost, Some(go(Msg::CancelChoose)))
+                .px(px(12.))
+                .py(px(7.))
+                .child(ui::text("Cancel", 13., theme::SEMI)),
+        );
+        column(10.)
+            .pl(px(54.))
+            .child(
+                ui::text("Install from which repo?", 13., theme::BODY).text_color(colors().muted),
+            )
+            .child(options)
+    }
+}
+
+/// A handler that sends `msg` to the sources page.
+fn go(msg: Msg) -> Handler {
+    send(Message::Sources(msg))
+}
+
+/// A text input with `glyph` at its start and, given `clear`, an x at its end that clears it.
+fn field(input: TextInput, glyph: char, size: f32, clear: Option<Handler>) -> Div {
+    let clear = clear.map(|on| {
+        div()
+            .absolute()
+            .right(px(8.))
+            .top_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .child(
+                ui::button("search-clear", theme::round_icon(false), Some(on))
+                    .p(px(6.))
+                    .child(ui::icon(icon::CLOSE, 13.)),
+            )
+    });
+    div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .child(input)
+        .child(
+            div()
+                .absolute()
+                .left(px(16.))
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(ui::icon(glyph, size).text_color(colors().muted)),
+        )
+        .children(clear)
+}
+
+fn section(title: &'static str, body: Div) -> Div {
+    theme::fill(colors().surface, 14.)
+        .on(column(14.))
+        .w_full()
+        .px(px(26.))
+        .py(px(22.))
+        .child(ui::text(title, 20., theme::HEAVY))
+        .child(body)
+}
+
+/// An icon in a rounded square, the way a row starts.
+fn tile(glyph: char, tint: Color) -> Div {
+    theme::fill(alpha(colors().text, 0.06), 10.)
+        .on(div())
+        .size(px(40.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(ui::icon(glyph, 18.).text_color(tint))
+}
+
+fn trash(id: impl Into<gpui::ElementId>, on: Option<Handler>) -> gpui::Stateful<Div> {
+    ui::button(id, theme::round_icon(false), on)
+        .p(px(8.))
+        .child(ui::icon(icon::TRASH, 15.))
+}
+
+fn tab(label: String, filter: Filter, this: Filter) -> gpui::Stateful<Div> {
+    let id = match this {
+        Filter::All => "tab-all",
+        Filter::Installed => "tab-installed",
+        Filter::Updates => "tab-updates",
+    };
+    ui::button(id, theme::tab(filter == this), Some(go(Msg::Filter(this))))
+        .px(px(14.))
+        .py(px(6.))
+        .child(ui::text(label, 13., theme::SEMI))
+}
+
+/// A destructive confirmation: a red pill.
+fn danger(status: ui::Status) -> Look {
+    let a = match status {
+        ui::Status::Hovered => 0.9,
+        ui::Status::Pressed => 0.75,
+        _ => 1.0,
+    };
+    Look::fill(alpha(colors().danger, a), 100.).text(colors().bg)
 }
 
 #[cfg(test)]
@@ -657,6 +1221,134 @@ mod tests {
         assert!(!shown[0].asks());
     }
 
+    /// Keys typed into the page's inputs come out as the page's messages, the whole text
+    /// each time: typing, Backspace, a selection deleted, a paste, and Enter to add the repo.
+    /// The app's root can't start in a test thread (its theme watcher wants the main
+    /// thread), so the inputs here hand their messages to a log the way `send_with` hands
+    /// them to `update`, and draw what was sent, as the page does.
+    #[test]
+    fn typing_into_the_inputs_sends_their_text() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        use gpui::{
+            AppContext, ClipboardItem, Context, HeadlessAppContext, Keystroke, Render, Window,
+        };
+
+        #[derive(Default)]
+        struct Form {
+            search: String,
+            location: String,
+            sent: Vec<Msg>,
+        }
+        struct View(Rc<RefCell<Form>>);
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let form = self.0.borrow();
+                let send = |f: fn(String) -> Msg| -> ui::ValueHandler<String> {
+                    let form = self.0.clone();
+                    Rc::new(move |s, window, _| {
+                        let msg = f(s);
+                        let mut form = form.borrow_mut();
+                        match &msg {
+                            Msg::Search(s) => form.search = s.clone(),
+                            Msg::Location(s) => form.location = s.clone(),
+                            _ => {}
+                        }
+                        form.sent.push(msg);
+                        window.refresh();
+                    })
+                };
+                let submit: Handler = {
+                    let form = self.0.clone();
+                    Rc::new(move |_, _| form.borrow_mut().sent.push(Msg::AddRepo))
+                };
+                column(10.)
+                    .w(px(600.))
+                    .child(
+                        ui::text_input(SEARCH_INPUT, &form.search, "Search sources")
+                            .on_input(send(Msg::Search))
+                            .h(px(36.)),
+                    )
+                    .child(
+                        ui::text_input(REPO_INPUT, &form.location, "Repo address")
+                            .on_input(send(Msg::Location))
+                            .on_submit(submit)
+                            .h(px(36.)),
+                    )
+            }
+        }
+
+        let form = Rc::new(RefCell::new(Form::default()));
+        let text = Arc::new(gpui::NoopTextSystem::new());
+        let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+        let view = View(form.clone());
+        let window = cx
+            .open_window(gpui::size(px(800.), px(200.)), |_, cx| cx.new(|_| view))
+            .unwrap();
+        cx.run_until_parked();
+        let focus = |cx: &mut HeadlessAppContext, id: &'static str| {
+            cx.update_window(window.into(), |_, window, cx| {
+                ui::input::focus(id, window, cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let keys = |cx: &mut HeadlessAppContext, keys: &'static str| {
+            for key in keys.split(' ') {
+                let key = Keystroke::parse(key).unwrap();
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.dispatch_keystroke(key, cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+        };
+        let last = |form: &Rc<RefCell<Form>>| format!("{:?}", form.borrow().sent.last());
+
+        focus(&mut cx, SEARCH_INPUT);
+        keys(&mut cx, "m a n g x");
+        assert_eq!(last(&form), r#"Some(Search("mangx"))"#);
+        assert_eq!(form.borrow().sent.len(), 5, "one message a key");
+        keys(&mut cx, "backspace");
+        assert_eq!(last(&form), r#"Some(Search("mang"))"#);
+        keys(&mut cx, "left left shift-left delete");
+        assert_eq!(last(&form), r#"Some(Search("mng"))"#, "the selected a went");
+
+        focus(&mut cx, REPO_INPUT);
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("/no/such".into())));
+        keys(
+            &mut cx,
+            if cfg!(target_os = "macos") {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            },
+        );
+        keys(&mut cx, "2");
+        assert_eq!(last(&form), r#"Some(Location("/no/such2"))"#);
+        assert_eq!(form.borrow().search, "mng", "the search kept its text");
+        keys(&mut cx, "enter");
+        assert_eq!(last(&form), "Some(AddRepo)");
+
+        // What the page makes of them.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let mut p = page();
+        for msg in std::mem::take(&mut form.borrow_mut().sent) {
+            if !matches!(msg, Msg::AddRepo) {
+                let _ = p.update(msg, &db, rt.handle());
+            }
+        }
+        assert_eq!(
+            (p.search.as_str(), p.location.as_str()),
+            ("mng", "/no/such2")
+        );
+    }
+
     #[test]
     fn nothing_starts_while_a_change_runs() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -718,9 +1410,12 @@ fn picker_snapshot() {
     p.choosing = Some("mangadex".into());
     let shot = crate::snapshots::render(960.0, 1000.0, move || {
         use gpui::{ParentElement, Styled};
+        // The page's colors, as the app's root gives them.
         gpui::div()
             .p(gpui::px(24.))
             .size_full()
+            .bg(colors().bg)
+            .text_color(colors().text)
             .child(p.view())
             .into_any_element()
     });
