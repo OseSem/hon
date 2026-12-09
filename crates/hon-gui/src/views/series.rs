@@ -110,6 +110,7 @@ fn page_view<W: 'static>(
 struct Stamp<'a> {
     palette: Palette,
     glass: bool,
+    cover_colors: bool,
     tab: u64,
     title: Cow<'a, str>,
     art: Option<Art<'a>>,
@@ -182,6 +183,7 @@ impl<'a> Stamp<'a> {
         Some(Stamp {
             palette: colors(),
             glass: theme::glass(),
+            cover_colors: theme::cover_colors(),
             tab: tab.id,
             title: Cow::Borrowed(&view.series.title),
             art,
@@ -213,6 +215,7 @@ impl<'a> Stamp<'a> {
         Stamp {
             palette: self.palette,
             glass: self.glass,
+            cover_colors: self.cover_colors,
             tab: self.tab,
             title: own(self.title),
             art: self.art.map(|a| Art {

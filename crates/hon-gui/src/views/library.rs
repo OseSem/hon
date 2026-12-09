@@ -210,6 +210,7 @@ pub fn library(app: &App, shelf: Shelf) -> AnyElement {
         items: items.into(),
         palette: colors(),
         glass: theme::glass(),
+        cover_colors: theme::cover_colors(),
     };
     // Under iced the toolbar and the body were 18 + 4 + 18 points apart.
     let top = div().w_full().flex().justify_center().flex_none().child(
@@ -354,6 +355,7 @@ pub struct BodyProps {
     items: Rc<[Shown]>,
     palette: Palette,
     glass: bool,
+    cover_colors: bool,
 }
 
 /// The covers or rows of a shelf: a cached entity.

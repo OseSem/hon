@@ -38,6 +38,8 @@ pub static TABS_RENDERS: AtomicUsize = AtomicUsize::new(0);
 pub struct Paint {
     palette: Palette,
     glass: bool,
+    /// Series bring their cover's color, as the tab strip's letter tiles do.
+    cover_colors: bool,
 }
 
 impl Paint {
@@ -45,6 +47,7 @@ impl Paint {
         Paint {
             palette: colors(),
             glass: theme::glass(),
+            cover_colors: theme::cover_colors(),
         }
     }
 }
