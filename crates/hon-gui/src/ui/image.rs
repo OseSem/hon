@@ -7,12 +7,22 @@
 //! ui::picture(&cover).w(px(172.)).h(px(244.)).rounded(px(10.)).object_fit(ObjectFit::Cover)
 //! ```
 //!
-//! A file or bytes picture decodes on gpui's background threads the first time it's drawn,
-//! and the view that drew it redraws once it's ready. Decoded pictures are kept while
-//! they're on screen; ones that haven't been drawn for a couple of frames go once they add
-//! up to more than [`BUDGET`], and their textures are dropped from the GPU
-//! (`window.drop_image`). Root counts the frames and trims with [`next_frame`], at the
-//! start of every frame, so scrolling through hundreds of covers keeps to the budget.
+//! A picture is only decoded and uploaded once it's on screen or about to be: within a
+//! quarter of a window of what its scrollable shows. A page of covers lays out every cover,
+//! and gpui's own `img` decodes each as it's laid out and keeps its pixels, so a row
+//! scrolled sideways or a grid below the fold would cost as much as the covers in view.
+//!
+//! A file or bytes picture decodes on gpui's background threads, at the size it's drawn
+//! rather than the size it is: a 460 × 690 cover in a 56-point tile keeps 112 × 159 pixels
+//! on a Retina screen. Drawn bigger later, it's decoded again at the new size, and the
+//! smaller one shows until that's in. The view that drew it redraws once it's ready.
+//!
+//! gpui keeps a picture's pixels on the CPU for as long as it's drawn, besides the texture,
+//! so what's decoded is what's kept. Decoded pictures stay while they're on screen; ones
+//! that haven't been drawn for a couple of frames go once they add up to more than
+//! [`BUDGET`], and their textures are dropped from the GPU (`window.drop_image`). Root
+//! counts the frames and trims with [`next_frame`], at the start of every frame, so
+//! scrolling through hundreds of covers keeps to the budget.
 //!
 //! A cached view (`.cached(…)`) is drawn from its last paint without asking for its
 //! pictures again, so its pictures would look unused. Such a view keeps a [`Held`], and
@@ -28,10 +38,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use gpui::{App, EntityId, ImageCacheError, ImageSource, Img, RenderImage, SharedString, Window};
+use gpui::{
+    AbsoluteLength, AnyElement, App, Bounds, Corners, CornersRefinement, DevicePixels, Div,
+    Element, ElementId, EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
+    ObjectFit, ParentElement, Pixels as Points, Refineable, RenderImage, SharedString, Size, Style,
+    StyleRefinement, Styled, Window, div, point, size,
+};
 
 /// How many bytes of decoded pictures that aren't on screen are kept for when they're back.
 pub const BUDGET: usize = 48 << 20;
+/// How much bigger than its decoded pixels a picture may be drawn before it's decoded again.
+const GROW: f32 = 1.15;
+/// How much bigger than it's drawn a picture is decoded again, so a window being widened
+/// doesn't decode it at every step.
+const ROOM: f32 = 1.25;
 
 #[derive(Clone)]
 pub enum Picture {
@@ -148,9 +168,16 @@ enum Entry {
         image: Arc<RenderImage>,
         bytes: usize,
         drawn: u64,
+        /// Decoded at the size it is, so it's never decoded bigger.
+        whole: bool,
+        /// Being decoded again, bigger.
+        growing: bool,
     },
     Failed(SharedString),
 }
+
+/// What a decode came to: the pixels, and whether they're the picture at its own size.
+type Decoded = Result<(Arc<RenderImage>, bool), SharedString>;
 
 #[derive(Default)]
 struct Cache {
@@ -196,14 +223,182 @@ impl Drop for Held {
 }
 
 /// The element for `picture`. Size it, and set its fit and corners, as any `img`.
-pub fn picture(picture: &Picture) -> Img {
-    if let Picture::Rgba(p) = picture {
-        return gpui::img(ImageSource::Render(p.image.clone()));
+pub fn picture(picture: &Picture) -> Art {
+    Art {
+        frame: div(),
+        picture: picture.clone(),
+        fit: Fit::Contain,
     }
-    let picture = picture.clone();
-    gpui::img(ImageSource::Custom(Arc::new(move |window, cx| {
-        load(&picture, window, cx)
-    })))
+}
+
+/// A picture, drawn once it's near the screen. Styled as a `div`: the picture fills it.
+pub struct Art {
+    frame: Div,
+    picture: Picture,
+    fit: Fit,
+}
+
+impl Art {
+    pub fn object_fit(mut self, fit: ObjectFit) -> Art {
+        self.fit = match fit {
+            ObjectFit::Fill => Fit::Fill,
+            ObjectFit::Contain => Fit::Contain,
+            ObjectFit::Cover => Fit::Cover,
+            ObjectFit::ScaleDown => Fit::ScaleDown,
+            ObjectFit::None => Fit::Natural,
+        };
+        self
+    }
+}
+
+/// gpui's `ObjectFit`, which can't be copied.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fit {
+    Fill,
+    Contain,
+    Cover,
+    ScaleDown,
+    Natural,
+}
+
+impl Fit {
+    fn gpui(self) -> ObjectFit {
+        match self {
+            Fit::Fill => ObjectFit::Fill,
+            Fit::Contain => ObjectFit::Contain,
+            Fit::Cover => ObjectFit::Cover,
+            Fit::ScaleDown => ObjectFit::ScaleDown,
+            Fit::Natural => ObjectFit::None,
+        }
+    }
+}
+
+impl Styled for Art {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.frame.style()
+    }
+}
+
+impl IntoElement for Art {
+    type Element = AnyElement;
+
+    fn into_element(mut self) -> AnyElement {
+        let corners = self.frame.style().corner_radii.clone();
+        self.frame
+            .child(Paint {
+                picture: self.picture,
+                fit: self.fit,
+                corners,
+            })
+            .into_any_element()
+    }
+}
+
+/// Paints a picture over the whole of its parent.
+struct Paint {
+    picture: Picture,
+    fit: Fit,
+    corners: CornersRefinement<AbsoluteLength>,
+}
+
+impl Element for Paint {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.refine(&StyleRefinement::default().absolute().inset_0().size_full());
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Points>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Points>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if bounds.size.width <= Points::ZERO
+            || bounds.size.height <= Points::ZERO
+            || !near(bounds, window)
+        {
+            return;
+        }
+        let scale = window.scale_factor();
+        let want = size(
+            (f32::from(bounds.size.width) * scale).ceil() as u32,
+            (f32::from(bounds.size.height) * scale).ceil() as u32,
+        );
+        let image = match &self.picture {
+            Picture::Rgba(p) => p.image.clone(),
+            _ => match load(&self.picture, want, self.fit, window, cx) {
+                Some(Ok(image)) => image,
+                _ => return,
+            },
+        };
+        let mut corners = Corners::<AbsoluteLength>::default();
+        corners.refine(&self.corners);
+        let corners = corners.to_pixels(window.rem_size());
+        let fitted = self.fit.gpui().get_bounds(bounds, image.size(0));
+        let _ = window.paint_image(bounds, fitted, corners, image, 0, false);
+    }
+}
+
+/// Whether `bounds` is on screen, or within a quarter of a window of what its scrollable
+/// shows.
+fn near(bounds: Bounds<Points>, window: &Window) -> bool {
+    let shown = window.content_mask().bounds;
+    let ahead = window.viewport_size().map(|side| side / 4.);
+    let reach = Bounds {
+        origin: point(
+            shown.origin.x - ahead.width,
+            shown.origin.y - ahead.height,
+        ),
+        size: size(
+            shown.size.width + ahead.width * 2.,
+            shown.size.height + ahead.height * 2.,
+        ),
+    };
+    bounds.intersects(&reach)
+}
+
+/// How much of the picture, at `have` pixels, drawing it at `want` with `fit` takes.
+fn needed(have: Size<DevicePixels>, want: Size<u32>, fit: Fit) -> f32 {
+    let (w, h) = (have.width.0.max(1) as f32, have.height.0.max(1) as f32);
+    let (x, y) = (want.width as f32 / w, want.height as f32 / h);
+    match fit {
+        Fit::Cover | Fit::Fill => x.max(y),
+        Fit::Contain | Fit::ScaleDown => x.min(y),
+        Fit::Natural => 1.0,
+    }
 }
 
 /// Decodes pictures as they're drawn instead of in the background, so a single frame
@@ -227,22 +422,35 @@ pub fn next_frame(window: &mut Window, cx: &mut App) {
 
 fn load(
     picture: &Picture,
+    want: Size<u32>,
+    fit: Fit,
     window: &mut Window,
     cx: &mut App,
-) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+) -> Option<Result<Arc<RenderImage>, SharedString>> {
     let key = picture.key();
     let view = window.current_view();
+    let mut grow = false;
     let now = CACHE.with_borrow_mut(|c| {
         let frame = c.frame;
         if let Some(keys) = c.held.get_mut(&view) {
             keys.insert(key.clone());
         }
         match c.entries.get_mut(&key) {
-            Some(Entry::Ready { image, drawn, .. }) => {
+            Some(Entry::Ready {
+                image,
+                drawn,
+                whole,
+                growing,
+                ..
+            }) => {
                 *drawn = frame;
+                if !*whole && !*growing && needed(image.size(0), want, fit) > GROW {
+                    *growing = true;
+                    grow = true;
+                }
                 Some(Some(Ok(image.clone())))
             }
-            Some(Entry::Failed(e)) => Some(Some(Err(ImageCacheError::Asset(e.clone())))),
+            Some(Entry::Failed(e)) => Some(Some(Err(e.clone()))),
             Some(Entry::Loading(waiting)) => {
                 if !waiting.contains(&view) {
                     waiting.push(view);
@@ -257,18 +465,30 @@ fn load(
             }
         }
     });
+    let source = picture.clone();
+    if grow {
+        let want = want.map(|side| (side as f32 * ROOM).ceil() as u32);
+        let job = cx
+            .background_executor()
+            .spawn(async move { decode(&source, want, fit) });
+        cx.spawn(async move |cx| {
+            let decoded = job.await;
+            cx.update(|cx| grown(&key, decoded, view, cx));
+        })
+        .detach();
+        return now.flatten();
+    }
     if let Some(found) = now {
         return found;
     }
-    let source = picture.clone();
     if CACHE.with_borrow(|c| c.now) {
-        let decoded = decode(&source);
+        let decoded = decode(&source, want, fit);
         store(&key, decoded.clone(), cx);
-        return Some(decoded.map_err(ImageCacheError::Asset));
+        return Some(decoded.map(|(image, _)| image));
     }
     let job = cx
         .background_executor()
-        .spawn(async move { decode(&source) });
+        .spawn(async move { decode(&source, want, fit) });
     cx.spawn(async move |cx| {
         let decoded = job.await;
         cx.update(|cx| store(&key, decoded, cx));
@@ -277,28 +497,35 @@ fn load(
     None
 }
 
-fn store(key: &Key, decoded: Result<Arc<RenderImage>, SharedString>, cx: &mut App) {
+fn store(key: &Key, decoded: Decoded, cx: &mut App) {
     let waiting = CACHE.with_borrow_mut(|c| c.store(key, decoded));
     for view in waiting {
         cx.notify(view);
     }
 }
 
+/// Swaps in the bigger pixels of a picture drawn bigger, and lets the smaller ones go.
+fn grown(key: &Key, decoded: Decoded, view: EntityId, cx: &mut App) {
+    let Some(old) = CACHE.with_borrow_mut(|c| c.grown(key, decoded)) else {
+        return;
+    };
+    cx.drop_image(old, None);
+    cx.notify(view);
+}
+
 impl Cache {
     /// Keeps what a decode came to, and says which views were waiting for it.
-    fn store(
-        &mut self,
-        key: &Key,
-        decoded: Result<Arc<RenderImage>, SharedString>,
-    ) -> Vec<EntityId> {
+    fn store(&mut self, key: &Key, decoded: Decoded) -> Vec<EntityId> {
         let entry = match decoded {
-            Ok(image) => {
+            Ok((image, whole)) => {
                 let bytes = image.as_bytes(0).map_or(0, <[u8]>::len);
                 self.total += bytes;
                 Entry::Ready {
                     image,
                     bytes,
                     drawn: self.frame,
+                    whole,
+                    growing: false,
                 }
             }
             Err(e) => Entry::Failed(e),
@@ -311,6 +538,28 @@ impl Cache {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Puts bigger pixels in place of a kept picture's, and hands back the old ones. Nothing
+    /// when the picture went meanwhile, or didn't decode again; then it isn't tried again.
+    fn grown(&mut self, key: &Key, decoded: Decoded) -> Option<Arc<RenderImage>> {
+        let Some(Entry::Ready {
+            image,
+            bytes,
+            whole,
+            growing,
+            ..
+        }) = self.entries.get_mut(key)
+        else {
+            return None;
+        };
+        let (bigger, all) = decoded.ok()?;
+        let more = bigger.as_bytes(0).map_or(0, <[u8]>::len);
+        self.total = self.total - *bytes + more;
+        *bytes = more;
+        *whole = all;
+        *growing = false;
+        Some(std::mem::replace(image, bigger))
     }
 
     /// Takes out the pictures longest unused until those off screen fit in [`BUDGET`]:
@@ -367,15 +616,29 @@ impl Cache {
     }
 }
 
-fn decode(picture: &Picture) -> Result<Arc<RenderImage>, SharedString> {
+/// Decodes `picture` at the size it's drawn: `want` pixels with `fit`, or its own size when
+/// that's smaller. Says whether it's at its own size.
+fn decode(picture: &Picture, want: Size<u32>, fit: Fit) -> Decoded {
     let decoded = match picture {
         Picture::Path(p, _) => image::open(p).map_err(|e| format!("{}: {e}", p.display())),
         Picture::Bytes(b) => image::load_from_memory(&b.data).map_err(|e| e.to_string()),
-        Picture::Rgba(p) => return Ok(p.image.clone()),
+        Picture::Rgba(p) => return Ok((p.image.clone(), true)),
+    }
+    .map_err(SharedString::from)?;
+    let own = size(
+        DevicePixels(decoded.width() as i32),
+        DevicePixels(decoded.height() as i32),
+    );
+    let scale = needed(own, want, fit);
+    let width = (decoded.width() as f32 * scale).ceil() as u32;
+    let (image, whole) = if scale < 1.0 && width < decoded.width() {
+        let small = crate::look::shrink(decoded, width)
+            .map_err(|e| SharedString::from(format!("{e:#}")))?;
+        (small, false)
+    } else {
+        (decoded, true)
     };
-    decoded
-        .map(|image| render_image(image.into_rgba8()))
-        .map_err(SharedString::from)
+    Ok((render_image(image.into_rgba8()), whole))
 }
 
 /// For tests: the bytes decoded and kept, those of them off screen, and the image of
@@ -434,10 +697,10 @@ mod tests {
         let held_key = Key::Bytes(0);
         let view = EntityId::from(1u64);
         c.held.insert(view, HashSet::from([held_key.clone()]));
-        c.store(&held_key, Ok(image(mib)));
+        c.store(&held_key, Ok((image(mib), false)));
         for i in 1..=100u64 {
             c.frame += 1;
-            c.store(&Key::Bytes(i), Ok(image(mib)));
+            c.store(&Key::Bytes(i), Ok((image(mib), false)));
             let evicted = c.evict();
             assert!(c.idle() <= BUDGET, "{} idle after {i}", c.idle());
             for image in &evicted {

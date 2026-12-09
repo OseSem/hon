@@ -355,9 +355,11 @@ fn scrolling_covers_keeps_to_the_budget() {
                 )
                 .child(
                     crate::ui::rows("page:covers", covers.len(), move |i, _, _| {
+                        // At its own size, so each keeps its 1 MiB however small it's drawn.
                         picture(&covers[i])
                             .w(px(100.))
                             .h(px(100.))
+                            .object_fit(gpui::ObjectFit::None)
                             .into_any_element()
                     })
                     .flex_1()
@@ -461,6 +463,92 @@ fn scrolling_covers_keeps_to_the_budget() {
             assert!(window.has_image_frame_atlas_entry(last, 0));
         })
         .unwrap();
+    crate::ui::image::decode_now(false);
+}
+
+/// A page lays out every cover, but only those on screen or half a window from it are
+/// decoded, and at the size they're drawn; drawn bigger, one is decoded again bigger.
+#[test]
+fn covers_decode_near_the_screen_at_their_size() {
+    use crate::ui::image::kept;
+    use crate::ui::{Picture, picture};
+    use gpui::{ParentElement, Styled, div};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Page {
+        covers: Vec<Picture>,
+        side: Rc<Cell<f32>>,
+    }
+    impl Render for Page {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            crate::ui::image::next_frame(window, cx);
+            let side = px(self.side.get());
+            div()
+                .size_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .children(self.covers.iter().map(|c| {
+                    picture(c)
+                        .flex_none()
+                        .w(side)
+                        .h(side)
+                        .object_fit(gpui::ObjectFit::Cover)
+                }))
+        }
+    }
+
+    let _turn = one_at_a_time();
+    crate::ui::image::decode_now(true);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(512, 512)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let covers: Vec<Picture> = (0..40).map(|_| Picture::from_bytes(png.clone())).collect();
+    let side = Rc::new(Cell::new(100.0));
+
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let window = {
+        let (covers, side) = (covers.clone(), side.clone());
+        cx.open_window(gpui::size(px(400.), px(600.)), move |_, cx| {
+            cx.new(|_| Page { covers, side })
+        })
+        .unwrap()
+    };
+    cx.run_until_parked();
+    let scale = window
+        .update(&mut cx, |_, window, _| window.scale_factor())
+        .unwrap();
+    let decoded = |c: &Picture| kept(c).2.map(|image| image.size(0).width.0);
+    let drawn = (100.0 * scale).ceil() as i32;
+    // 600 points shown and 150 more ahead: covers 0 to 7.
+    for c in &covers[..8] {
+        assert_eq!(decoded(c), Some(drawn), "a cover near the screen, at its size");
+    }
+    for c in &covers[8..] {
+        assert_eq!(decoded(c), None, "a cover far below the screen");
+    }
+
+    side.set(300.0);
+    window
+        .update(&mut cx, |_, _, cx| cx.refresh_windows())
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |_, _, cx| cx.refresh_windows())
+        .unwrap();
+    cx.run_until_parked();
+    // Never bigger than the picture is.
+    let wanted = ((300.0 * scale) as i32).min(512);
+    assert!(drawn < wanted, "the test draws it bigger");
+    let bigger = decoded(&covers[0]).unwrap();
+    assert!(
+        (wanted..=512).contains(&bigger),
+        "drawn bigger, it's decoded bigger: {bigger}"
+    );
     crate::ui::image::decode_now(false);
 }
 

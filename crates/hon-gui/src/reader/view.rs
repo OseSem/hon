@@ -13,7 +13,7 @@ use gpui::{
     AnyElement, AvailableSpace, Bounds, Corners, Div, Element, ElementId, GlobalElementId,
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, ObjectFit,
     ParentElement, Pixels, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    StyledImage, Window, canvas, div, point, px, relative, size,
+    Window, canvas, div, point, px, relative, size,
 };
 
 use super::zones::{Action, action};

@@ -5,7 +5,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
-    Styled, StyledImage, div, px,
+    Styled, div, px,
 };
 
 use super::{CARD_W, CONTENT_MAX, COVER_RATIO, GLASS_BLEND, HERO_H, SIDEBAR_W, SYNOPSIS};
