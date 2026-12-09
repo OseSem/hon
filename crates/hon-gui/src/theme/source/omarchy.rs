@@ -147,6 +147,7 @@ green = "#40a02b"
         assert_eq!(base.accent, hex("#7aa2f7").unwrap());
         assert_eq!(base.surface, hex("#24283b"));
         assert_eq!(base.danger, hex("#f7768e"));
+        assert_eq!(base.success, hex("#9ece6a"));
         assert_eq!(base.light, Some(false));
         assert_eq!(parse(LATTE).unwrap().light, Some(true));
     }
@@ -166,9 +167,6 @@ bright_green = "#343d41"
         let base = parse(solitude).unwrap();
         assert_eq!(base.danger, hex("#de6145"));
         assert_eq!(base.success, None, "hon's own green, then");
-        let tokyo = parse(TOKYO_NIGHT).unwrap();
-        assert_eq!(tokyo.danger, hex("#f7768e"));
-        assert_eq!(tokyo.success, hex("#9ece6a"));
     }
 
     /// Omarchy 3.8's Vantablack, as it's laid out under `~/.config`.

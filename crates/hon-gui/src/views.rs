@@ -155,11 +155,6 @@ pub fn no_sources<'a>() -> Element<'a, Message> {
     )
 }
 
-/// A screen built elsewhere, at the readable width and scrolling.
-pub fn page(content: Element<'_, Message>) -> Element<'_, Message> {
-    scroll_page(content)
-}
-
 /// A hint that shows when the pointer rests on `content`.
 pub fn tip<'a>(
     content: impl Into<Element<'a, Message>>,
@@ -513,7 +508,7 @@ fn shortcut_table<'a>() -> Element<'a, Message> {
 }
 
 /// Keeps content to a readable width, centered, scrolling.
-fn scroll_page<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+pub fn scroll_page<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     scrollable(container(padded(content)).center_x(Length::Fill))
         .height(Length::Fill)
         .width(Length::Fill)
@@ -539,10 +534,7 @@ fn padded<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> 
 fn backdrop<'a>(app: &'a App, title: &str, content: Element<'a, Message>) -> Element<'a, Message> {
     let art = app.cover(title);
     let picture = |handle: image::Handle, opacity: f32| -> Element<'a, Message> {
-        image(handle)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .content_fit(ContentFit::Cover)
+        crate::art::art(handle, Length::Fill, Length::Fill)
             .opacity(opacity)
             .into()
     };
@@ -1378,12 +1370,7 @@ fn cover<'a>(
     radius: f32,
 ) -> Element<'a, Message> {
     if let Some(handle) = app.cover(title).and_then(|c| c.image.clone()) {
-        return image(handle)
-            .width(width)
-            .height(height)
-            .content_fit(ContentFit::Cover)
-            .border_radius(radius)
-            .into();
+        return crate::art::art(handle, width, height).radius(radius).into();
     }
     let letter: String = title
         .chars()

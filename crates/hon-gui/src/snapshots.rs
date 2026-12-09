@@ -948,8 +948,8 @@ fn downloads() {
     let numbers: Vec<_> = on_disk.iter().map(|(n, _)| *n).collect();
     assert_eq!(numbers, wanted, "the three chapters are on disk");
     for (n, path) in &on_disk {
-        let pages = hon_core::download::read_chapter(path).unwrap();
-        eprintln!("chapter {n}: {} pages in {}", pages.len(), path.display());
+        let pages = hon_core::download::Chapter::open(path).unwrap().len();
+        eprintln!("chapter {n}: {pages} pages in {}", path.display());
     }
 
     h.send(Message::OpenEntry { id, read: false });

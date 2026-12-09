@@ -2,7 +2,10 @@
 //! contrast, greyscale and invert. Brightness and warmth are drawn over the page instead,
 //! so they change without decoding again.
 
-use image::{DynamicImage, GenericImageView, RgbaImage, imageops};
+use anyhow::Context;
+use fast_image_resize::images::Image;
+use fast_image_resize::{FilterType, IntoImageView, ResizeAlg, ResizeOptions, Resizer};
+use image::{DynamicImage, GenericImageView, GrayImage, RgbImage, RgbaImage, imageops};
 
 /// The pixel changes that need a page decoded again when they change.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -72,7 +75,7 @@ pub fn render(bytes: &[u8], max_width: u32, look: Look) -> anyhow::Result<RgbaIm
         img = DynamicImage::ImageRgba8(img.view(x, y, w, h).to_image());
     }
     if img.width() > max_width {
-        img = img.resize(max_width, u32::MAX, imageops::FilterType::Triangle);
+        img = shrink(img, max_width)?;
     }
     if look.greyscale {
         img = DynamicImage::ImageLuma8(img.to_luma8());
@@ -85,6 +88,38 @@ pub fn render(bytes: &[u8], max_width: u32, look: Look) -> anyhow::Result<RgbaIm
         imageops::invert(&mut rgba);
     }
     Ok(rgba)
+}
+
+/// Scales a page down to `width` pixels wide, keeping its shape.
+fn shrink(img: DynamicImage, width: u32) -> anyhow::Result<DynamicImage> {
+    // Grey, colour, or colour with alpha, 8 bits each: what pages are, and what's resized.
+    let img = match img {
+        DynamicImage::ImageLuma8(_) | DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => {
+            img
+        }
+        other if other.color().has_alpha() => DynamicImage::ImageRgba8(other.into_rgba8()),
+        other => DynamicImage::ImageRgb8(other.into_rgb8()),
+    };
+    let width = width.max(1);
+    let height = (img.height() as f64 * width as f64 / img.width() as f64).round() as u32;
+    let height = height.max(1);
+    let pixels = img
+        .pixel_type()
+        .context("a page's pixels can't be scaled")?;
+    let mut scaled = Image::new(width, height, pixels);
+    let bilinear = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    Resizer::new().resize(&img, &mut scaled, &bilinear)?;
+    let scaled = scaled.into_vec();
+    match img {
+        DynamicImage::ImageLuma8(_) => {
+            GrayImage::from_raw(width, height, scaled).map(DynamicImage::ImageLuma8)
+        }
+        DynamicImage::ImageRgb8(_) => {
+            RgbImage::from_raw(width, height, scaled).map(DynamicImage::ImageRgb8)
+        }
+        _ => RgbaImage::from_raw(width, height, scaled).map(DynamicImage::ImageRgba8),
+    }
+    .context("a scaled page came out the wrong size")
 }
 
 #[cfg(test)]
@@ -156,7 +191,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(small.width(), 200);
+        assert_eq!(small.dimensions(), (200, 299), "324×484 at 200 wide");
         let inverted = render(
             &bytes,
             1000,
@@ -178,5 +213,23 @@ mod tests {
         .unwrap();
         let p = grey.get_pixel(200, 300);
         assert!(p[0] == p[1] && p[1] == p[2]);
+    }
+
+    #[test]
+    fn shrinking_keeps_the_shape_and_the_picture_in_grey_colour_and_alpha() {
+        let page = page(400, 600, 250, (100, 150, 200, 300));
+        let kinds = [
+            DynamicImage::ImageLuma8(page.to_luma8()),
+            DynamicImage::ImageRgb8(page.to_rgb8()),
+            page.clone(),
+            DynamicImage::ImageRgb16(page.to_rgb16()),
+        ];
+        for kind in kinds {
+            let small = shrink(kind, 100).unwrap().into_rgba8();
+            assert_eq!(small.dimensions(), (100, 150));
+            assert_eq!(small.get_pixel(5, 5).0, [250, 250, 250, 255], "margin");
+            let inside = small.get_pixel(50, 75).0;
+            assert!(inside[0] < 100 && inside[3] == 255, "the block: {inside:?}");
+        }
     }
 }

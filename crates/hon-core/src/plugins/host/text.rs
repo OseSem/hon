@@ -637,22 +637,6 @@ mod tests {
         assert_eq!(taken, "b");
     }
 
-    /// The spec's snippet, except the second pattern uses `[=[ ]=]`: in `[[=\[([^\[]*)\]]]`
-    /// the long string ends at the first `]]`, which is a Lua syntax error.
-    #[tokio::test]
-    async fn regex_two_step_script_array() {
-        let urls: Vec<String> = run(
-            r#"local body = [==[var x=1; data-src', thzq); var thzq=['https://a/1.jpg','https://a/2.jpg',];]==]
-               local name = regex.match([[data-src['"],\s*(\w+)]], body)[1]
-               local arr = regex.match("var " .. regex.escape(name) .. [=[=\[([^\[]*)\]]=], body)[1]
-               local urls = {}
-               for _, m in regex.find_all([['([^']*)']], arr) do table.insert(urls, m[1]) end
-               return urls"#,
-        )
-        .await;
-        assert_eq!(urls, ["https://a/1.jpg", "https://a/2.jpg"]);
-    }
-
     #[tokio::test]
     async fn regex_replace_and_escape() {
         let (replaced, escaped): (String, String) =

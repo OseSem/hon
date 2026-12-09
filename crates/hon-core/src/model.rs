@@ -205,14 +205,6 @@ mod tests {
             "re zero starting life"
         );
         assert_eq!(normalize_title("Ōkami"), "ōkami");
-    }
-
-    #[test]
-    fn normalize_title_matches_composed_and_decomposed_unicode() {
-        let composed = normalize_title("Ōkami");
-        let decomposed = normalize_title("O\u{0304}kami");
-
-        assert_eq!(composed, "ōkami");
-        assert_eq!(decomposed, composed);
+        assert_eq!(normalize_title("O\u{0304}kami"), "ōkami", "decomposed");
     }
 }

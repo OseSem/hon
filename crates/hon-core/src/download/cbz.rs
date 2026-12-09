@@ -1,7 +1,8 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, Write};
+use std::io::{BufWriter, Read, Seek, Write};
 use std::path::Path;
 
+use anyhow::Context;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -17,33 +18,50 @@ pub fn write_cbz(pages: &[Vec<u8>], dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The pages of a CBZ: its image entries, in name order with numbers compared as numbers
-/// (`page2` before `page10`), so other tools' archives read in order too.
-pub fn read_cbz(path: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
-    read_zip(BufReader::new(File::open(path)?))
+/// A zip archive's pages: its image entries, in name order with numbers compared as numbers
+/// (`page2` before `page10`), so other tools' archives read in order too. Each page is read
+/// when asked for.
+pub struct Zip<R> {
+    zip: ZipArchive<R>,
+    /// The image entries' indexes, in page order.
+    pages: Vec<usize>,
 }
 
-/// `read_cbz`, from any zip archive.
-pub fn read_zip(archive: impl Read + Seek) -> anyhow::Result<Vec<Vec<u8>>> {
-    let mut zip = ZipArchive::new(archive)?;
-    let mut pages = Vec::new();
-    for i in 0..zip.len() {
-        let mut entry = zip.by_index(i)?;
-        if entry.is_dir() {
-            continue;
+impl<R: Read + Seek> Zip<R> {
+    pub fn open(archive: R) -> anyhow::Result<Zip<R>> {
+        let mut zip = ZipArchive::new(archive)?;
+        let mut pages = Vec::new();
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            // The header says whether it's an image, so other entries are never inflated.
+            let mut head = Vec::new();
+            entry.by_ref().take(16).read_to_end(&mut head)?;
+            if image::guess_format(&head).is_ok() {
+                pages.push((entry.name()?.into_owned(), i));
+            }
         }
-        let name = entry.name()?.into_owned();
-        // The header says whether it's an image, so other entries are never inflated.
-        let mut bytes = Vec::new();
-        entry.by_ref().take(16).read_to_end(&mut bytes)?;
-        if image::guess_format(&bytes).is_err() {
-            continue;
-        }
-        entry.read_to_end(&mut bytes)?;
-        pages.push((name, bytes));
+        pages.sort_by_cached_key(|(name, _)| super::natural(name));
+        Ok(Zip {
+            zip,
+            pages: pages.into_iter().map(|(_, i)| i).collect(),
+        })
     }
-    pages.sort_by_key(|(name, _)| super::natural(name));
-    Ok(pages.into_iter().map(|(_, bytes)| bytes).collect())
+
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn page(&mut self, page: usize) -> anyhow::Result<Vec<u8>> {
+        let index = *self.pages.get(page).context("no such page")?;
+        let mut entry = self.zip.by_index(index)?;
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 #[cfg(test)]

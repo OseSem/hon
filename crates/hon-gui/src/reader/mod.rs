@@ -10,12 +10,13 @@
 //! mode, turning past the last page opens the next chapter, and turning back from the first
 //! opens the one before at its last page.
 
+pub mod kept;
 mod view;
 mod zones;
 
 use std::io::Cursor;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -30,6 +31,7 @@ use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::scrollable;
 use iced::{Color, Point, Task, window};
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 
 use crate::look::{self, Look};
 use crate::settings::{Backdrop, Bookmark, Fit, Magnifier, Mode, Settings, Zones, toggle_bookmark};
@@ -52,7 +54,8 @@ const PANEL_W: f32 = 340.0;
 const BASE_WIDTH: f32 = 860.0;
 /// Pages fetched at once.
 const FETCH_AHEAD: usize = 4;
-/// Decoded pages are capped at this many device pixels per logical pixel of display width.
+/// Decoded pages are capped at this many device pixels per logical pixel of display width,
+/// whatever the display's own scale.
 const MAX_SCALE: f32 = 2.0;
 /// Space between pages in the strip when gaps are on.
 const GAP: f32 = 18.0;
@@ -60,8 +63,25 @@ const GAP: f32 = 18.0;
 const LENS: f32 = 260.0;
 const LENS_ZOOM: f32 = 2.4;
 
-/// A page's bytes and its size in pixels.
-type Fetched = (Arc<Vec<u8>>, (u32, u32));
+/// Pages decoding at once: each holds a page's pixels while it works, so more at once is
+/// more memory, and a chapter's thumbnails would otherwise all decode together.
+const DECODES_AT_ONCE: usize = 3;
+static DECODING: Semaphore = Semaphore::const_new(DECODES_AT_ONCE);
+/// Thumbnails take their own turns, one at a time, so pages coming into view don't wait
+/// behind a chapter's worth of them.
+static THUMBING: Semaphore = Semaphore::const_new(1);
+
+/// A page's size in pixels, and where its bytes are kept when asking for them again would
+/// mean downloading them again. A page read from a file is read again when it's decoded.
+type Fetched = (Option<Kept>, (u32, u32));
+
+/// A downloaded page's bytes until its chapter is closed: in a file of the chapter's own,
+/// so a chapter's pages don't all sit in memory, or in memory when the file can't be written.
+#[derive(Debug, Clone)]
+pub enum Kept {
+    File(PathBuf),
+    Memory(Arc<Vec<u8>>),
+}
 /// A decoded page, its size in pixels, and the look and widest size it was decoded for.
 type Decoded = (image::Handle, (u32, u32), Look, u32);
 
@@ -171,7 +191,10 @@ enum Load {
 
 #[derive(Default)]
 struct Slot {
-    bytes: Option<Arc<Vec<u8>>>,
+    /// The page was fetched: its size is known, and it can be decoded.
+    fetched: bool,
+    /// Its bytes, kept only for a page that isn't read from a file.
+    bytes: Option<Kept>,
     image: Option<image::Handle>,
     /// The decoded image's look and the widest it was decoded for.
     shown: Option<(Look, u32)>,
@@ -190,8 +213,11 @@ struct Section {
     generation: u64,
     load: Load,
     strip: Strip,
+    pages: Arc<Vec<PageRef>>,
     slots: Vec<Slot>,
     marked_read: bool,
+    /// Where downloaded pages are kept, deleted with the section.
+    kept: Option<kept::ChapterDir>,
     /// Dropping it stops the running fetch.
     _fetch: Option<iced::task::Handle>,
 }
@@ -224,8 +250,10 @@ impl Section {
             generation,
             load: Load::Listing,
             strip: Strip::new(0, width),
+            pages: Arc::default(),
             slots: Vec::new(),
             marked_read: false,
+            kept: None,
             _fetch: None,
         };
         (section, task)
@@ -258,6 +286,7 @@ impl Section {
         self.strip = Strip::new(pages.len(), width);
         self.strip.set_gap(gap, 0.0);
         self.slots = (0..pages.len()).map(|_| Slot::default()).collect();
+        self.pages = pages.clone();
         self.fetch(source, rt, pages, start)
     }
 
@@ -271,6 +300,10 @@ impl Section {
         start: usize,
     ) -> Task<Msg> {
         let generation = self.generation;
+        if self.kept.is_none() && !pages.iter().all(hon_core::local::on_disk) {
+            self.kept = kept::chapter_dir();
+        }
+        let kept = self.kept.as_ref().map(|dir| dir.path().to_path_buf());
         let (mut tx, rx) = futures::channel::mpsc::channel(FETCH_AHEAD);
         rt.spawn(async move {
             let order: Vec<usize> = (start..pages.len()).chain((0..start).rev()).collect();
@@ -278,7 +311,8 @@ impl Section {
                 .map(|i| {
                     let source = source.clone();
                     let page = pages[i].clone();
-                    async move { (i, fetch_page(source.as_ref(), &page).await) }
+                    let file = kept.as_ref().map(|dir| dir.join(i.to_string()));
+                    async move { (i, fetch_page(source.as_ref(), &page, file).await) }
                 })
                 .buffered(FETCH_AHEAD);
             while let Some(result) = results.next().await {
@@ -293,6 +327,30 @@ impl Section {
         task
     }
 
+    /// A page's bytes: the ones kept, else read from the chapter's file again.
+    fn bytes(
+        &self,
+        i: usize,
+        source: &Arc<dyn Source>,
+    ) -> impl Future<Output = Result<Arc<Vec<u8>>, String>> + Send + use<> {
+        let kept = self.slots[i].bytes.clone();
+        let (source, page) = (source.clone(), self.pages[i].clone());
+        async move {
+            match kept {
+                Some(Kept::Memory(bytes)) => Ok(bytes),
+                Some(Kept::File(file)) => tokio::fs::read(&file)
+                    .await
+                    .map(Arc::new)
+                    .map_err(|e| format!("reading {}: {e}", file.display())),
+                None => source
+                    .fetch_page(&page)
+                    .await
+                    .map(Arc::new)
+                    .map_err(|e| format!("{e:#}")),
+            }
+        }
+    }
+
     /// Decodes the fetched pages in `window` that aren't decoded as they should be now,
     /// and drops the decoded ones outside it. A page keeps showing its old decode until
     /// the new one is ready.
@@ -301,19 +359,18 @@ impl Section {
         window: Range<usize>,
         max_width: u32,
         look: Look,
+        source: &Arc<dyn Source>,
         rt: &Handle,
     ) -> Task<Msg> {
         let mut tasks = Vec::new();
-        for (i, slot) in self.slots.iter_mut().enumerate() {
+        for i in 0..self.slots.len() {
+            let slot = &mut self.slots[i];
             if !window.contains(&i) {
                 slot.image = None;
                 slot.shown = None;
                 continue;
             }
-            let Some(bytes) = slot.bytes.clone() else {
-                continue;
-            };
-            if slot.decoding || slot.error.is_some() {
+            if !slot.fetched || slot.decoding || slot.error.is_some() {
                 continue;
             }
             // Decoded for a width within a fifth of today's is close enough.
@@ -328,40 +385,52 @@ impl Section {
             }
             slot.decoding = true;
             let generation = self.generation;
-            let job = rt.spawn_blocking(move || decode(&bytes, max_width, look));
+            let job = rt.spawn(decoded(self.bytes(i, source), max_width, look, &DECODING));
             tasks.push(Task::perform(job, move |r| {
-                let r = r
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| format!("{e:#}")));
-                Msg::Decoded(generation, i, r)
+                Msg::Decoded(generation, i, r.unwrap_or_else(|e| Err(e.to_string())))
             }));
         }
         Task::batch(tasks)
     }
 
     /// Makes the missing thumbnails of fetched pages.
-    fn thumbs(&mut self, rt: &Handle) -> Task<Msg> {
+    fn thumbs(&mut self, width: u32, source: &Arc<dyn Source>, rt: &Handle) -> Task<Msg> {
         let mut tasks = Vec::new();
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            let Some(bytes) = slot.bytes.clone() else {
-                continue;
-            };
-            if slot.thumb.is_some() || slot.thumbing {
+        for i in 0..self.slots.len() {
+            let slot = &mut self.slots[i];
+            if !slot.fetched || slot.thumb.is_some() || slot.thumbing {
                 continue;
             }
             slot.thumbing = true;
             let generation = self.generation;
-            let width = (THUMB_W * MAX_SCALE) as u32;
-            let job = rt.spawn_blocking(move || decode(&bytes, width, Look::default()));
+            let job = rt.spawn(decoded(
+                self.bytes(i, source),
+                width,
+                Look::default(),
+                &THUMBING,
+            ));
             tasks.push(Task::perform(job, move |r| {
-                let r = r
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map(|(handle, ..)| handle).map_err(|e| format!("{e:#}")));
-                Msg::Thumb(generation, i, r)
+                let r = r.unwrap_or_else(|e| Err(e.to_string()));
+                Msg::Thumb(generation, i, r.map(|(handle, ..)| handle))
             }));
         }
         Task::batch(tasks)
     }
+}
+
+/// Decodes a page once its bytes are there, a few pages at a time.
+async fn decoded(
+    bytes: impl Future<Output = Result<Arc<Vec<u8>>, String>>,
+    max_width: u32,
+    look: Look,
+    turns: &Semaphore,
+) -> Result<Decoded, String> {
+    let _turn = turns.acquire().await.map_err(|e| e.to_string())?;
+    let bytes = bytes.await?;
+    tokio::task::spawn_blocking(move || decode(&bytes, max_width, look))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
 }
 
 pub struct Reader {
@@ -383,6 +452,9 @@ pub struct Reader {
     /// The page shown in page mode; the first of the two with two pages.
     page: usize,
     window: (f32, f32),
+    scale: f32,
+    /// Off screen, behind another tab: no page is kept decoded until it's shown again.
+    resting: bool,
     settings: Settings,
     /// The series' cover color, which `accent` is made from.
     cover_color: Option<Color>,
@@ -414,6 +486,8 @@ pub struct Opening {
     pub index: usize,
     pub page: u32,
     pub window: (f32, f32),
+    /// Device pixels per logical pixel on the window's display.
+    pub scale: f32,
     pub settings: Settings,
     pub cover_color: Option<Color>,
     pub bookmarks: Vec<Bookmark>,
@@ -461,6 +535,8 @@ impl Reader {
             offset: 0.0,
             page: 0,
             window: o.window,
+            scale: o.scale,
+            resting: false,
             settings: o.settings,
             cover_color: o.cover_color,
             accent: theme::vivid(o.cover_color),
@@ -811,7 +887,8 @@ impl Reader {
                 let Some(s) = self.section_mut(g) else {
                     return (Task::none(), None);
                 };
-                s.slots[i].bytes = Some(bytes);
+                s.slots[i].fetched = true;
+                s.slots[i].bytes = bytes;
                 let undecoded = s.slots[i].shown.is_none();
                 let mut tasks = vec![];
                 // The header's size stands in until the page is decoded, maybe cropped.
@@ -1208,12 +1285,32 @@ impl Reader {
     /// Shown again after something else was. The strip is drawn anew, starting at its top
     /// or where another tab's was, so it goes back to where the reading is, and what it
     /// reports before it's there is passed over.
-    pub fn shown_again(&mut self) -> Task<Msg> {
+    pub fn shown_again(&mut self, rt: &Handle) -> Task<Msg> {
+        self.resting = false;
+        let decode = self.decode_window(rt);
         if self.mode() != Mode::Strip {
-            return Task::none();
+            return decode;
         }
         self.restoring = true;
-        self.scroll_to_offset()
+        Task::batch([decode, self.scroll_to_offset()])
+    }
+
+    /// Off screen now: lets go of the decoded pages, which are most of a reader's memory.
+    pub fn rest(&mut self) {
+        if self.resting {
+            return;
+        }
+        self.resting = true;
+        for slot in self.sections_mut().flat_map(|s| &mut s.slots) {
+            slot.image = None;
+            slot.shown = None;
+        }
+    }
+
+    /// Takes in the scale of the display the window is on.
+    pub fn set_scale(&mut self, scale: f32, rt: &Handle) -> Task<Msg> {
+        self.scale = scale;
+        self.decode_window(rt)
     }
 
     fn scroll_to_offset(&self) -> Task<Msg> {
@@ -1328,6 +1425,9 @@ impl Reader {
 
     /// A chapter's pages worth keeping decoded.
     fn window_pages(&self, generation: u64) -> Range<usize> {
+        if self.resting {
+            return 0..0;
+        }
         match self.mode() {
             Mode::Strip => {
                 let (Some(s), Some(top)) = (self.section(generation), self.top_of(generation))
@@ -1351,7 +1451,12 @@ impl Reader {
             (Mode::Pages, Fit::Original) => return u32::MAX,
             (Mode::Pages, _) => self.body().0,
         };
-        (points * MAX_SCALE) as u32
+        (points * self.pixel_scale()) as u32
+    }
+
+    /// Device pixels a decoded page gets per logical pixel it's shown at.
+    fn pixel_scale(&self) -> f32 {
+        self.scale.clamp(1.0, MAX_SCALE)
     }
 
     /// Decodes the pages near what's on screen in every chapter shown, and drops the rest.
@@ -1362,10 +1467,11 @@ impl Reader {
             .sections()
             .map(|s| self.window_pages(s.generation))
             .collect();
+        let source = self.source.clone();
         let tasks: Vec<Task<Msg>> = self
             .sections_mut()
             .zip(windows)
-            .map(|(s, window)| s.decode(window, max_width, look, rt))
+            .map(|(s, window)| s.decode(window, max_width, look, &source, rt))
             .collect();
         Task::batch(tasks)
     }
@@ -1375,32 +1481,36 @@ impl Reader {
         if !self.settings.thumbnails {
             return Task::none();
         }
-        self.sec.thumbs(rt)
+        let source = self.source.clone();
+        let width = (THUMB_W * self.pixel_scale()) as u32;
+        self.sec.thumbs(width, &source, rt)
     }
 
     /// Writes the page on screen to the series' download folder.
     fn save_page(&self, rt: &Handle) -> Task<Msg> {
         let page = self.current_page();
-        let Some(bytes) = self.sec.slots.get(page).and_then(|s| s.bytes.clone()) else {
+        if !self.sec.slots.get(page).is_some_and(|s| s.fetched) {
             return Task::done(Msg::Saved(Err("the page hasn't loaded yet".into())));
-        };
+        }
+        let bytes = self.sec.bytes(page, &self.source);
         let dir = self.saved_pages.clone();
         let name = format!("Chapter {} page {}", self.chapter().number, page + 1);
-        let job = rt.spawn_blocking(move || {
+        let job = rt.spawn(async move {
+            let bytes = bytes.await?;
             let ext = ::image::guess_format(&bytes)
                 .ok()
                 .and_then(|f| f.extensions_str().first().copied())
                 .unwrap_or("jpg");
-            std::fs::create_dir_all(&dir)?;
             let path = dir.join(format!("{name}.{ext}"));
-            std::fs::write(&path, bytes.as_slice())?;
-            anyhow::Ok(path.display().to_string())
+            let saved = async {
+                tokio::fs::create_dir_all(&dir).await?;
+                tokio::fs::write(&path, bytes.as_slice()).await
+            };
+            saved.await.map_err(|e| e.to_string())?;
+            Ok(path.display().to_string())
         });
         Task::perform(job, |r| {
-            Msg::Saved(
-                r.map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| format!("{e:#}"))),
-            )
+            Msg::Saved(r.unwrap_or_else(|e| Err(e.to_string())))
         })
     }
 
@@ -1455,13 +1565,32 @@ fn chapter_label(c: &ChapterRef) -> String {
     }
 }
 
-async fn fetch_page(source: &dyn Source, page: &PageRef) -> Result<Fetched, String> {
+/// Fetches a page for its size. One that was downloaded is kept, in `file` when there is one.
+async fn fetch_page(
+    source: &dyn Source,
+    page: &PageRef,
+    file: Option<PathBuf>,
+) -> Result<Fetched, String> {
     let bytes = source
         .fetch_page(page)
         .await
         .map_err(|e| format!("{e:#}"))?;
     let size = page_size(&bytes)?;
-    Ok((Arc::new(bytes), size))
+    if hon_core::local::on_disk(page) {
+        return Ok((None, size));
+    }
+    let kept = match file {
+        Some(file) if write_whole(&file, &bytes).await.is_ok() => Kept::File(file),
+        _ => Kept::Memory(Arc::new(bytes)),
+    };
+    Ok((Some(kept), size))
+}
+
+/// Writes `file` so that reading it never gets half a page: under another name first.
+async fn write_whole(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let part = file.with_extension("part");
+    tokio::fs::write(&part, bytes).await?;
+    tokio::fs::rename(&part, file).await
 }
 
 /// Decodes a page with `look`, scaled down to `max_width` when it's wider.
@@ -1531,6 +1660,7 @@ mod tests {
             index,
             page: 0,
             window: (800.0, 900.0),
+            scale: 2.0,
             settings: Settings {
                 mode,
                 ..Settings::default()
@@ -1576,6 +1706,116 @@ mod tests {
             let _ = new.update(Msg::Decoded(g, 5, Err("x".into())), &ctx, rt.handle());
         }
         assert!(matches!(new.sec.load, Load::Listing));
+    }
+
+    /// A source of downloaded pages: every page is the same PNG.
+    struct Online;
+
+    #[async_trait::async_trait]
+    impl Source for Online {
+        fn id(&self) -> SourceId {
+            SourceId::new("web", "Web")
+        }
+
+        async fn search(&self, _: &str) -> anyhow::Result<Vec<hon_core::model::MangaRef>> {
+            Ok(Vec::new())
+        }
+
+        async fn chapters(&self, _: &hon_core::model::MangaRef) -> anyhow::Result<Vec<ChapterRef>> {
+            Ok(Vec::new())
+        }
+
+        async fn pages(&self, _: &ChapterRef) -> anyhow::Result<Vec<PageRef>> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_page(&self, _: &PageRef) -> anyhow::Result<Vec<u8>> {
+            Ok(hon_core::download::test_images::png())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_downloaded_page_waits_in_a_file_that_goes_with_its_chapter() {
+        let source: Arc<dyn Source> = Arc::new(Online);
+        let chapter = ChapterRef {
+            source: source.id(),
+            id: "c1".into(),
+            number: hon_core::model::ChapterNo::parse("1").unwrap(),
+            title: None,
+            published: None,
+        };
+        let rt = Handle::current();
+        let (mut section, _) = Section::list(0, chapter, source.clone(), BASE_WIDTH, &rt);
+        let page = PageRef {
+            url: "https://web/1.png".into(),
+        };
+        let pages = Arc::new(vec![page.clone()]);
+        let _ = section.listed(pages, 0, BASE_WIDTH, 0.0, source.clone(), &rt);
+        let dir = section.kept.as_ref().unwrap().path().to_path_buf();
+
+        // The chapter fetches its pages into the folder on its own.
+        let png = hon_core::download::test_images::png();
+        let own = dir.join("0");
+        while tokio::fs::read(&own).await.ok().as_ref() != Some(&png) {
+            tokio::task::yield_now().await;
+        }
+
+        let (kept, _) = fetch_page(source.as_ref(), &page, Some(dir.join("again")))
+            .await
+            .unwrap();
+        assert!(matches!(&kept, Some(Kept::File(file)) if file.starts_with(&dir)));
+        section.slots[0].bytes = kept;
+        let bytes = section.bytes(0, &source).await.unwrap();
+        assert_eq!(*bytes, png);
+
+        drop(section);
+        assert!(!dir.exists(), "the chapter's pages are deleted with it");
+
+        // Nowhere to write it: the page stays in memory rather than failing.
+        let (kept, _) = fetch_page(source.as_ref(), &page, Some(dir.join("0")))
+            .await
+            .unwrap();
+        assert!(matches!(kept, Some(Kept::Memory(_))));
+    }
+
+    /// Hands the reader a decoded first page of the chapter being read.
+    fn decode_first(r: &mut Reader, ctx: &Ctx, rt: &tokio::runtime::Runtime) {
+        let g = r.sec.generation;
+        let handle = image::Handle::from_rgba(1, 1, vec![0; 4]);
+        let decoded = (handle, (800, 1000), r.look(), r.decode_width());
+        let _ = r.update(Msg::Decoded(g, 0, Ok(decoded)), ctx, rt.handle());
+    }
+
+    #[test]
+    fn a_reader_off_screen_keeps_no_decoded_pages_until_its_shown_again() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = ctx();
+        for mode in [Mode::Strip, Mode::Pages] {
+            let mut r = open(&rt, 1, 0, mode);
+            list_open(&mut r, 3, &ctx, &rt);
+            decode_first(&mut r, &ctx, &rt);
+            assert!(r.sec.slots[0].image.is_some());
+
+            r.rest();
+            assert!(r.sec.slots[0].image.is_none(), "let go of when hidden");
+            decode_first(&mut r, &ctx, &rt);
+            assert!(r.sec.slots[0].image.is_none(), "a late decode isn't kept");
+
+            let _ = r.shown_again(rt.handle());
+            decode_first(&mut r, &ctx, &rt);
+            assert!(r.sec.slots[0].image.is_some(), "decoded again once shown");
+        }
+    }
+
+    #[test]
+    fn pages_decode_for_the_displays_scale_up_to_the_cap() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut r = open(&rt, 1, 0, Mode::Strip);
+        let width = r.sec.strip.width();
+        for (scale, pixels) in [(1.0, width), (1.5, width * 1.5), (3.0, width * MAX_SCALE)] {
+            let _ = r.set_scale(scale, rt.handle());
+            assert_eq!(r.decode_width(), pixels as u32, "at scale {scale}");
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Context;
 use hon_core::local::LocalSeries;
 use hon_core::model::normalize_title;
 use hon_core::search::TitleGroup;
@@ -18,7 +19,13 @@ const ANILIST: &str = hon_core::suggest::ANILIST;
 /// AniList allows 90 requests a minute; a library page asks for a few dozen at most.
 const AT_ONCE: usize = 3;
 /// Bumped when what's cached changes shape, so older entries are fetched again.
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
+/// The version before, whose art files had no image extension: renamed, not fetched again.
+const UNNAMED: u64 = 2;
+/// The extensions art is kept under. iced reads a file as what its name says it is.
+const EXTENSIONS: [&str; 4] = ["jpg", "png", "webp", "gif"];
+/// The widest a cover is drawn, on a screen with two pixels to the point.
+const COVER_SIZE: (u32, u32) = (480, 720);
 const TRENDING_FOR: i64 = 12 * 3600;
 
 const FIELDS: &str = "fragment m on Media { id title { english romaji } description(asHtml: false) \
@@ -54,10 +61,12 @@ pub struct Names {
 
 const NAMES: &str = "fragment m on Media { id title { english romaji native } synonyms }";
 
+/// A series' art. The handles name files, which are read when they're drawn: a library's
+/// covers aren't in memory, only the ones on screen are.
 #[derive(Debug, Clone, Default)]
 pub struct Cover {
     pub image: Option<image::Handle>,
-    /// Wide key art, when AniList has it and it was fetched.
+    /// Wide key art, when AniList has it and the series' header asked for it.
     pub banner: Option<image::Handle>,
     /// The cover shrunk and blurred, to stretch behind a header that has no banner.
     pub backdrop: Option<image::Handle>,
@@ -65,12 +74,23 @@ pub struct Cover {
     pub info: Info,
     /// The art is the series folder's own cover file, which AniList's never replaces.
     pub own: bool,
+    /// The file `image` names.
+    file: Option<PathBuf>,
 }
 
 impl Cover {
-    pub fn wants_banner(&self) -> bool {
-        self.banner.is_none() && self.info.banner_url.is_some()
+    /// The cover's file, while the art behind the series' header is still to be asked for.
+    pub fn wants_header(&self) -> Option<PathBuf> {
+        let wanted = self.banner.is_none() && self.backdrop.is_none();
+        self.file.clone().filter(|_| wanted)
     }
+}
+
+/// What goes behind a series' header: its banner, else its cover blurred.
+#[derive(Debug, Clone, Default)]
+pub struct Header {
+    pub banner: Option<image::Handle>,
+    pub backdrop: Option<image::Handle>,
 }
 
 /// A trending manga: its title and the key its cover is cached under.
@@ -157,50 +177,87 @@ impl Covers {
             Cover::default()
         };
         let art = match &series.cover {
-            Some(file) => tokio::fs::read(file).await.ok(),
+            Some(file) => self.own_cover(key, file).await,
             None if cover.image.is_none() => self.first_page(key, series).await,
             None => None,
         };
-        if let Some(bytes) = art {
-            cover.backdrop = backdrop(&bytes);
-            cover.image = Some(image::Handle::from_bytes(bytes));
+        if let Some(file) = art {
+            cover.image = Some(image::Handle::from_path(&file));
+            cover.file = Some(file);
             cover.own = series.cover.is_some();
         }
         cover
     }
 
-    /// The top of the series' first page, cut to a cover's shape and kept on disk.
-    async fn first_page(&self, key: &str, series: &LocalSeries) -> Option<Vec<u8>> {
-        let path = self.base(key).with_extension("page");
-        if let Ok(bytes) = tokio::fs::read(&path).await {
-            return Some(bytes);
-        }
-        let first = series.chapters.first()?.path.clone();
+    /// A series folder's cover image at the size covers are drawn, kept on disk until the
+    /// image changes.
+    async fn own_cover(&self, key: &str, file: &Path) -> Option<PathBuf> {
+        let small = named(&self.base(key), "own.jpg");
+        let (from, to) = (file.to_path_buf(), small.clone());
         let made = tokio::task::spawn_blocking(move || {
-            let page = hon_core::download::read_chapter(&first)
-                .ok()?
-                .into_iter()
-                .next()?;
-            cover_from_page(&page)
+            let changed = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            if changed(&to).is_some_and(|at| Some(at) >= changed(&from)) {
+                return Some(());
+            }
+            let img = ::image::load_from_memory(&std::fs::read(&from).ok()?).ok()?;
+            write_jpeg(&to, &img.thumbnail(COVER_SIZE.0, COVER_SIZE.1))
         });
-        let bytes = made.await.ok()??;
-        let _ = tokio::fs::create_dir_all(&self.dir).await;
-        let _ = tokio::fs::write(&path, &bytes).await;
-        Some(bytes)
+        made.await.ok()?.map(|()| small)
     }
 
-    /// The series' banner, fetching it when AniList has one that isn't on disk yet.
-    pub async fn banner(&self, key: &str) -> Option<image::Handle> {
+    /// The top of the series' first page, cut to a cover's shape and kept on disk.
+    async fn first_page(&self, key: &str, series: &LocalSeries) -> Option<PathBuf> {
         let base = self.base(key);
-        let path = base.with_extension("banner");
-        if let Ok(bytes) = tokio::fs::read(&path).await {
-            return Some(image::Handle::from_bytes(bytes));
+        let path = named(&base, "page.jpg");
+        let first = series.chapters.first()?.path.clone();
+        let to = path.clone();
+        let made = tokio::task::spawn_blocking(move || {
+            // Before art files had extensions.
+            let _ = std::fs::rename(named(&base, "page"), &to);
+            if to.exists() {
+                return Some(());
+            }
+            let page = hon_core::download::Chapter::open(&first)
+                .ok()?
+                .page(0)
+                .ok()?;
+            let img = ::image::load_from_memory(&page).ok()?;
+            // A webtoon strip's first page is far taller than a cover.
+            let (w, h) = (img.width(), img.height());
+            let tall = ((w as f32 * 1.42) as u32).min(h);
+            write_jpeg(&to, &img.crop_imm(0, 0, w, tall).thumbnail(360, 512))
+        });
+        made.await.ok()?.map(|()| path)
+    }
+
+    /// What goes behind the header of the series under `key`, whose cover is at `cover`:
+    /// its banner, fetched with `fetch` when AniList has one that isn't on disk yet, else
+    /// the cover blurred.
+    pub async fn header(&self, key: &str, cover: PathBuf, fetch: bool) -> Header {
+        let base = self.base(key);
+        let banner = match find(&base, Some("banner")) {
+            Some(file) => Some(file),
+            None if fetch => self.fetch_banner(&base).await,
+            None => None,
+        };
+        if let Some(file) = banner {
+            return Header {
+                banner: Some(image::Handle::from_path(file)),
+                backdrop: None,
+            };
         }
+        let soft = tokio::task::spawn_blocking(move || backdrop(&std::fs::read(cover).ok()?));
+        Header {
+            banner: None,
+            backdrop: soft.await.ok().flatten(),
+        }
+    }
+
+    async fn fetch_banner(&self, base: &Path) -> Option<PathBuf> {
         let meta = tokio::fs::read(base.with_extension("json")).await.ok()?;
         let info: Info = serde_json::from_slice(&meta).ok()?;
         let bytes = self.download(info.banner_url.as_deref()?).await.ok()?;
-        let _ = tokio::fs::write(&path, &bytes).await;
-        Some(image::Handle::from_bytes(bytes))
+        write_art(base, Some("banner"), &bytes)
     }
 
     /// AniList's trending manga, at most `TRENDING_FOR` seconds old. Their covers are
@@ -361,16 +418,13 @@ fn clean(description: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A page's top, as tall as a cover is for its width, shrunk and saved as JPEG; a webtoon
-/// strip's first page is far taller than a cover.
-fn cover_from_page(page: &[u8]) -> Option<Vec<u8>> {
-    let img = ::image::load_from_memory(page).ok()?;
-    let (w, h) = (img.width(), img.height());
-    let tall = ((w as f32 * 1.42) as u32).min(h);
-    let top = img.crop_imm(0, 0, w, tall).thumbnail(360, 512).into_rgb8();
-    let mut out = std::io::Cursor::new(Vec::new());
-    top.write_to(&mut out, ::image::ImageFormat::Jpeg).ok()?;
-    Some(out.into_inner())
+fn write_jpeg(path: &Path, img: &::image::DynamicImage) -> Option<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    img.to_rgb8()
+        .save_with_format(path, ::image::ImageFormat::Jpeg)
+        .ok()
 }
 
 /// A small, soft version of the cover: drawn large, it reads as the cover's colors only.
@@ -380,6 +434,58 @@ fn backdrop(bytes: &[u8]) -> Option<image::Handle> {
     let soft = ::image::imageops::blur(&small.into_rgba8(), 2.4);
     let (w, h) = soft.dimensions();
     Some(image::Handle::from_rgba(w, h, soft.into_raw()))
+}
+
+/// `base` with `suffix` after a dot. A key's file name has no dots of its own.
+fn named(base: &Path, suffix: &str) -> PathBuf {
+    let mut name = base.as_os_str().to_owned();
+    name.push(".");
+    name.push(suffix);
+    name.into()
+}
+
+/// The art file of `kind` (the cover when `None`) next to `base`, whatever image it is.
+fn find(base: &Path, kind: Option<&str>) -> Option<PathBuf> {
+    EXTENSIONS
+        .iter()
+        .map(|ext| match kind {
+            Some(kind) => named(base, &format!("{kind}.{ext}")),
+            None => named(base, ext),
+        })
+        .find(|file| file.exists())
+}
+
+/// Writes art next to `base`, named for the image it is. `None` when it's no image hon
+/// draws.
+fn write_art(base: &Path, kind: Option<&str>, bytes: &[u8]) -> Option<PathBuf> {
+    let ext = match ::image::guess_format(bytes).ok()? {
+        ::image::ImageFormat::Jpeg => "jpg",
+        ::image::ImageFormat::Png => "png",
+        ::image::ImageFormat::WebP => "webp",
+        ::image::ImageFormat::Gif => "gif",
+        _ => return None,
+    };
+    let file = match kind {
+        Some(kind) => named(base, &format!("{kind}.{ext}")),
+        None => named(base, ext),
+    };
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    std::fs::write(&file, bytes).ok()?;
+    Some(file)
+}
+
+/// Names the art of an entry cached before art files had extensions, as `find` looks for
+/// it.
+fn name_art(base: &Path) {
+    for (old, kind) in [("img", None), ("banner", Some("banner"))] {
+        let old = base.with_extension(old);
+        if let Ok(bytes) = std::fs::read(&old) {
+            let _ = write_art(base, kind, &bytes);
+            let _ = std::fs::remove_file(old);
+        }
+    }
 }
 
 fn file_name(key: &str) -> String {
@@ -402,26 +508,29 @@ async fn load(base: PathBuf) -> Option<Cover> {
         .flatten()
 }
 
-/// `<base>.json` says what's known; `<base>.img` and `<base>.banner` are the art, when
-/// there is any. `None` when nothing current is cached.
+/// `<base>.json` says what's known; the cover is next to it, named for the image it is.
+/// `None` when nothing current is cached.
 fn cached(base: &Path) -> Option<Cover> {
-    let meta: Value =
-        serde_json::from_slice(&std::fs::read(base.with_extension("json")).ok()?).ok()?;
+    let json = base.with_extension("json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&json).ok()?).ok()?;
+    if meta["v"].as_u64() == Some(UNNAMED) {
+        name_art(base);
+        meta["v"] = VERSION.into();
+        std::fs::write(&json, meta.to_string()).ok()?;
+    }
     if meta["v"].as_u64() != Some(VERSION) {
         return None;
     }
     let info: Info = serde_json::from_value(meta).ok()?;
-    let bytes = std::fs::read(base.with_extension("img")).ok();
+    let file = find(base, None);
     Some(Cover {
-        backdrop: bytes.as_deref().and_then(backdrop),
-        // From bytes: iced picks a decoder by file extension, and `.img` names none.
-        image: bytes.map(image::Handle::from_bytes),
-        banner: std::fs::read(base.with_extension("banner"))
-            .ok()
-            .map(image::Handle::from_bytes),
+        image: file.as_ref().map(image::Handle::from_path),
+        banner: None,
+        backdrop: None,
         color: info.color.as_deref().and_then(parse_hex),
         info,
         own: false,
+        file,
     })
 }
 
@@ -430,7 +539,7 @@ fn save(base: &Path, info: &Info, cover: Option<&[u8]>) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     if let Some(bytes) = cover {
-        std::fs::write(base.with_extension("img"), bytes)?;
+        write_art(base, None, bytes).context("the cover isn't an image hon draws")?;
     }
     let mut meta = serde_json::to_value(info)?;
     meta["v"] = VERSION.into();
@@ -500,6 +609,7 @@ mod tests {
         save(&base, &Info::default(), None).unwrap();
         let miss = cached(&base).unwrap();
         assert!(miss.image.is_none() && miss.color.is_none(), "a known miss");
+        assert!(miss.wants_header().is_none(), "no cover to blur");
 
         let info = Info {
             description: Some("About it.".into()),
@@ -510,19 +620,49 @@ mod tests {
             color: Some("#102030".into()),
             banner_url: Some("https://example.invalid/b.jpg".into()),
         };
-        save(&base, &info, Some(b"img")).unwrap();
+        assert!(save(&base, &info, Some(b"img")).is_err(), "not an image");
+        save(&base, &info, Some(&hon_core::download::test_images::png())).unwrap();
         let cover = cached(&base).unwrap();
-        assert!(cover.image.is_some());
-        assert!(cover.backdrop.is_none(), "not an image, so no backdrop");
+        assert_eq!(
+            cover.image,
+            Some(image::Handle::from_path(dir.path().join("x.png")))
+        );
         assert_eq!(cover.color, Some(Color::from_rgb8(0x10, 0x20, 0x30)));
         assert_eq!(cover.info, info);
-        assert!(cover.wants_banner());
+        assert_eq!(cover.wants_header(), Some(dir.path().join("x.png")));
 
         std::fs::write(base.with_extension("json"), r##"{"color":"#102030"}"##).unwrap();
         assert!(
             cached(&base).is_none(),
             "written before the facts were kept"
         );
+    }
+
+    #[test]
+    fn art_cached_without_an_extension_is_named_for_what_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("x");
+        std::fs::write(base.with_extension("json"), r#"{"v":2,"genres":["Drama"]}"#).unwrap();
+        std::fs::write(
+            base.with_extension("img"),
+            hon_core::download::test_images::jpeg_rgb(),
+        )
+        .unwrap();
+        std::fs::write(
+            base.with_extension("banner"),
+            hon_core::download::test_images::png(),
+        )
+        .unwrap();
+
+        let cover = cached(&base).unwrap();
+        assert_eq!(cover.info.genres, ["Drama"]);
+        assert_eq!(cover.file, Some(dir.path().join("x.jpg")));
+        assert_eq!(
+            find(&base, Some("banner")),
+            Some(dir.path().join("x.banner.png"))
+        );
+        assert!(!base.with_extension("img").exists() && !base.with_extension("banner").exists());
+        assert!(cached(&base).is_some(), "and reads the same the next time");
     }
 }
 

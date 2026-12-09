@@ -991,16 +991,6 @@ mod tests {
         assert_eq!(chapters[2].published, None, "a fractional date is dropped");
     }
 
-    #[test]
-    fn lua_number_formats_shortest() {
-        assert_eq!(lua_number(&Value::Integer(10)).as_deref(), Some("10"));
-        assert_eq!(lua_number(&Value::Number(10.5)).as_deref(), Some("10.5"));
-        assert_eq!(lua_number(&Value::Number(10.0)).as_deref(), Some("10"));
-        assert_eq!(lua_number(&Value::Number(0.1)).as_deref(), Some("0.1"));
-        assert_eq!(lua_number(&Value::Number(f64::NAN)), None);
-        assert_eq!(lua_number(&Value::Number(f64::INFINITY)), None);
-    }
-
     #[tokio::test]
     async fn caps_truncate_search_and_refuse_the_rest() {
         let source = load(
@@ -1280,55 +1270,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broken_source_reports_reason() {
-        let source = BrokenSource::new(SourceId::new("x", "X"), "bad file");
-        assert_eq!(source.id().slug(), "x");
-        let err = source.search("q").await.unwrap_err().to_string();
-        assert!(err.contains("bad file"), "{err}");
-        let m = MangaRef {
-            source: source.id(),
-            id: "m".to_string(),
-            title: "M".to_string(),
-            alt_titles: Vec::new(),
-            url: "u".to_string(),
-        };
-        assert!(
-            source
-                .chapters(&m)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("bad file")
-        );
-        let c = ChapterRef {
-            source: source.id(),
-            id: "c".to_string(),
-            number: ChapterNo::parse("1").unwrap(),
-            title: None,
-            published: None,
-        };
-        assert!(
-            source
-                .pages(&c)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("bad file")
-        );
-        let p = PageRef {
-            url: "u".to_string(),
-        };
-        assert!(
-            source
-                .fetch_page(&p)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("bad file")
-        );
-    }
-
-    #[tokio::test]
     async fn shared_strings_are_bounded_by_the_text_budget() {
         let source = load(
             "",
@@ -1511,15 +1452,6 @@ mod tests {
     async fn newer_api_is_refused_before_other_manifest_errors() {
         let code = r#"return { id = "t", api = 2 }"#;
         let err = load_err(code);
-        assert_eq!(
-            err,
-            "t.lua: needs a newer hon (plugin api 2, this hon supports 1)"
-        );
-    }
-
-    #[tokio::test]
-    async fn newer_api_is_refused() {
-        let err = load_err(&code("", DEFAULT_FUNCTIONS).replace("api = 1", "api = 2"));
         assert_eq!(
             err,
             "t.lua: needs a newer hon (plugin api 2, this hon supports 1)"

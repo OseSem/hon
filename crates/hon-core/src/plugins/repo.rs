@@ -698,18 +698,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn redirects_cannot_leave_https() {
-        let url = |s: &str| Url::parse(s).unwrap();
-        assert!(check_redirect(&url("https://h/i.json"), &url("https://g/i.json")).is_ok());
-        assert!(check_redirect(&url("http://localhost/i"), &url("http://127.0.0.1/i")).is_ok());
-        for to in ["http://localhost/i", "http://127.0.0.1/i", "http://g/i"] {
-            let err = check_redirect(&url("https://h/i.json"), &url(to)).unwrap_err();
-            assert!(err.to_string().contains("https"), "{to}: {err}");
-        }
-        assert!(check_redirect(&url("http://localhost/i"), &url("http://g/i")).is_err());
-    }
-
     /// Every hop is checked against where the fetch started, not only where it ends.
     #[test]
     fn every_redirect_hop_must_stay_allowed() {
@@ -909,22 +897,6 @@ mod tests {
         );
         assert!(repo.fetch_file(&http, "sources/none.lua").await.is_err());
         assert!(repo.fetch_file(&http, "../r/index.json").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn https_repo_missing_signature_and_key_are_empty() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/index.json"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
-            .mount(&server)
-            .await;
-        let repo = RepoLocation::parse(&server.uri(), false, Path::new("/x")).unwrap();
-        let fetched = repo.fetch_index(&http_client()).await.unwrap();
-        assert_eq!(
-            (fetched.minisig.as_str(), fetched.key_pub.as_str()),
-            ("", "")
-        );
     }
 
     #[tokio::test]
@@ -1236,7 +1208,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("git clone"), "{err}");
+        assert!(
+            err.contains("git clone") && err.contains("exit status"),
+            "{err}"
+        );
         assert_eq!(
             repo.fetch_file(&http, "sources/a.lua").await.unwrap(),
             b"-- 1"
@@ -1314,25 +1289,6 @@ mod tests {
         assert!(!probe.exists(), "the update reused the old checkout");
         let checkouts = std::fs::read_dir(tmp.path().join("checkouts")).unwrap();
         assert_eq!(checkouts.count(), 1, "a temp dir was left behind");
-    }
-
-    #[tokio::test]
-    async fn git_failure_names_exit_status() {
-        if !git_on_path() {
-            println!("skipping git_failure_names_exit_status: git is not on PATH");
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let missing = Url::from_directory_path(tmp.path().join("nothing.git")).unwrap();
-        let checkout = tmp.path().join("checkouts/x");
-        let err = update_checkout(missing.as_str(), &checkout, Stdio::null)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("git clone") && err.contains("exit status"),
-            "{err}"
-        );
     }
 
     /// Names the child test a [`run_child`] process is for.

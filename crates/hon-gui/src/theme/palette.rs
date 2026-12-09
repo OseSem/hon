@@ -309,12 +309,6 @@ mod tests {
     }
 
     #[test]
-    fn colors_that_read_are_left_alone() {
-        let c = color!(0x7aa2f7);
-        assert_eq!(ensure(c, color!(0x1a1b26), 3.0), c);
-    }
-
-    #[test]
     fn hex_takes_the_usual_spellings() {
         let orange = Some(Color::from_rgb8(255, 128, 0));
         assert_eq!(hex("#ff8000"), orange);

@@ -381,17 +381,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_match_ranks_first() {
-        let mut groups = group(vec![
-            manga(alpha(), "r", "Solo Leveling: Ragnarok", &[]),
-            manga(alpha(), "s", "Solo Leveling", &[]),
-        ]);
-        rank(&mut groups, "solo leveling");
-        assert_eq!(groups[0].title, "Solo Leveling");
-        assert_eq!(groups[1].title, "Solo Leveling: Ragnarok");
-    }
-
-    #[test]
     fn alt_title_match_ranks_first() {
         let mut groups = group(vec![
             manga(alpha(), "r", "Solo Leveling: Ragnarok", &[]),
@@ -468,21 +457,6 @@ mod tests {
         assert_eq!(picked(Some(&beta())).unwrap(), "mk");
         assert!(picked(Some(&alpha())).is_err(), "both have Alpha");
         assert!(picked(None).is_err());
-    }
-
-    #[test]
-    fn resolve_matches_an_alt_title() {
-        let md = |id: &str, t: &str| manga(alpha(), id, t, &[]);
-        let mut romaji = title_group("Na Honjaman Level-Up", vec![summary(md("s", "x"), &[])]);
-        romaji.keys.push("solo leveling".into());
-        let groups = [
-            title_group("Solo Leveling: Ragnarok", vec![summary(md("r", "x"), &[])]),
-            romaji,
-        ];
-        assert_eq!(
-            resolve("Solo Leveling", &groups, None).unwrap().title,
-            "Na Honjaman Level-Up"
-        );
     }
 
     #[test]

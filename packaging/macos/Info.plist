@@ -24,6 +24,13 @@
 	<string>VERSION</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.books</string>
+	<!-- Decoded pages and covers are freed in bursts of tens of megabytes. macOS keeps freed
+	     blocks that size cached in the app, where they count as its memory, unless told not to. -->
+	<key>LSEnvironment</key>
+	<dict>
+		<key>MallocLargeCache</key>
+		<string>0</string>
+	</dict>
 	<key>LSMinimumSystemVersion</key>
 	<string>11.0</string>
 	<key>NSHighResolutionCapable</key>
