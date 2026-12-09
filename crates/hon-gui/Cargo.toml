@@ -37,8 +37,9 @@ dirs.workspace = true
 fast_image_resize.workspace = true
 futures.workspace = true
 gpui = "0.3.0"
-# font-kit: without it gpui draws no text on macOS.
-gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+# font-kit: without it gpui draws no text on macOS. wayland and x11: without either, gpui on
+# Linux runs headless and opens no window, with no error.
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 image.workspace = true
 jiff.workspace = true
 # The desktop's light or dark mode and accent color.
