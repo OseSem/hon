@@ -110,7 +110,31 @@ const UPDATES_SHOWN: usize = 200;
 #[global_allocator]
 static ALLOC: alloc::Alloc = alloc::Alloc;
 
+/// Starts hon-gui again with macOS malloc in its space-efficient mode, which it reads only as a
+/// process starts. That mode keeps far less freed memory around: Home 83 → 71 MB, reader
+/// 79 → 64 MB. Exec keeps the process, so it's the same app to the Dock and LaunchServices.
+/// Set `MallocSpaceEfficient=0` to run without it.
+#[cfg(target_os = "macos")]
+fn space_efficient_malloc() {
+    use std::os::unix::process::CommandExt;
+
+    const VAR: &str = "MallocSpaceEfficient";
+    if std::env::var_os(VAR).is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let err = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env(VAR, "1")
+        .exec();
+    eprintln!("warning: couldn't restart with space-efficient malloc: {err}");
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    space_efficient_malloc();
     abort_on_panic();
     std::thread::spawn(reader::kept::sweep);
     let launch = Launch::parse(std::env::args().skip(1));
