@@ -16,6 +16,8 @@
 pub const BIG: usize = 128 << 10;
 
 #[cfg(target_os = "macos")]
+// libc's Mach calls are deprecated for the mach2 crate; these few don't need another crate.
+#[allow(deprecated)]
 mod mac {
     use std::alloc::{GlobalAlloc, Layout, System};
 
@@ -139,6 +141,13 @@ mod mac {
     pub fn set_nonvolatile(bytes: &[u8]) -> bool {
         bytes.len() < BIG || set_state(bytes, VM_PURGABLE_NONVOLATILE) != VM_PURGABLE_EMPTY
     }
+
+    #[cfg(test)]
+    pub fn purge(bytes: &[u8]) {
+        if bytes.len() >= BIG {
+            set_state(bytes, VM_PURGABLE_EMPTY);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -164,6 +173,16 @@ pub fn set_nonvolatile(bytes: &[u8]) -> bool {
         let _ = bytes;
         true
     }
+}
+
+/// Has macOS take `bytes` right away, as it may under memory pressure, for tests of what
+/// happens then. They're left volatile; nothing happens elsewhere, or to small blocks.
+#[cfg(test)]
+pub fn purge(bytes: &[u8]) {
+    #[cfg(target_os = "macos")]
+    mac::purge(bytes);
+    #[cfg(not(target_os = "macos"))]
+    let _ = bytes;
 }
 
 #[cfg(test)]
@@ -198,5 +217,43 @@ mod tests {
         v.truncate(100);
         v.shrink_to_fit();
         assert!(v.iter().enumerate().all(|(i, &b)| b == i as u8));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn purged_bytes_are_gone() {
+        let bytes = vec![7u8; BIG * 4];
+        set_volatile(&bytes);
+        purge(&bytes);
+        assert!(!set_nonvolatile(&bytes), "a purged block says so");
+        assert!(bytes.iter().all(|&b| b == 0), "and its bytes are zeros");
+        assert!(set_nonvolatile(&bytes), "once taken back, it's kept");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_block_purged_while_kept_is_gone_too() {
+        let bytes = vec![7u8; BIG * 4];
+        purge(&bytes);
+        assert!(!set_nonvolatile(&bytes));
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    /// Two calls a picture drawn, every frame: they must cost next to nothing.
+    #[test]
+    fn taking_bytes_back_and_forth_is_cheap() {
+        let bytes = vec![7u8; 1 << 20];
+        set_volatile(&bytes);
+        let rounds = 20_000u32;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            assert!(set_nonvolatile(&bytes));
+            set_volatile(&bytes);
+        }
+        let each = start.elapsed() / rounds;
+        eprintln!("set_nonvolatile + set_volatile: {each:?} a picture");
+        assert!(each < std::time::Duration::from_micros(20), "{each:?}");
+        assert!(set_nonvolatile(&bytes));
+        assert!(bytes.iter().all(|&b| b == 7));
     }
 }

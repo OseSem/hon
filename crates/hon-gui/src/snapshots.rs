@@ -449,6 +449,14 @@ fn scrolling_covers_keeps_to_the_budget() {
                     "a cover that went kept its texture"
                 );
             }
+            let idle: Vec<_> = covers[..180].iter().filter_map(|c| kept(c).2).collect();
+            assert!(!idle.is_empty(), "some covers off screen are kept");
+            for image in idle {
+                assert!(
+                    !window.has_image_frame_atlas_entry(image.id, 0),
+                    "a cover kept off screen kept its texture"
+                );
+            }
             for c in &strip {
                 let id = kept(c).2.unwrap().id;
                 assert!(
@@ -602,6 +610,205 @@ fn a_cover_drawn_twice_decodes_once_at_the_bigger_size() {
         .unwrap();
     cx.run_until_parked();
     assert_eq!(kept(&cover).2.unwrap().id, id, "it wasn't decoded again");
+}
+
+/// A cover that shows and hides, drawn by a root that counts frames as Root does.
+struct Maybe {
+    cover: crate::ui::Picture,
+    shown: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Render for Maybe {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::prelude::FluentBuilder;
+        use gpui::{ParentElement, Styled, div};
+        crate::ui::image::next_frame(window, cx);
+        div()
+            .size_full()
+            .bg(gpui::black())
+            .when(self.shown.get(), |d| {
+                d.child(crate::ui::picture(&self.cover).w(px(100.)).h(px(100.)))
+            })
+    }
+}
+
+/// A red cover in a window of its own, shown, and what shows or hides it.
+fn red_cover(
+    cx: &mut HeadlessAppContext,
+) -> (
+    crate::ui::Picture,
+    std::rc::Rc<std::cell::Cell<bool>>,
+    gpui::WindowHandle<Maybe>,
+) {
+    let mut png = std::io::Cursor::new(Vec::new());
+    RgbaImage::from_pixel(256, 256, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let cover = crate::ui::Picture::from_bytes(png.into_inner());
+    let shown = std::rc::Rc::new(std::cell::Cell::new(true));
+    let window = {
+        let (cover, shown) = (cover.clone(), shown.clone());
+        cx.open_window(gpui::size(px(200.), px(200.)), move |_, cx| {
+            cx.new(|_| Maybe { cover, shown })
+        })
+        .unwrap()
+    };
+    cx.run_until_parked();
+    (cover, shown, window)
+}
+
+fn frames(cx: &mut HeadlessAppContext, window: gpui::WindowHandle<Maybe>, n: usize) {
+    for _ in 0..n {
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+/// A cover off screen for a few frames loses its texture but keeps its pixels, and comes
+/// back from them without decoding. One whose pixels macOS took is decoded again, and the
+/// zeros left are never uploaded.
+#[test]
+fn a_cover_off_screen_keeps_its_pixels_but_not_its_texture() {
+    use crate::ui::image::kept;
+
+    let _turn = one_at_a_time();
+    crate::ui::image::decode_now(true);
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let (cover, shown, window) = red_cover(&mut cx);
+    let on_gpu = |cx: &mut HeadlessAppContext, id| {
+        window
+            .update(cx, |_, window, _| window.has_image_frame_atlas_entry(id, 0))
+            .unwrap()
+    };
+    let first = kept(&cover).2.expect("the cover decoded");
+    assert!(on_gpu(&mut cx, first.id));
+
+    shown.set(false);
+    frames(&mut cx, window, 3);
+    assert!(!on_gpu(&mut cx, first.id), "off screen, its texture went");
+    assert_eq!(
+        kept(&cover).2.map(|i| i.id),
+        Some(first.id),
+        "its pixels stayed"
+    );
+
+    shown.set(true);
+    frames(&mut cx, window, 1);
+    assert_eq!(
+        kept(&cover).2.map(|i| i.id),
+        Some(first.id),
+        "not decoded again"
+    );
+    assert!(on_gpu(&mut cx, first.id), "uploaded again");
+
+    shown.set(false);
+    frames(&mut cx, window, 3);
+    crate::alloc::purge(first.as_bytes(0).unwrap());
+    shown.set(true);
+    frames(&mut cx, window, 1);
+    let again = kept(&cover).2.expect("decoded again");
+    assert_ne!(again.id, first.id, "decoded again");
+    assert!(!on_gpu(&mut cx, first.id), "the zeros were never uploaded");
+    assert!(on_gpu(&mut cx, again.id));
+    crate::ui::image::decode_now(false);
+}
+
+/// Drawn by the GPU: a cover whose pixels macOS took while it was off screen shows red once
+/// it's back, not the black of the zeros left.
+#[test]
+fn a_purged_cover_is_drawn_from_new_pixels_not_zeros() {
+    use crate::ui::image::kept;
+
+    let _turn = one_at_a_time();
+    let mut cx = headless();
+    let (cover, shown, window) = red_cover(&mut cx);
+    let red = |cx: &mut HeadlessAppContext| {
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = window
+            .update(cx, |_, window, _| window.scale_factor())
+            .unwrap();
+        let at = (50.0 * scale) as u32;
+        let [r, g, b, _] = shot.get_pixel(at, at).0;
+        r > 200 && g < 50 && b < 50
+    };
+    assert!(red(&mut cx), "the cover is drawn");
+    let first = kept(&cover).2.expect("the cover decoded");
+
+    shown.set(false);
+    frames(&mut cx, window, 3);
+    shown.set(true);
+    frames(&mut cx, window, 1);
+    assert!(red(&mut cx), "uploaded again from its pixels");
+
+    shown.set(false);
+    frames(&mut cx, window, 3);
+    crate::alloc::purge(first.as_bytes(0).unwrap());
+    shown.set(true);
+    frames(&mut cx, window, 1);
+    assert_ne!(
+        kept(&cover).2.map(|i| i.id),
+        Some(first.id),
+        "decoded again"
+    );
+    assert!(red(&mut cx), "drawn from the new pixels");
+    crate::ui::image::decode_now(false);
+}
+
+/// A pixel picture whose pixels macOS took isn't drawn, and its maker is told, once.
+#[test]
+fn a_purged_page_is_not_drawn_and_its_maker_is_told() {
+    use crate::ui::{Picture, picture};
+    use gpui::{ParentElement, Styled, div};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Page(Picture);
+    impl Render for Page {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            crate::ui::image::next_frame(window, cx);
+            div()
+                .size_full()
+                .child(picture(&self.0).w(px(100.)).h(px(100.)))
+        }
+    }
+
+    let _turn = one_at_a_time();
+    let page = Picture::from_rgba(256, 256, vec![200; 256 * 256 * 4]);
+    let image = page.image().unwrap();
+    let told = Rc::new(Cell::new(0));
+    crate::ui::image::when_purged({
+        let told = told.clone();
+        Rc::new(move |_, _| told.set(told.get() + 1))
+    });
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let window = {
+        let page = page.clone();
+        cx.open_window(gpui::size(px(200.), px(200.)), move |_, cx| {
+            cx.new(|_| Page(page))
+        })
+        .unwrap()
+    };
+    cx.run_until_parked();
+    let frame = |cx: &mut HeadlessAppContext| {
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                window.has_image_frame_atlas_entry(image.id, 0)
+            })
+            .unwrap()
+    };
+    assert!(frame(&mut cx), "drawn");
+    assert!(!page.purged());
+
+    crate::alloc::purge(image.as_bytes(0).unwrap());
+    assert!(!frame(&mut cx), "not drawn once purged");
+    assert!(page.purged());
+    assert_eq!(told.get(), 1, "its maker was told");
+    assert!(!frame(&mut cx));
+    assert_eq!(told.get(), 1, "once");
 }
 
 /// A scrollbar's thumb drags its page, and keeps dragging once the pointer leaves the page,

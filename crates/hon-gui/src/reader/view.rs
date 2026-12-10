@@ -487,7 +487,6 @@ impl Reader {
         }
         let picture = section.slots.get(i)?.image.clone()?;
         let (iw, ih) = picture.size()?;
-        let data = picture.render_image()?;
         let crop = lens_region((iw, ih), rect, p);
         // The whole page, scaled so the cropped part fills the glass.
         let (sx, sy) = (
@@ -498,13 +497,13 @@ impl Reader {
         let whole = size(px(iw as f32 * sx), px(ih as f32 * sy));
         let glass = canvas(
             |_, _, _| {},
-            move |bounds, _, window, _| {
+            move |bounds, _, window, cx| {
                 let image = Bounds {
                     origin: bounds.origin + at,
                     size: whole,
                 };
                 let round = Corners::all(px(LENS / 2.0));
-                let _ = window.paint_image(bounds, image, round, data, 0, false);
+                ui::image::paint_part(&picture, bounds, round, window, cx, |_| image);
             },
         )
         .w(px(LENS))

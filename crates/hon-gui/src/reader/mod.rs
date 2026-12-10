@@ -378,7 +378,7 @@ impl Section {
             }
             // Decoded for a width within a fifth of today's is close enough.
             let current = match slot.shown {
-                Some((shown, max, turned)) if slot.image.is_some() => {
+                Some((shown, max, turned)) if slot.image.as_ref().is_some_and(|p| !p.purged()) => {
                     shown == look && turned == turns && max >= max_width / 5 * 4
                 }
                 _ => false,
@@ -407,7 +407,7 @@ impl Section {
         let mut tasks = Vec::new();
         for i in 0..self.slots.len() {
             let slot = &mut self.slots[i];
-            if !slot.fetched || slot.thumb.is_some() || slot.thumbing {
+            if !slot.fetched || slot.thumb.as_ref().is_some_and(|t| !t.purged()) || slot.thumbing {
                 continue;
             }
             slot.thumbing = true;
@@ -1316,6 +1316,14 @@ impl Reader {
         Task::batch([decode, self.scroll_to_offset()])
     }
 
+    /// macOS took the pixels of some decoded pages or thumbnails: makes them again.
+    pub fn purged(&mut self, rt: &Handle) -> Task<Msg> {
+        if self.resting {
+            return Task::none();
+        }
+        Task::batch([self.decode_window(rt), self.thumbs(rt)])
+    }
+
     /// Off screen now: lets go of the decoded pages, which are most of a reader's memory.
     pub fn rest(&mut self) {
         if self.resting {
@@ -1849,6 +1857,23 @@ mod tests {
             decode_first(&mut r, &ctx, &rt);
             assert!(r.sec.slots[0].image.is_some(), "decoded again once shown");
         }
+    }
+
+    #[test]
+    fn a_page_whose_pixels_were_purged_is_decoded_again() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = ctx();
+        let mut r = open(&rt, 1, 0, Mode::Strip);
+        list_open(&mut r, 3, &ctx, &rt);
+        r.sec.slots[0].fetched = true;
+        decode_first(&mut r, &ctx, &rt);
+        assert!(!r.sec.slots[0].decoding, "decoded as it should be");
+        let _ = r.purged(rt.handle());
+        assert!(!r.sec.slots[0].decoding, "nothing to make again");
+
+        r.sec.slots[0].image.as_ref().unwrap().found_purged();
+        let _ = r.purged(rt.handle());
+        assert!(r.sec.slots[0].decoding, "a purged page is decoded again");
     }
 
     #[test]

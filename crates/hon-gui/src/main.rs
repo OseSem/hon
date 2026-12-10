@@ -466,6 +466,8 @@ pub enum Message {
     WelcomeDone,
     /// For controls that only show what they'd look like, as in the welcome's preview.
     Ignore,
+    /// macOS took the pixels of decoded pages: the readers make them again.
+    Purged,
     /// Stops waiting to read the series shown, and shows its chapters.
     ShowChapters,
     /// Esc in the reader with nothing of its own to leave, and whether the window is full
@@ -1715,6 +1717,14 @@ impl App {
                 Task::none()
             }
             Message::Ignore => Task::none(),
+            Message::Purged => {
+                let tasks = self.tabs.iter_mut().filter_map(|tab| {
+                    let id = tab.id;
+                    let reader = tab.reader.as_mut()?;
+                    Some(reader.purged(&self.rt).map(move |m| Message::Reader(id, m)))
+                });
+                Task::batch(tasks.collect::<Vec<_>>())
+            }
             Message::ReaderEscape(window::Mode::Fullscreen) => {
                 if let Some(reader) = self.tab_mut().and_then(|t| t.reader.as_mut()) {
                     reader.set_fullscreen(false);

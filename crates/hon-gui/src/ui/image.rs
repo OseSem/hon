@@ -21,22 +21,32 @@
 //! gpui keeps a picture's pixels on the CPU for as long as it's drawn, besides the texture,
 //! so what's decoded is what's kept. Decoded pictures stay while they're on screen; ones
 //! that haven't been drawn for a couple of frames go once they add up to more than
-//! [`BUDGET`], and their textures are dropped from the GPU (`window.drop_image`). Root
-//! counts the frames and trims with [`next_frame`], at the start of every frame, so
-//! scrolling through hundreds of covers keeps to the budget.
+//! [`BUDGET`]. Root counts the frames and trims with [`next_frame`], at the start of every
+//! frame, so scrolling through hundreds of covers keeps to the budget.
+//!
+//! gpui reads those pixels only to upload them, when a picture is painted and has no texture.
+//! So they're volatile (`crate::alloc::set_volatile`) but while a picture is painted: macOS
+//! leaves them out of the app's memory, and may take them when it runs short. A picture
+//! found taken isn't painted, as it would upload zeros: a file or bytes picture is decoded
+//! again as a new one is, and a pixel picture is marked [`Picture::purged`] and the handler
+//! set with [`when_purged`] runs, for its maker to make it again.
+//!
+//! A picture that hasn't been drawn for a couple of frames has its texture dropped from the
+//! GPU (`window.drop_image`), and keeps its pixels: back on screen, it's uploaded again
+//! from them without decoding.
 //!
 //! A cached view (`.cached(…)`) is drawn from its last paint without asking for its
 //! pictures again, so its pictures would look unused. Such a view keeps a [`Held`], and
 //! what it drew last stays until it draws again or goes.
 //!
-//! A pixel picture's texture goes when the last clone of it is dropped: gpui frees textures
-//! of images nobody holds after each batch of events.
+//! A pixel picture's texture also goes when the last clone of it is dropped: gpui frees
+//! textures of images nobody holds after each batch of events.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use gpui::{
@@ -46,9 +56,11 @@ use gpui::{
     StyleRefinement, Styled, Window, div, point, size,
 };
 
+use crate::alloc;
+use crate::ui::Handler;
+
 /// How many bytes of decoded pictures that aren't on screen are kept for when they're back:
-/// about a screenful of covers. They're kept twice, as pixels and as a texture, and a cover
-/// decodes again in a few milliseconds.
+/// about a screenful of covers. A cover decodes again in a few milliseconds.
 pub const BUDGET: usize = 16 << 20;
 /// How much bigger than its decoded pixels a picture may be drawn before it's decoded again.
 const GROW: f32 = 1.15;
@@ -77,6 +89,8 @@ pub struct Pixels {
     image: Arc<RenderImage>,
     width: u32,
     height: u32,
+    /// macOS took the pixels: they're zeros now.
+    purged: AtomicBool,
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -107,6 +121,7 @@ impl Picture {
             image: render_image(image),
             width,
             height,
+            purged: AtomicBool::new(false),
         }))
     }
 
@@ -118,11 +133,12 @@ impl Picture {
         }
     }
 
-    /// The decoded pixels of a pixel picture, for painting part of it.
-    pub fn render_image(&self) -> Option<Arc<RenderImage>> {
+    /// Whether macOS took this pixel picture's pixels, so it's no longer drawn and needs
+    /// making again.
+    pub fn purged(&self) -> bool {
         match self {
-            Picture::Rgba(p) => Some(p.image.clone()),
-            _ => None,
+            Picture::Rgba(p) => p.purged.load(Ordering::Relaxed),
+            _ => false,
         }
     }
 
@@ -131,6 +147,24 @@ impl Picture {
             Picture::Path(p, v) => Key::Path(p.clone(), *v),
             Picture::Bytes(b) => Key::Bytes(b.id),
             Picture::Rgba(p) => Key::Rgba(p.image.id.0),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Picture {
+    /// A pixel picture's pixels.
+    pub fn image(&self) -> Option<Arc<RenderImage>> {
+        match self {
+            Picture::Rgba(p) => Some(p.image.clone()),
+            _ => None,
+        }
+    }
+
+    /// As if painting found its pixels purged.
+    pub fn found_purged(&self) {
+        if let Picture::Rgba(p) = self {
+            p.purged.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -151,11 +185,19 @@ impl std::fmt::Debug for Picture {
     }
 }
 
+/// Pixels for gpui, volatile until they're painted.
 fn render_image(mut image: image::RgbaImage) -> Arc<RenderImage> {
     for pixel in image.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
+    let image = Arc::new(RenderImage::new(vec![image::Frame::new(image)]));
+    alloc::set_volatile(pixels(&image));
+    image
+}
+
+/// The block of `image`'s pixels, for the allocator.
+fn pixels(image: &RenderImage) -> &[u8] {
+    image.as_bytes(0).unwrap_or_default()
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -189,9 +231,21 @@ enum Entry {
 /// What a decode came to: the pixels, and whether they're the picture at its own size.
 type Decoded = Result<(Arc<RenderImage>, bool), SharedString>;
 
+/// A picture painted lately, whose texture is on the GPU.
+struct OnGpu {
+    image: Weak<RenderImage>,
+    drawn: u64,
+    /// For a file or bytes picture, so a cached view can hold its texture.
+    key: Option<Key>,
+}
+
 #[derive(Default)]
 struct Cache {
     entries: HashMap<Key, Entry>,
+    /// Every picture painted, by its image, until its texture is dropped.
+    on_gpu: HashMap<gpui::ImageId, OnGpu>,
+    /// Runs when a pixel picture is found purged.
+    when_purged: Option<Handler>,
     frame: u64,
     /// The bytes of every decoded picture, on screen or not.
     total: usize,
@@ -369,19 +423,94 @@ impl Element for Paint {
             (f32::from(bounds.size.width) * scale).ceil() as u32,
             (f32::from(bounds.size.height) * scale).ceil() as u32,
         );
-        let image = match &self.picture {
-            Picture::Rgba(p) => p.image.clone(),
-            _ => match load(&self.picture, want, self.fit, window, cx) {
-                Some(Ok(image)) => image,
-                _ => return,
-            },
-        };
         let mut corners = Corners::<AbsoluteLength>::default();
         corners.refine(&self.corners);
         let corners = corners.to_pixels(window.rem_size());
-        let fitted = self.fit.gpui().get_bounds(bounds, image.size(0));
-        let _ = window.paint_image(bounds, fitted, corners, image, 0, false);
+        if let Picture::Rgba(_) = &self.picture {
+            let fit = self.fit;
+            paint_part(&self.picture, bounds, corners, window, cx, |image| {
+                fit.gpui().get_bounds(bounds, image.size(0))
+            });
+            return;
+        }
+        // A picture found purged is forgotten and asked for again: decoded at once while
+        // decoding now, else in the background as any new one.
+        for _ in 0..2 {
+            let Some(Ok(image)) = load(&self.picture, want, self.fit, window, cx) else {
+                return;
+            };
+            let fitted = self.fit.gpui().get_bounds(bounds, image.size(0));
+            let key = Some(self.picture.key());
+            if paint(bounds, fitted, corners, &image, key.clone(), window) {
+                return;
+            }
+            CACHE.with_borrow_mut(|c| c.forget(key.as_ref().expect("a cached picture")));
+            cx.drop_image(image, Some(window));
+        }
     }
+}
+
+/// Paints a pixel picture into `bounds`, with the picture placed at what `at` gives for
+/// its pixels: as `window.paint_image` does, but not once the pixels were purged.
+pub fn paint_part(
+    picture: &Picture,
+    bounds: Bounds<Points>,
+    corners: Corners<Points>,
+    window: &mut Window,
+    cx: &mut App,
+    at: impl FnOnce(&RenderImage) -> Bounds<Points>,
+) {
+    let Picture::Rgba(p) = picture else {
+        return;
+    };
+    if p.purged.load(Ordering::Relaxed) {
+        return;
+    }
+    let image = p.image.clone();
+    if paint(bounds, at(&image), corners, &image, None, window) {
+        return;
+    }
+    p.purged.store(true, Ordering::Relaxed);
+    cx.drop_image(image, Some(window));
+    if let Some(handler) = CACHE.with_borrow(|c| c.when_purged.clone()) {
+        window.defer(cx, move |window, cx| handler(window, cx));
+    }
+}
+
+/// Paints `image` with its pixels taken back for the call, and notes it's on the GPU.
+/// False, painting nothing, when macOS purged them.
+fn paint(
+    bounds: Bounds<Points>,
+    fitted: Bounds<Points>,
+    corners: Corners<Points>,
+    image: &Arc<RenderImage>,
+    key: Option<Key>,
+    window: &mut Window,
+) -> bool {
+    let bytes = pixels(image);
+    if !alloc::set_nonvolatile(bytes) {
+        CACHE.with_borrow_mut(|c| c.on_gpu.remove(&image.id));
+        return false;
+    }
+    let _ = window.paint_image(bounds, fitted, corners, image.clone(), 0, false);
+    alloc::set_volatile(bytes);
+    CACHE.with_borrow_mut(|c| {
+        let drawn = c.frame;
+        c.on_gpu
+            .entry(image.id)
+            .and_modify(|g| g.drawn = drawn)
+            .or_insert_with(|| OnGpu {
+                image: Arc::downgrade(image),
+                drawn,
+                key,
+            });
+    });
+    true
+}
+
+/// What to run when a pixel picture is found purged, as a reader making its pages again.
+pub fn when_purged(handler: Handler) {
+    CACHE.with_borrow_mut(|c| c.when_purged = Some(handler));
 }
 
 /// Whether `bounds` is on screen, or within a quarter of a window of what its scrollable
@@ -417,14 +546,20 @@ pub fn decode_now(on: bool) {
     CACHE.with_borrow_mut(|c| c.now = on);
 }
 
-/// Counts a frame and lets go of pictures over the budget. Root calls it at the start of
-/// every frame, before anything asks for a picture.
+/// Counts a frame, lets go of pictures over the budget, and drops the textures of those not
+/// drawn lately. Root calls it at the start of every frame, before anything asks for a
+/// picture.
 pub fn next_frame(window: &mut Window, cx: &mut App) {
-    let evicted = CACHE.with_borrow_mut(|c| {
+    let dropped = CACHE.with_borrow_mut(|c| {
         c.frame += 1;
-        c.evict()
+        let mut dropped = c.evict();
+        for image in &dropped {
+            c.on_gpu.remove(&image.id);
+        }
+        dropped.extend(c.off_gpu());
+        dropped
     });
-    for image in evicted {
+    for image in dropped {
         cx.drop_image(image, Some(window));
     }
 }
@@ -603,6 +738,30 @@ impl Cache {
         *whole = all;
         *growing = false;
         Some(std::mem::replace(image, bigger))
+    }
+
+    /// Lets go of a picture whose pixels were purged.
+    fn forget(&mut self, key: &Key) {
+        if let Some(Entry::Ready { bytes, .. }) = self.entries.get(key) {
+            self.total -= bytes;
+            self.entries.remove(key);
+        }
+    }
+
+    /// Takes the pictures not drawn in the last two frames off the GPU, but those a cached
+    /// view holds, which gpui draws from their textures. Their pixels stay.
+    fn off_gpu(&mut self) -> Vec<Arc<RenderImage>> {
+        let recent = self.frame.saturating_sub(2);
+        let held: HashSet<&Key> = self.held.values().flatten().collect();
+        let mut out = Vec::new();
+        self.on_gpu.retain(|_, g| {
+            if g.drawn >= recent || g.key.as_ref().is_some_and(|k| held.contains(k)) {
+                return true;
+            }
+            out.extend(g.image.upgrade());
+            false
+        });
+        out
     }
 
     /// Takes out the pictures longest unused until those off screen fit in [`BUDGET`]:
