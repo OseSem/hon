@@ -229,11 +229,15 @@ impl PluginSource {
         read: impl FnOnce(Value) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let (state, _taken) = self.pool.take().await?;
-        let value = state
+        let result = state
             .call::<_, Value>(func, arg)
             .await
-            .map_err(|e| one_line(self.name(), &e))?;
-        read(value)
+            .map_err(|e| one_line(self.name(), &e))
+            .and_then(read);
+        // What the call left behind, parsed documents included, goes now rather than when
+        // the state next allocates enough to step its collector.
+        state.collect_garbage();
+        result
     }
 
     fn reader(&self, func: &'static str) -> Reader<'_> {
@@ -1217,6 +1221,26 @@ mod tests {
         assert_eq!(count(), 4);
         let took = start.elapsed();
         assert!(took < Duration::from_millis(1200), "{took:?}");
+    }
+
+    /// A call's garbage, a parsed document among it, is collected when the call ends.
+    #[tokio::test]
+    async fn calls_leave_no_documents_behind() {
+        let source = load(
+            "",
+            r#"
+            search = function(query)
+                local nodes = html.held()
+                html.parse("<p>x</p>"):select_one("p")
+                return { { id = tostring(nodes), title = "t", url = "u" } }
+            end,
+            chapters = function() return {} end,
+            pages = function() return {} end,
+            "#,
+        );
+        for _ in 0..3 {
+            assert_eq!(source.search("a").await.unwrap()[0].id, "0");
+        }
     }
 
     /// Verified libs are read once at load: a `hon source update` changing the file later in
