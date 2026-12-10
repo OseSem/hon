@@ -50,7 +50,9 @@ use hon_core::download::{delete_chapter, downloaded, existing_download};
 use hon_core::local::{LocalSeries, LocalSource};
 use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
 use hon_core::plugins::store::Store;
-use hon_core::search::{SearchOutcome, SourceSummary, TitleGroup, known, search_all};
+use hon_core::search::{
+    SearchOutcome, SourceSummary, TitleGroup, known, search_all, search_progress,
+};
 use hon_core::sources::Source;
 use hon_core::track::library::{first_status, missing_from_list, take_in_list};
 use hon_core::track::{ANILIST, Listed, Match, local_number};
@@ -472,6 +474,8 @@ pub enum Message {
     Help,
     Query(String),
     Search,
+    /// What a search has found so far, before every source has answered.
+    SearchedSome(u64, Arc<SearchOutcome>),
     Searched(u64, Arc<SearchOutcome>),
     ClearSearch,
     /// A search result, by index.
@@ -647,6 +651,9 @@ pub struct App {
     searching: bool,
     generation: u64,
     outcome: Option<Arc<SearchOutcome>>,
+    /// The search and series of a result opened before every source answered, which takes
+    /// in the sources that answer after.
+    opened_early: Option<(u64, i64)>,
     /// Open series, each with its reader when reading. Without tabs there's one at most.
     tabs: Vec<Tab>,
     /// The tab shown; `None` shows the library screens.
@@ -1076,6 +1083,7 @@ impl App {
             searching: false,
             generation: 0,
             outcome: None,
+            opened_early: None,
             tabs: Vec::new(),
             active: None,
             next_tab: 0,
@@ -1314,6 +1322,19 @@ impl App {
             }));
         }
         Task::batch(tasks)
+    }
+
+    /// Shows a search's results, asking for their covers and AniList's names for them.
+    fn show_results(&mut self, ctx: &Ctx, outcome: Arc<SearchOutcome>) -> Task<Message> {
+        let titles: Vec<(String, Option<i64>)> = outcome
+            .groups
+            .iter()
+            .map(|g| (g.title.clone(), ctx.db.find_series(&g.keys).ok().flatten()))
+            .collect();
+        self.outcome = Some(outcome);
+        let names = self.want_names(&titles);
+        self.join_results();
+        Task::batch([self.want_covers(titles), names])
     }
 
     /// Joins search results AniList says are one series, once its names for them are in.
@@ -1756,31 +1777,44 @@ impl App {
                 self.screen = Screen::Discover;
                 let generation = self.generation;
                 let sources = self.sources.clone();
-                let job = self
-                    .rt
-                    .spawn(async move { search_all(&sources, &query).await });
-                Task::perform(job, move |outcome| {
-                    let outcome = outcome.unwrap_or_else(|e| SearchOutcome {
+                let (tx, rx) = futures::channel::mpsc::unbounded();
+                let found = tx.clone();
+                let job = self.rt.spawn(async move {
+                    search_progress(&sources, &query, |o| {
+                        let _ =
+                            found.unbounded_send(Message::SearchedSome(generation, Arc::new(o)));
+                    })
+                    .await
+                });
+                self.rt.spawn(async move {
+                    let outcome = job.await.unwrap_or_else(|e| SearchOutcome {
                         groups: Vec::new(),
                         failures: vec![(SourceId::new("hon", "hon"), e.to_string())],
                     });
-                    Message::Searched(generation, Arc::new(outcome))
-                })
+                    let _ = tx.unbounded_send(Message::Searched(generation, Arc::new(outcome)));
+                });
+                Task::run(rx, |m| m)
+            }
+            Message::SearchedSome(generation, outcome) => {
+                if generation != self.generation {
+                    return Task::none();
+                }
+                self.show_results(&ctx, outcome)
             }
             Message::Searched(generation, outcome) => {
                 if generation != self.generation {
                     return Task::none();
                 }
                 self.searching = false;
-                let titles: Vec<(String, Option<i64>)> = outcome
-                    .groups
-                    .iter()
-                    .map(|g| (g.title.clone(), ctx.db.find_series(&g.keys).ok().flatten()))
-                    .collect();
-                self.outcome = Some(outcome);
-                let names = self.want_names(&titles);
-                self.join_results();
-                let covers = Task::batch([self.want_covers(titles), names]);
+                let mut covers = self.show_results(&ctx, outcome);
+                if let Some((asked, id)) = self.opened_early.take()
+                    && asked == generation
+                    && let Some(outcome) = self.outcome.clone()
+                    && matches!(find_group(&ctx.db, id, &outcome), Ok(Some(_)))
+                {
+                    let rest = self.update(Message::Found(id, false, Ok(outcome)));
+                    covers = Task::batch([covers, rest]);
+                }
                 if !std::mem::take(&mut self.read_first) {
                     return covers;
                 }
@@ -1812,6 +1846,9 @@ impl App {
                         let title = view.series.title.clone();
                         let id = view.series.id;
                         self.show(view);
+                        if self.searching {
+                            self.opened_early = Some((self.generation, id));
+                        }
                         let cover = self.want_covers(vec![(title.clone(), Some(id))]);
                         return Task::batch([cover, self.want_banner(&title)]);
                     }
@@ -3905,6 +3942,87 @@ mod tests {
             key: Key::Named(key),
             modifiers: keyboard::Modifiers::default(),
         }
+    }
+
+    /// What a search found before every source answered shows while it goes on; what an
+    /// earlier search found doesn't.
+    #[test]
+    fn early_results_show_while_searching() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(dir.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let config = Config::load(&paths).unwrap();
+        let ctx = Rc::new(Ctx {
+            sources: Vec::new(),
+            db: Db::open(&paths.db_file).unwrap(),
+            config: config.clone(),
+            tracking: None,
+        });
+        let data = dir.path().to_path_buf();
+        let started = Started {
+            latest: Rc::new(RefCell::new(ctx.clone())),
+            ctx,
+            sources: Vec::new(),
+            sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
+            covers: Covers::new(data.join("covers")),
+            settings: settings::Store::new(&data),
+            local: Arc::new(LocalSource::new(config.local_roots())),
+            paths,
+            config,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut h = crate::snapshots::Harness::from(started, rt);
+        h.app.welcome = None;
+        let on = |title: &str, sources: &[&str]| {
+            let sources = (sources.iter())
+                .map(|s| {
+                    let manga = hon_core::model::MangaRef {
+                        source: SourceId::new(s, s),
+                        id: title.into(),
+                        title: title.into(),
+                        alt_titles: Vec::new(),
+                        url: String::new(),
+                    };
+                    SourceSummary::new(manga, Vec::new())
+                })
+                .collect();
+            Arc::new(SearchOutcome {
+                groups: vec![TitleGroup {
+                    keys: vec![title.to_lowercase()],
+                    title: title.into(),
+                    sources,
+                    unavailable: Vec::new(),
+                }],
+                failures: Vec::new(),
+            })
+        };
+        let found = |title: &str| on(title, &["a"]);
+        let shown = |h: &crate::snapshots::Harness| {
+            (h.app.outcome.as_ref()).map(|o| o.groups[0].title.clone())
+        };
+        h.app.searching = true;
+        h.app.generation = 2;
+        h.send(Message::SearchedSome(1, found("Before")));
+        assert_eq!(shown(&h), None);
+        h.send(Message::SearchedSome(2, found("Early")));
+        assert_eq!(shown(&h).as_deref(), Some("Early"));
+        assert!(h.app.searching, "still asking the slower sources");
+        h.send(Message::Searched(2, found("All")));
+        assert_eq!(shown(&h).as_deref(), Some("All"));
+        assert!(!h.app.searching);
+
+        // A result opened early takes in the sources that answer after.
+        h.app.searching = true;
+        h.app.generation = 3;
+        h.send(Message::SearchedSome(3, found("Early")));
+        h.send(Message::OpenResult(0));
+        let on_sources = |h: &crate::snapshots::Harness| {
+            let group = h.app.tab().and_then(|t| t.series.group.as_ref());
+            group.map_or(0, |g| g.sources.len())
+        };
+        assert_eq!(on_sources(&h), 1);
+        h.send(Message::Searched(3, on("Early", &["a", "b"])));
+        assert_eq!(on_sources(&h), 2);
     }
 
     /// Showing a reading tab again keeps the chapter and the spot in it, though the strip it
