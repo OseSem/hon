@@ -590,6 +590,28 @@ impl Reader {
         self.autoscroll.is_some()
     }
 
+    /// Takes in chapters a newer look-up found after the last one this reader has, when it
+    /// lists the rest the same. Any other change waits for the reader to open again, since
+    /// what's on screen is found by its place in the list.
+    pub fn more_chapters(&mut self, fresh: &[ChapterRef]) {
+        let have = self.chapters.len();
+        if fresh.len() <= have || fresh[..have] != self.chapters[..] {
+            return;
+        }
+        for (index, c) in fresh.iter().enumerate().skip(have) {
+            self.choices.push(ChapterChoice {
+                index,
+                label: chapter_label(c).into(),
+            });
+        }
+        self.chapters = fresh.to_vec();
+    }
+
+    #[cfg(test)]
+    pub fn chapter_count(&self) -> usize {
+        self.chapters.len()
+    }
+
     pub fn next(&self) -> Option<usize> {
         let next = self.sec.index + 1;
         (next < self.chapters.len()).then_some(next)

@@ -19,6 +19,7 @@ mod look;
 mod menus;
 mod reader;
 mod root;
+mod saved_chapters;
 mod settings;
 #[cfg(test)]
 mod snapshots;
@@ -91,6 +92,10 @@ const SEARCH_INPUT: &str = "search";
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Starting hon looks for new chapters when the last look is older than this, in seconds.
 const CHECK_EVERY: i64 = 60 * 60;
+/// How long a restored tab reading from saved chapters waits before looking them up again.
+const LOOK_UP_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 2 });
+
 /// How long after starting hon looks for new chapters. Tests run what starting does to
 /// its end, so there they don't wait.
 const CHECK_AFTER: std::time::Duration =
@@ -490,6 +495,9 @@ pub enum Message {
     /// The series' chapters from the sources it was found on before; `None` when none
     /// answered, so it's searched for instead.
     Known(i64, bool, Option<Box<TitleGroup>>),
+    /// The chapters a restored tab's series had when last looked up, read from disk while
+    /// the look-up runs.
+    Remembered(i64, Box<TitleGroup>),
     CoverLoaded(String, Box<Cover>),
     /// AniList's names for a title, by cover key; `None` when AniList couldn't be asked.
     NamesLoaded(String, Option<covers::Names>),
@@ -1869,7 +1877,9 @@ impl App {
                         if let Err(e) = record_listed(&ctx.db, id, &group) {
                             self.notes.push(format!("{e:#}"));
                         }
-                        view.set_group(*group);
+                        self.save_chapters(id, &group);
+                        self.tabs[i].series.set_group(*group);
+                        self.take_more_chapters(i);
                         let pull = self.pull(&ctx, i);
                         // `opening` is cleared when Show chapters or Esc cancels the read.
                         if (read && self.tabs[i].opening) || self.resumes(i) {
@@ -1900,7 +1910,9 @@ impl App {
                         if let Err(e) = remembered {
                             self.notes.push(format!("{e:#}"));
                         }
+                        self.save_chapters(id, &group);
                         self.tabs[i].series.set_group(group);
+                        self.take_more_chapters(i);
                         let pull = self.pull(&ctx, i);
                         // `opening` is cleared when Show chapters or Esc cancels the read.
                         if (read && self.tabs[i].opening) || self.resumes(i) {
@@ -1914,6 +1926,20 @@ impl App {
                         Task::none()
                     }
                 }
+            }
+            Message::Remembered(id, group) => {
+                let Some(i) = self.tab_of(id) else {
+                    return Task::none();
+                };
+                // The look-up got there first.
+                if self.tabs[i].series.group.is_some() {
+                    return Task::none();
+                }
+                self.tabs[i].series.set_group(*group);
+                if self.resumes(i) {
+                    return self.continue_in(i);
+                }
+                Task::none()
             }
             Message::CoverLoaded(key, cover) => {
                 let found = cover.image.is_some();
@@ -2889,6 +2915,31 @@ impl App {
         })
     }
 
+    /// [`App::look_up`], not reading, after `wait` if any: for a restored tab whose reader
+    /// opens from saved chapters, so its pages go first.
+    fn look_up_after(
+        &self,
+        ctx: &Ctx,
+        id: i64,
+        title: String,
+        wait: Option<std::time::Duration>,
+    ) -> Task<Message> {
+        let Some(wait) = wait else {
+            return self.look_up(ctx, id, false, title);
+        };
+        let entries = known_entries(ctx, &self.sources, id);
+        if entries.is_empty() {
+            return self.search_series(id, false, title);
+        }
+        let job = self.rt.spawn(async move {
+            tokio::time::sleep(wait).await;
+            known(&entries, &title).await
+        });
+        Task::perform(job, move |group| {
+            Message::Known(id, false, group.ok().flatten().map(Box::new))
+        })
+    }
+
     /// Loads the installed plugins again, after one was installed, updated or removed.
     fn reload_sources(&mut self, ctx: &Ctx) {
         let Some(page) = &self.sources_page else {
@@ -3250,6 +3301,27 @@ impl App {
         self.save_prefs();
     }
 
+    /// Where each series' chapters are kept between runs, for [`saved_chapters`].
+    fn chapters_dir(&self) -> Option<PathBuf> {
+        self.data_dir().map(|d| d.join("chapters"))
+    }
+
+    fn save_chapters(&self, series: i64, group: &TitleGroup) {
+        if let Some(dir) = self.chapters_dir() {
+            self.rt
+                .spawn(saved_chapters::save(dir, series, group.clone()));
+        }
+    }
+
+    /// Gives tab `i`'s reader the chapters out since the list it opened with.
+    fn take_more_chapters(&mut self, i: usize) {
+        let tab = &mut self.tabs[i];
+        let chapters = tab.series.chapters();
+        if let Some(reader) = &mut tab.reader {
+            reader.more_chapters(chapters);
+        }
+    }
+
     /// Opens the tabs saved last time. Only the shown one reads at once; the others open
     /// their reader when shown.
     fn restore_tabs(&mut self, ctx: &Ctx) -> Task<Message> {
@@ -3280,7 +3352,22 @@ impl App {
                 self.active = Some(self.tabs.len() - 1);
             }
             tasks.push(self.want_covers(vec![(title.clone(), Some(open.series))]));
-            tasks.push(self.look_up(ctx, open.series, false, title));
+            let mut wait = None;
+            if open.reading
+                && let Some(dir) = self.chapters_dir()
+                && saved_chapters::exists(&dir, open.series)
+            {
+                let series = open.series;
+                let job = self.rt.spawn(saved_chapters::load(dir, series));
+                tasks.push(Task::perform(job, move |group| match group {
+                    Ok(Some(group)) => Message::Remembered(series, Box::new(group)),
+                    _ => Message::Ignore,
+                }));
+                // The reader asks the same source for its pages, and sources take requests
+                // a few a second: going first, they come about 0.3 s sooner.
+                wait = Some(LOOK_UP_AFTER);
+            }
+            tasks.push(self.look_up_after(ctx, open.series, title, wait));
         }
         self.save_tabs();
         Task::batch(tasks)
@@ -4024,6 +4111,73 @@ mod tests {
         assert_eq!(on_sources(&h), 1);
         h.send(Message::Searched(3, on("Early", &["a", "b"])));
         assert_eq!(on_sources(&h), 2);
+    }
+
+    /// A tab restored at start reads from the chapters saved last time, before the look-up
+    /// is back; a chapter the look-up finds then is one the reader can go on to.
+    #[test]
+    fn a_restored_tab_reads_from_saved_chapters() {
+        use hon_core::download::{Format, chapter_path, test_images, write_chapter};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(dir.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let downloads = &paths.default_download_dir;
+        for n in ["1", "2", "3"] {
+            let path = chapter_path(
+                downloads,
+                "Title",
+                ChapterNo::parse(n).unwrap(),
+                Format::Cbz,
+            );
+            write_chapter(&vec![test_images::png(); 2], Format::Cbz, &path).unwrap();
+        }
+        let series = downloads.join("Title");
+        let config = Config::load(&paths).unwrap();
+        let ctx = Rc::new(Ctx {
+            sources: Vec::new(),
+            db: Db::open(&paths.db_file).unwrap(),
+            config: config.clone(),
+            tracking: None,
+        });
+        let data = dir.path().to_path_buf();
+        let started = Started {
+            latest: Rc::new(RefCell::new(ctx.clone())),
+            ctx,
+            sources: Vec::new(),
+            sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
+            covers: Covers::new(data.join("covers")),
+            settings: settings::Store::new(&data),
+            local: Arc::new(LocalSource::new(config.local_roots())),
+            paths,
+            config,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut h = crate::snapshots::Harness::from(started, rt);
+        h.app.welcome = None;
+        h.send(Message::OpenLocal(series));
+        let id = h.app.tab().unwrap().series.series.id;
+        let saved = h.app.tab().unwrap().series.group.clone().unwrap();
+        // As restored: the chapters not known yet, and the reader to open once they are.
+        let tab = h.app.tab_mut().unwrap();
+        tab.series.group = None;
+        tab.resume = true;
+        h.send(Message::Remembered(id, Box::new(saved.clone())));
+        let count = |h: &crate::snapshots::Harness| h.app.reader().map(|r| r.chapter_count());
+        assert_eq!(count(&h), Some(3), "read from what was saved");
+
+        // The look-up, back later, has a chapter 4.
+        let mut found = saved.clone();
+        let last = found.sources[0].chapters.last().unwrap().clone();
+        found.sources[0].chapters.push(ChapterRef {
+            id: "4".into(),
+            number: ChapterNo::parse("4").unwrap(),
+            ..last
+        });
+        h.send(Message::Known(id, false, Some(Box::new(found))));
+        assert_eq!(count(&h), Some(4));
+        // A saved list coming in after the look-up changes nothing.
+        h.send(Message::Remembered(id, Box::new(saved)));
+        assert_eq!(count(&h), Some(4));
     }
 
     /// Showing a reading tab again keeps the chapter and the spot in it, though the strip it
