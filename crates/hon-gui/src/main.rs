@@ -130,10 +130,11 @@ fn main() {
         if let Err(e) = theme::load_fonts(cx) {
             eprintln!("warning: hon's fonts didn't load: {e:#}");
         }
-        menus::install(cx);
         let (app, boot) = App::boot(started, launch, boot_handle);
         let opening = cx.open_window(window_options(cx), move |window, cx| {
             window.set_window_title("hon");
+            // Building the menu bar takes AppKit 10-15 ms, which needn't hold up the window.
+            window.on_next_frame(|_, cx| menus::install(cx));
             gpui::AppContext::new(cx, |cx| root::Root::new(app, boot, window, cx))
         });
         cx.spawn(async move |cx| {
