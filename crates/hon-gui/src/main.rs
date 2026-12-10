@@ -89,6 +89,10 @@ const SEARCH_INPUT: &str = "search";
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Starting hon looks for new chapters when the last look is older than this, in seconds.
 const CHECK_EVERY: i64 = 60 * 60;
+/// How long after starting hon looks for new chapters. Tests run what starting does to
+/// its end, so there they don't wait.
+const CHECK_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 3 });
 /// Library series looked up at once when looking for new chapters.
 const CHECKS_AT_ONCE: usize = 4;
 /// New chapters the Updates screen lists.
@@ -987,7 +991,11 @@ impl App {
             tasks.push(app.launch(&ctx, launch));
         }
         if app.welcome.is_none() && app.check_due() {
-            tasks.push(app.update(Message::CheckUpdates));
+            // After the tab being read has its first pages: the look-ups go to the same
+            // sources, and run at once they held resuming up by about a tenth of a second
+            // or more.
+            let wait = async { tokio::time::sleep(CHECK_AFTER).await };
+            tasks.push(Task::perform(wait, |()| Message::CheckUpdates));
         }
         (app, Task::batch(tasks))
     }
