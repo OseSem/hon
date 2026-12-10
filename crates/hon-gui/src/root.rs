@@ -416,6 +416,8 @@ fn past_typing(event: &keyboard::Event) -> bool {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         ui::image::next_frame(window, cx);
+        #[cfg(target_os = "macos")]
+        crate::drawables::frame(window, cx);
         ui::input::frame();
         let c = theme::colors();
         let background = if theme::glass() && !self.opaque {

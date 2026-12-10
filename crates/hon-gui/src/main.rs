@@ -10,6 +10,8 @@ mod chrome;
 mod covers;
 mod downloads;
 #[cfg(target_os = "macos")]
+mod drawables;
+#[cfg(target_os = "macos")]
 mod glass;
 mod instance;
 mod local;

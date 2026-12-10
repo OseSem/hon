@@ -526,7 +526,11 @@ fn covers_decode_near_the_screen_at_their_size() {
     let drawn = (100.0 * scale).ceil() as i32;
     // 600 points shown and 150 more ahead: covers 0 to 7.
     for c in &covers[..8] {
-        assert_eq!(decoded(c), Some(drawn), "a cover near the screen, at its size");
+        assert_eq!(
+            decoded(c),
+            Some(drawn),
+            "a cover near the screen, at its size"
+        );
     }
     for c in &covers[8..] {
         assert_eq!(decoded(c), None, "a cover far below the screen");

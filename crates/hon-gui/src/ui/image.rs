@@ -388,10 +388,7 @@ fn near(bounds: Bounds<Points>, window: &Window) -> bool {
     let shown = window.content_mask().bounds;
     let ahead = window.viewport_size().map(|side| side / 4.);
     let reach = Bounds {
-        origin: point(
-            shown.origin.x - ahead.width,
-            shown.origin.y - ahead.height,
-        ),
+        origin: point(shown.origin.x - ahead.width, shown.origin.y - ahead.height),
         size: size(
             shown.size.width + ahead.width * 2.,
             shown.size.height + ahead.height * 2.,
