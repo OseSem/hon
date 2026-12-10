@@ -12,10 +12,11 @@
 //! and gpui's own `img` decodes each as it's laid out and keeps its pixels, so a row
 //! scrolled sideways or a grid below the fold would cost as much as the covers in view.
 //!
-//! A file or bytes picture decodes on gpui's background threads, at the size it's drawn
-//! rather than the size it is: a 460 × 690 cover in a 56-point tile keeps 112 × 159 pixels
-//! on a Retina screen. Drawn bigger later, it's decoded again at the new size, and the
-//! smaller one shows until that's in. The view that drew it redraws once it's ready.
+//! A file or bytes picture decodes on gpui's background threads once the frame that first
+//! drew it is done, at the biggest size it was drawn in that frame rather than the size it
+//! is: a 460 × 690 cover in a 56-point tile keeps 112 × 159 pixels on a Retina screen.
+//! Drawn bigger later, it's decoded again at the new size, and the smaller one shows until
+//! that's in. The view that drew it redraws once it's ready.
 //!
 //! gpui keeps a picture's pixels on the CPU for as long as it's drawn, besides the texture,
 //! so what's decoded is what's kept. Decoded pictures stay while they're on screen; ones
@@ -163,6 +164,13 @@ enum Key {
 }
 
 enum Entry {
+    /// Drawn this frame, and decoded once the frame's done, at the biggest it's drawn: a
+    /// cover in a tab and in a header decodes once.
+    Asked {
+        picture: Picture,
+        asks: Vec<(Size<u32>, Fit)>,
+        waiting: Vec<EntityId>,
+    },
     Loading(Vec<EntityId>),
     Ready {
         image: Arc<RenderImage>,
@@ -189,6 +197,8 @@ struct Cache {
     held: HashMap<EntityId, HashSet<Key>>,
     /// Decode on the spot rather than in the background: for screenshots.
     now: bool,
+    /// Pictures were asked for this frame, and their decoding starts once it's done.
+    asked: bool,
 }
 
 thread_local! {
@@ -451,26 +461,40 @@ fn load(
                 Some(Some(Ok(image.clone())))
             }
             Some(Entry::Failed(e)) => Some(Some(Err(e.clone()))),
+            Some(Entry::Asked { asks, waiting, .. }) => {
+                asks.push((want, fit));
+                if !waiting.contains(&view) {
+                    waiting.push(view);
+                }
+                Some(None)
+            }
             Some(Entry::Loading(waiting)) => {
                 if !waiting.contains(&view) {
                     waiting.push(view);
                 }
                 Some(None)
             }
+            None if c.now => None,
             None => {
-                if !c.now {
-                    c.entries.insert(key.clone(), Entry::Loading(vec![view]));
+                let entry = Entry::Asked {
+                    picture: picture.clone(),
+                    asks: vec![(want, fit)],
+                    waiting: vec![view],
+                };
+                c.entries.insert(key.clone(), entry);
+                if !std::mem::replace(&mut c.asked, true) {
+                    cx.defer(start);
                 }
-                None
+                Some(None)
             }
         }
     });
-    let source = picture.clone();
     if grow {
         let want = want.map(|side| (side as f32 * ROOM).ceil() as u32);
+        let source = picture.clone();
         let job = cx
             .background_executor()
-            .spawn(async move { decode(&source, want, fit) });
+            .spawn(async move { decode(&source, &[(want, fit)]) });
         cx.spawn(async move |cx| {
             let decoded = job.await;
             cx.update(|cx| grown(&key, decoded, view, cx));
@@ -481,20 +505,40 @@ fn load(
     if let Some(found) = now {
         return found;
     }
-    if CACHE.with_borrow(|c| c.now) {
-        let decoded = decode(&source, want, fit);
-        store(&key, decoded.clone(), cx);
-        return Some(decoded.map(|(image, _)| image));
+    let decoded = decode(picture, &[(want, fit)]);
+    store(&key, decoded.clone(), cx);
+    Some(decoded.map(|(image, _)| image))
+}
+
+/// Starts decoding the pictures asked for in the frame just drawn.
+fn start(cx: &mut App) {
+    let jobs = CACHE.with_borrow_mut(|c| {
+        c.asked = false;
+        let mut jobs = Vec::new();
+        for (key, entry) in &mut c.entries {
+            if let Entry::Asked { .. } = entry
+                && let Entry::Asked {
+                    picture,
+                    asks,
+                    waiting,
+                } = std::mem::replace(entry, Entry::Loading(Vec::new()))
+            {
+                *entry = Entry::Loading(waiting);
+                jobs.push((key.clone(), picture, asks));
+            }
+        }
+        jobs
+    });
+    for (key, picture, asks) in jobs {
+        let job = cx
+            .background_executor()
+            .spawn(async move { decode(&picture, &asks) });
+        cx.spawn(async move |cx| {
+            let decoded = job.await;
+            cx.update(|cx| store(&key, decoded, cx));
+        })
+        .detach();
     }
-    let job = cx
-        .background_executor()
-        .spawn(async move { decode(&source, want, fit) });
-    cx.spawn(async move |cx| {
-        let decoded = job.await;
-        cx.update(|cx| store(&key, decoded, cx));
-    })
-    .detach();
-    None
 }
 
 fn store(key: &Key, decoded: Decoded, cx: &mut App) {
@@ -531,7 +575,7 @@ impl Cache {
             Err(e) => Entry::Failed(e),
         };
         match self.entries.insert(key.clone(), entry) {
-            Some(Entry::Loading(waiting)) => waiting,
+            Some(Entry::Loading(waiting) | Entry::Asked { waiting, .. }) => waiting,
             Some(Entry::Ready { bytes, .. }) => {
                 self.total -= bytes;
                 Vec::new()
@@ -616,9 +660,9 @@ impl Cache {
     }
 }
 
-/// Decodes `picture` at the size it's drawn: `want` pixels with `fit`, or its own size when
-/// that's smaller. Says whether it's at its own size.
-fn decode(picture: &Picture, want: Size<u32>, fit: Fit) -> Decoded {
+/// Decodes `picture` at the size it's drawn: the biggest of `asks`, each pixels wanted with a
+/// fit, or its own size when that's smaller. Says whether it's at its own size.
+fn decode(picture: &Picture, asks: &[(Size<u32>, Fit)]) -> Decoded {
     let decoded = match picture {
         Picture::Path(p, _) => image::open(p).map_err(|e| format!("{}: {e}", p.display())),
         Picture::Bytes(b) => image::load_from_memory(&b.data).map_err(|e| e.to_string()),
@@ -629,7 +673,10 @@ fn decode(picture: &Picture, want: Size<u32>, fit: Fit) -> Decoded {
         DevicePixels(decoded.width() as i32),
         DevicePixels(decoded.height() as i32),
     );
-    let scale = needed(own, want, fit);
+    let scale = asks
+        .iter()
+        .map(|&(want, fit)| needed(own, want, fit))
+        .fold(0.0, f32::max);
     let width = (decoded.width() as f32 * scale).ceil() as u32;
     let (image, whole) = if scale < 1.0 && width < decoded.width() {
         let small = crate::look::shrink(decoded, width)

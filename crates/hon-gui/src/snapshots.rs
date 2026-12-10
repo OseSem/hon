@@ -552,6 +552,54 @@ fn covers_decode_near_the_screen_at_their_size() {
     crate::ui::image::decode_now(false);
 }
 
+/// A cover drawn small and big in the same frame, as in a tab and a header, decodes once, at
+/// the bigger size.
+#[test]
+fn a_cover_drawn_twice_decodes_once_at_the_bigger_size() {
+    use crate::ui::image::kept;
+    use crate::ui::{Picture, picture};
+    use gpui::{ParentElement, Styled, div};
+
+    struct Both(Picture);
+    impl Render for Both {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            crate::ui::image::next_frame(window, cx);
+            div()
+                .flex()
+                .child(picture(&self.0).w(px(20.)).h(px(20.)))
+                .child(picture(&self.0).w(px(200.)).h(px(200.)))
+        }
+    }
+
+    let _turn = one_at_a_time();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1024, 1024)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let cover = Picture::from_bytes(png.into_inner());
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let window = {
+        let cover = cover.clone();
+        cx.open_window(gpui::size(px(400.), px(400.)), move |_, cx| {
+            cx.new(|_| Both(cover))
+        })
+        .unwrap()
+    };
+    cx.run_until_parked();
+    let scale = window
+        .update(&mut cx, |_, window, _| window.scale_factor())
+        .unwrap();
+    let image = kept(&cover).2.expect("the cover decoded");
+    let id = image.id;
+    assert_eq!(image.size(0).width.0, (200.0 * scale).ceil() as i32);
+    window
+        .update(&mut cx, |_, _, cx| cx.refresh_windows())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(kept(&cover).2.unwrap().id, id, "it wasn't decoded again");
+}
+
 /// A scrollbar's thumb drags its page, and keeps dragging once the pointer leaves the page,
 /// until the button comes up; pressing the track brings the thumb there. The same for a
 /// scrollable and for a list that measures its rows.
