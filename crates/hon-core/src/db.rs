@@ -118,6 +118,8 @@ pub struct Db {
     conn: Connection,
     /// The last unread counts, and the database's state they were counted in.
     unread: RefCell<Option<(State, HashMap<i64, u32>)>>,
+    /// The same for the library.
+    library: RefCell<Option<(State, Vec<LibraryEntry>)>>,
 }
 
 /// Rows this connection has changed, and `PRAGMA data_version`, which moves when another
@@ -236,6 +238,7 @@ impl Db {
         Ok(Db {
             conn,
             unread: RefCell::default(),
+            library: RefCell::default(),
         })
     }
 
@@ -375,6 +378,18 @@ impl Db {
     /// Every series with reading progress, most recently read first: what was read, whether
     /// or not it's in the library.
     pub fn library(&self) -> anyhow::Result<Vec<LibraryEntry>> {
+        let state = self.state()?;
+        if let Some((at, library)) = &*self.library.borrow()
+            && *at == state
+        {
+            return Ok(library.clone());
+        }
+        let library = self.read_library()?;
+        *self.library.borrow_mut() = Some((state, library.clone()));
+        Ok(library)
+    }
+
+    fn read_library(&self) -> anyhow::Result<Vec<LibraryEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.title, c.chapter, c.read, c.last_page, c.page_count, c.source,
                     c.updated_at,
@@ -462,12 +477,8 @@ impl Db {
     /// listed isn't in it.
     pub fn unread_counts(&self) -> anyhow::Result<HashMap<i64, u32>> {
         // Counting reads every chapter, milliseconds in a big library, and the GUI asks on
-        // every screen change. Rows this connection changed and commits by others (another
-        // hon) both move `state`.
-        let others: i64 = self
-            .conn
-            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        let state = (self.conn.total_changes(), others as u64);
+        // every screen change, as it does for the library.
+        let state = self.state()?;
         if let Some((at, counts)) = &*self.unread.borrow()
             && *at == state
         {
@@ -476,6 +487,15 @@ impl Db {
         let counts = self.count_unread()?;
         *self.unread.borrow_mut() = Some((state, counts.clone()));
         Ok(counts)
+    }
+
+    /// Where the database is: rows this connection changed and commits by others (another
+    /// hon) both move it.
+    fn state(&self) -> anyhow::Result<State> {
+        let others: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok((self.conn.total_changes(), others as u64))
     }
 
     fn count_unread(&self) -> anyhow::Result<HashMap<i64, u32>> {
@@ -1056,7 +1076,8 @@ mod tests {
         assert_eq!(db.unread_counts().unwrap().get(&a), Some(&0));
     }
 
-    /// Counts are kept between asks, but not past a change, by this hon or another.
+    /// Counts and the library are kept between asks, but not past a change, by this hon or
+    /// another.
     #[test]
     fn unread_counts_follow_another_connection() {
         let dir = tempfile::tempdir().unwrap();
@@ -1066,9 +1087,11 @@ mod tests {
         db.record_chapters(a, &listed(&["1", "2"])).unwrap();
         assert_eq!(db.unread_counts().unwrap().get(&a), Some(&2));
         assert_eq!(db.unread_counts().unwrap().get(&a), Some(&2), "kept");
+        assert!(db.library().unwrap().is_empty());
         let other = Db::open(&path).unwrap();
         other.set_read(a, ch("1"), true).unwrap();
         assert_eq!(db.unread_counts().unwrap().get(&a), Some(&1));
+        assert_eq!(db.library().unwrap().len(), 1, "read on the other");
         db.set_read(a, ch("2"), true).unwrap();
         assert_eq!(db.unread_counts().unwrap().get(&a), Some(&0));
     }
