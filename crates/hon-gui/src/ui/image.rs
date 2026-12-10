@@ -46,8 +46,10 @@ use gpui::{
     StyleRefinement, Styled, Window, div, point, size,
 };
 
-/// How many bytes of decoded pictures that aren't on screen are kept for when they're back.
-pub const BUDGET: usize = 48 << 20;
+/// How many bytes of decoded pictures that aren't on screen are kept for when they're back:
+/// about a screenful of covers. They're kept twice, as pixels and as a texture, and a cover
+/// decodes again in a few milliseconds.
+pub const BUDGET: usize = 16 << 20;
 /// How much bigger than its decoded pixels a picture may be drawn before it's decoded again.
 const GROW: f32 = 1.15;
 /// How much bigger than it's drawn a picture is decoded again, so a window being widened
