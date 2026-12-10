@@ -2100,7 +2100,11 @@ impl App {
                 };
                 checking.done += 1;
                 checking.found += found;
-                if let Ok(unread) = ctx.db.unread_counts() {
+                // Counted over every chapter, which takes milliseconds in a big library: only
+                // when there's something new. The refresh at the end counts once more.
+                if found > 0
+                    && let Ok(unread) = ctx.db.unread_counts()
+                {
                     self.unread = unread;
                 }
                 if checking.done < checking.total {
