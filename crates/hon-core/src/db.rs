@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -115,7 +116,13 @@ pub struct SourceEntry {
 
 pub struct Db {
     conn: Connection,
+    /// The last unread counts, and the database's state they were counted in.
+    unread: RefCell<Option<(State, HashMap<i64, u32>)>>,
 }
+
+/// Rows this connection has changed, and `PRAGMA data_version`, which moves when another
+/// connection commits.
+type State = (u64, u64);
 
 /// A series' answer to "which tracker entry is this?".
 #[derive(Clone, Debug, PartialEq)]
@@ -226,7 +233,10 @@ impl Db {
         conn.execute_batch(SOURCE_TABLES)?;
         conn.execute_batch(LIBRARY_TABLE)?;
         conn.execute_batch(CHAPTER_TABLE)?;
-        Ok(Db { conn })
+        Ok(Db {
+            conn,
+            unread: RefCell::default(),
+        })
     }
 
     /// The series any of `keys` names, learning the keys it didn't have yet; else a new
@@ -451,6 +461,24 @@ impl Db {
     /// How many listed chapters of each series aren't read, by series id. A series never
     /// listed isn't in it.
     pub fn unread_counts(&self) -> anyhow::Result<HashMap<i64, u32>> {
+        // Counting reads every chapter, milliseconds in a big library, and the GUI asks on
+        // every screen change. Rows this connection changed and commits by others (another
+        // hon) both move `state`.
+        let others: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let state = (self.conn.total_changes(), others as u64);
+        if let Some((at, counts)) = &*self.unread.borrow()
+            && *at == state
+        {
+            return Ok(counts.clone());
+        }
+        let counts = self.count_unread()?;
+        *self.unread.borrow_mut() = Some((state, counts.clone()));
+        Ok(counts)
+    }
+
+    fn count_unread(&self) -> anyhow::Result<HashMap<i64, u32>> {
         let mut stmt = self.conn.prepare(
             "SELECT c.series_id, SUM(CASE WHEN COALESCE(p.read, 0) THEN 0 ELSE 1 END)
              FROM series_chapter c
@@ -1025,6 +1053,23 @@ mod tests {
         assert_eq!(counts.get(&a), Some(&2));
         assert_eq!(counts.get(&b), None, "never listed");
         db.set_all_read(a, &[ch("2"), ch("3")]).unwrap();
+        assert_eq!(db.unread_counts().unwrap().get(&a), Some(&0));
+    }
+
+    /// Counts are kept between asks, but not past a change, by this hon or another.
+    #[test]
+    fn unread_counts_follow_another_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hon.db");
+        let db = Db::open(&path).unwrap();
+        let a = sid(&db, "a");
+        db.record_chapters(a, &listed(&["1", "2"])).unwrap();
+        assert_eq!(db.unread_counts().unwrap().get(&a), Some(&2));
+        assert_eq!(db.unread_counts().unwrap().get(&a), Some(&2), "kept");
+        let other = Db::open(&path).unwrap();
+        other.set_read(a, ch("1"), true).unwrap();
+        assert_eq!(db.unread_counts().unwrap().get(&a), Some(&1));
+        db.set_read(a, ch("2"), true).unwrap();
         assert_eq!(db.unread_counts().unwrap().get(&a), Some(&0));
     }
 
