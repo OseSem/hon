@@ -3250,6 +3250,7 @@ dependencies = [
  "hon-core",
  "image",
  "jiff 1.1.0",
+ "libc",
  "minisign",
  "mundy",
  "notify",

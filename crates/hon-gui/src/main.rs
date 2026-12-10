@@ -6,6 +6,7 @@
 // the warnings.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod alloc;
 mod chrome;
 mod covers;
 mod downloads;
@@ -104,6 +105,10 @@ const CHECK_AFTER: std::time::Duration =
 const CHECKS_AT_ONCE: usize = 4;
 /// New chapters the Updates screen lists.
 const UPDATES_SHOWN: usize = 200;
+
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: alloc::Alloc = alloc::Alloc;
 
 fn main() {
     abort_on_panic();
