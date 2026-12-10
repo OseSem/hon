@@ -1216,24 +1216,21 @@ impl App {
         let Some(covers) = self.covers.clone().filter(|_| self.prefs.covers) else {
             return Task::none();
         };
-        // What was saved shows at once, even when it's old, while a newer list comes.
-        let (tx, rx) = futures::channel::mpsc::unbounded();
-        self.rt.spawn(async move {
+        // An old saved list isn't shown while a newer one comes: the covers it replaced would
+        // stay decoded, up to the off-screen budget. It's kept for when AniList can't be
+        // reached.
+        let job = self.rt.spawn(async move {
             let saved = covers.saved_trending().await;
-            let fresh = saved.as_ref().is_some_and(|(_, fresh)| *fresh);
-            let shown = saved.is_some();
-            if let Some((trends, _)) = saved {
-                let _ = tx.unbounded_send(trends);
-            }
-            if fresh {
-                return;
+            if let Some((trends, true)) = saved {
+                return trends;
             }
             let trends = covers.trending().await;
-            if !trends.is_empty() || !shown {
-                let _ = tx.unbounded_send(trends);
+            match saved {
+                Some((old, _)) if trends.is_empty() => old,
+                _ => trends,
             }
         });
-        Task::run(rx, Message::Trending)
+        Task::perform(job, |trends| Message::Trending(trends.unwrap_or_default()))
     }
 
     /// Asks for the art behind a series' header, once its cover is in.
