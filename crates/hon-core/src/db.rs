@@ -84,6 +84,9 @@ const CHAPTER_TABLE: &str = "
       title TEXT, published INTEGER, found_at INTEGER,
       source TEXT NOT NULL, source_chapter TEXT NOT NULL,
       PRIMARY KEY (series_id, chapter));
+    -- The new chapters, which Updates lists newest first, without reading every chapter.
+    CREATE INDEX IF NOT EXISTS series_chapter_found ON series_chapter(found_at)
+      WHERE found_at IS NOT NULL;
 ";
 
 /// A chapter that turned up after its library series was first listed.
