@@ -260,17 +260,19 @@ impl Covers {
         write_art(base, Some("banner"), &bytes)
     }
 
-    /// AniList's trending manga, at most `TRENDING_FOR` seconds old. Their covers are
-    /// cached as a side effect, so `get` finds them on disk.
+    /// AniList's trending manga as last fetched, and whether that's under `TRENDING_FOR`
+    /// seconds old.
+    pub async fn saved_trending(&self) -> Option<(Vec<Trend>, bool)> {
+        let bytes = tokio::fs::read(self.dir.join("trending.json")).await.ok()?;
+        let (at, trends) = serde_json::from_slice::<(i64, Vec<Trend>)>(&bytes).ok()?;
+        Some((trends, hon_core::db::now() - at < TRENDING_FOR))
+    }
+
+    /// AniList's trending manga, fetched now and saved. Their covers are cached as a side
+    /// effect, so `get` finds them on disk. Empty when AniList can't be reached.
     pub async fn trending(&self) -> Vec<Trend> {
         let path = self.dir.join("trending.json");
         let now = hon_core::db::now();
-        if let Ok(bytes) = tokio::fs::read(&path).await
-            && let Ok(saved) = serde_json::from_slice::<(i64, Vec<Trend>)>(&bytes)
-            && now - saved.0 < TRENDING_FOR
-        {
-            return saved.1;
-        }
         let Ok(value) = self
             .ask(json!({ "query": format!("{TRENDING} {FIELDS}") }))
             .await
@@ -576,6 +578,24 @@ mod tests {
         assert!(cover.image.is_some() && cover.own);
         series.cover = None;
         assert!(!covers.local("t", &series, false).await.own);
+    }
+
+    /// A saved trending list comes back whatever its age, with whether it's still fresh.
+    #[tokio::test]
+    async fn saved_trending_comes_back_old_or_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let covers = Covers::new(dir.path().to_path_buf());
+        assert_eq!(covers.saved_trending().await, None);
+        let trends = vec![Trend {
+            title: "Blue Box".into(),
+            key: "blue-box".into(),
+        }];
+        let now = hon_core::db::now();
+        for (at, fresh) in [(now - 60, true), (now - TRENDING_FOR - 60, false)] {
+            let bytes = serde_json::to_vec(&(at, &trends)).unwrap();
+            std::fs::write(dir.path().join("trending.json"), bytes).unwrap();
+            assert_eq!(covers.saved_trending().await, Some((trends.clone(), fresh)));
+        }
     }
 
     #[test]

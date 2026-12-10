@@ -1200,8 +1200,24 @@ impl App {
         let Some(covers) = self.covers.clone().filter(|_| self.prefs.covers) else {
             return Task::none();
         };
-        let job = self.rt.spawn(async move { covers.trending().await });
-        Task::perform(job, |trends| Message::Trending(trends.unwrap_or_default()))
+        // What was saved shows at once, even when it's old, while a newer list comes.
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        self.rt.spawn(async move {
+            let saved = covers.saved_trending().await;
+            let fresh = saved.as_ref().is_some_and(|(_, fresh)| *fresh);
+            let shown = saved.is_some();
+            if let Some((trends, _)) = saved {
+                let _ = tx.unbounded_send(trends);
+            }
+            if fresh {
+                return;
+            }
+            let trends = covers.trending().await;
+            if !trends.is_empty() || !shown {
+                let _ = tx.unbounded_send(trends);
+            }
+        });
+        Task::run(rx, Message::Trending)
     }
 
     /// Asks for the art behind a series' header, once its cover is in.
