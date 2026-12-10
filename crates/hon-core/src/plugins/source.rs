@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail};
 use mlua::{IntoLua, Lua, LuaString, Table, Value};
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::Instant;
 
 use crate::model::{ChapterNo, ChapterRef, MangaRef, PageRef, SourceId};
 use crate::plugins::host::LogSink;
@@ -39,6 +40,8 @@ pub struct LoadOpts {
     /// Wall time for each call. Loading gets [`HostConfig`]'s 5 s.
     pub deadline: Duration,
     pub log: LogSink,
+    /// How long a Luau state stays loaded after its last call.
+    pub idle: Duration,
 }
 
 impl Default for LoadOpts {
@@ -47,6 +50,7 @@ impl Default for LoadOpts {
             retry: RetryPolicy::default(),
             deadline: Duration::from_secs(60),
             log: Arc::new(|_, _| {}),
+            idle: IDLE,
         }
     }
 }
@@ -54,9 +58,14 @@ impl Default for LoadOpts {
 /// The most Luau states one plugin runs at once.
 const STATES: usize = 4;
 
+/// How long a state stays loaded after its last call by default. Loading one again takes
+/// about a millisecond, and an idle state holds most of a megabyte.
+const IDLE: Duration = Duration::from_secs(10);
+
 /// A plugin's Luau states: up to [`STATES`] copies loaded from the same code, so its calls
-/// run side by side. The first loads with the plugin, the others only when every loaded one
-/// is busy. They share one `http` (cookies, headers, rate limit) but not their globals.
+/// run side by side. A state loads when a call finds every loaded one busy, and goes again
+/// once it has sat unused for [`LoadOpts::idle`]. They share one `http` (cookies, headers,
+/// rate limit) but not their globals.
 struct Pool {
     code: Arc<str>,
     chunk_name: Arc<str>,
@@ -64,7 +73,15 @@ struct Pool {
     host: HostConfig,
     /// One permit per state, loaded or not.
     permits: Semaphore,
-    slots: Mutex<[Slot; STATES]>,
+    slots: Arc<Mutex<Slots>>,
+}
+
+struct Slots {
+    slots: [Slot; STATES],
+    /// Whether a task is waiting to drop idle states.
+    reaping: bool,
+    /// [`LoadOpts::idle`].
+    idle: Duration,
 }
 
 #[derive(Default)]
@@ -72,6 +89,8 @@ struct Slot {
     state: Option<Arc<Runtime>>,
     /// Taken by a call, or loading for one.
     busy: bool,
+    /// When the last call on this state ended.
+    used: Option<Instant>,
 }
 
 /// A slot taken from the pool, given back when dropped, also when the call that took it is
@@ -84,13 +103,74 @@ struct Taken<'a> {
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
-        self.pool.slots()[self.index].busy = false;
+        let mut slots = lock(&self.pool.slots);
+        let slot = &mut slots.slots[self.index];
+        slot.busy = false;
+        slot.used = Some(Instant::now());
+        reap_later(&self.pool.slots, &mut slots);
     }
 }
 
+fn lock(slots: &Mutex<Slots>) -> MutexGuard<'_, Slots> {
+    slots.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts a task that drops each loaded state once it has been idle for a while, unless one
+/// is running already. Without a tokio runtime the states stay loaded.
+fn reap_later(shared: &Arc<Mutex<Slots>>, slots: &mut Slots) {
+    if slots.reaping {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    slots.reaping = true;
+    let idle_for = slots.idle;
+    let weak = Arc::downgrade(shared);
+    rt.spawn(async move {
+        let mut wait = idle_for;
+        loop {
+            tokio::time::sleep(wait).await;
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let (idle, next) = {
+                let mut slots = lock(&shared);
+                let now = Instant::now();
+                let mut idle = Vec::new();
+                let mut next: Option<Duration> = None;
+                for slot in slots
+                    .slots
+                    .iter_mut()
+                    .filter(|s| !s.busy && s.state.is_some())
+                {
+                    let since = slot.used.map_or(idle_for, |at| now.duration_since(at));
+                    if since >= idle_for {
+                        idle.extend(slot.state.take());
+                    } else {
+                        let left = idle_for - since;
+                        next = Some(next.map_or(left, |n| n.min(left)));
+                    }
+                }
+                // A busy slot starts a new task when its call ends.
+                if next.is_none() {
+                    slots.reaping = false;
+                }
+                (idle, next)
+            };
+            // Closing a state can take a moment: not under the lock.
+            drop(idle);
+            match next {
+                Some(n) => wait = n,
+                None => return,
+            }
+        }
+    });
+}
+
 impl Pool {
-    fn slots(&self) -> MutexGuard<'_, [Slot; STATES]> {
-        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    fn slots(&self) -> MutexGuard<'_, Slots> {
+        lock(&self.slots)
     }
 
     /// The first free loaded state; when every loaded one is busy, a new one, or once
@@ -104,6 +184,7 @@ impl Pool {
         // With a permit, at most `STATES - 1` other slots are busy.
         let (index, state) = {
             let mut slots = self.slots();
+            let slots = &mut slots.slots;
             let index = slots
                 .iter()
                 .position(|s| !s.busy && s.state.is_some())
@@ -121,7 +202,7 @@ impl Pool {
             Some(state) => state,
             None => {
                 let state = Arc::new(self.load().await?);
-                self.slots()[index].state = Some(state.clone());
+                self.slots().slots[index].state = Some(state.clone());
                 state
             }
         };
@@ -139,18 +220,13 @@ impl Pool {
         .await
         .map_err(|e| anyhow!("{}: loading the plugin failed: {e}", self.chunk_name))?
     }
-
-    fn first(&self) -> Arc<Runtime> {
-        self.slots()[0]
-            .state
-            .clone()
-            .expect("the first state loads with the plugin")
-    }
 }
 
 pub struct PluginSource {
     id: SourceId,
     manifest: Manifest,
+    /// What the first state's `require`s loaded.
+    required_modules: Vec<String>,
     pool: Pool,
     http: Arc<Http>,
     /// The most bytes the plugin's own `fetch_page` may return.
@@ -187,18 +263,28 @@ impl PluginSource {
             bail!("{chunk_name}: plugin field `lang` contains a control character");
         }
         let (id, manifest) = (SourceId::new(&m.id, &m.name), m.clone());
-        let mut slots: [Slot; STATES] = Default::default();
-        slots[0].state = Some(Arc::new(runtime));
+        let required_modules = runtime.required_modules();
+        // The first state stays for calls soon after loading and goes once idle.
+        let mut slots = Slots {
+            slots: Default::default(),
+            reaping: false,
+            idle: opts.idle,
+        };
+        slots.slots[0].state = Some(Arc::new(runtime));
+        slots.slots[0].used = Some(Instant::now());
+        let slots = Arc::new(Mutex::new(slots));
+        reap_later(&slots, &mut lock(&slots));
         Ok(PluginSource {
             id,
             manifest,
+            required_modules,
             pool: Pool {
                 code: code.into(),
                 chunk_name: chunk_name.into(),
                 libs,
                 host,
                 permits: Semaphore::new(STATES),
-                slots: Mutex::new(slots),
+                slots,
             },
             http,
             page_cap: BODY_CAP,
@@ -209,14 +295,19 @@ impl PluginSource {
         &self.manifest
     }
 
-    /// The modules `require` has loaded so far in the first state, in load order: right after
-    /// `load`, the ones the plugin file requires at its top level.
+    /// The modules the plugin file requires at its top level, in load order.
     pub fn required_modules(&self) -> Vec<String> {
-        self.pool.first().required_modules()
+        self.required_modules.clone()
     }
 
     fn name(&self) -> &str {
         self.id.name()
+    }
+
+    #[cfg(test)]
+    fn loaded_states(&self) -> usize {
+        let slots = self.pool.slots();
+        slots.slots.iter().filter(|s| s.state.is_some()).count()
     }
 
     /// Calls a plugin function in a free state and hands what it returns to `read`, which
@@ -1221,6 +1312,59 @@ mod tests {
         assert_eq!(count(), 4);
         let took = start.elapsed();
         assert!(took < Duration::from_millis(1200), "{took:?}");
+    }
+
+    /// Every state goes once idle, the first one too, and a later call loads one again.
+    #[tokio::test]
+    async fn idle_states_go_and_load_again() {
+        let server = MockServer::start().await;
+        Mock::given(path("/slow"))
+            .respond_with(html("x").set_delay(Duration::from_millis(200)))
+            .mount(&server)
+            .await;
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = loads.clone();
+        let opts = LoadOpts {
+            log: Arc::new(move |_, msg| {
+                if msg == "loaded" {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }),
+            idle: Duration::from_millis(300),
+            ..fast_opts()
+        };
+        let fields = r#"
+            search = function(query)
+                if query == "slow" then http.get(BASE .. "/slow") end
+                return { { id = query, title = query, url = query } }
+            end,
+            chapters = function() return {} end,
+            pages = function() return {} end,
+        "#;
+        let code = format!(r#"log.debug("loaded") {}"#, code(&server.uri(), fields));
+        let source = PluginSource::load(&code, "t.lua", no_libs(), opts).unwrap();
+        let count = || loads.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(source.loaded_states(), 1);
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(source.loaded_states(), 0, "the first state goes unused");
+        assert_eq!(source.search("a").await.unwrap()[0].id, "a");
+        assert_eq!((count(), source.loaded_states()), (2, 1));
+
+        let calls = (0..4).map(|_| source.search("slow"));
+        for result in futures::future::join_all(calls).await {
+            assert_eq!(result.unwrap()[0].id, "slow");
+        }
+        assert_eq!((count(), source.loaded_states()), (5, 4));
+        // Used again before it went: stays, while the other three go.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        source.search("b").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(source.loaded_states(), 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(source.loaded_states(), 0);
+        assert_eq!(source.search("c").await.unwrap()[0].id, "c");
+        assert_eq!(count(), 6);
     }
 
     /// A call's garbage, a parsed document among it, is collected when the call ends.
