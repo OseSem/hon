@@ -7,13 +7,31 @@
 //!
 //! The regions are purgeable, so a block can be marked volatile with [`set_volatile`]: macOS
 //! then doesn't count it as the app's memory, and may take its pages when memory runs short.
-//! [`set_nonvolatile`] takes it back and says whether the bytes are still there. Linux and
-//! Windows use the system allocator as is (glibc already maps big blocks on their own), and
-//! there [`set_nonvolatile`] always says they are.
+//! [`set_nonvolatile`] takes it back and says whether the bytes are still there. Elsewhere
+//! [`set_nonvolatile`] always says they are.
+//!
+//! Linux keeps the system allocator, told by [`map_big_blocks`] to map every block of
+//! [`BIG`] bytes or more on its own, as this one does on macOS.
 
 /// Blocks this big or bigger get a region of their own.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu"),
+    test
+))]
 pub const BIG: usize = 128 << 10;
+
+/// Has glibc map every block of [`BIG`] bytes or more on its own and unmap it when freed.
+/// Left alone, glibc raises that threshold each time such a block is freed, up to 32 MB, so
+/// decoded covers and pages land in its heaps, whose freed memory it keeps: hon-gui's
+/// private memory went from 83 to 52 MB on Linux with this. Call before other threads start.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn map_big_blocks() {
+    // SAFETY: mallopt only sets a tunable; nothing else is allocating yet.
+    if unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, BIG as libc::c_int) } == 0 {
+        eprintln!("warning: glibc didn't take hon-gui's mmap threshold");
+    }
+}
 
 #[cfg(target_os = "macos")]
 // libc's Mach calls are deprecated for the mach2 crate; these few don't need another crate.

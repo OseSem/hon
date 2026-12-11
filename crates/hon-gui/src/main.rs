@@ -135,6 +135,8 @@ fn space_efficient_malloc() {
 fn main() {
     #[cfg(target_os = "macos")]
     space_efficient_malloc();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    alloc::map_big_blocks();
     abort_on_panic();
     std::thread::spawn(reader::kept::sweep);
     let launch = Launch::parse(std::env::args().skip(1));
