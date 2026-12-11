@@ -715,20 +715,24 @@ fn a_cover_off_screen_keeps_its_pixels_but_not_its_texture() {
     );
     assert!(on_gpu(&mut cx, first.id), "uploaded again");
 
-    shown.set(false);
-    frames(&mut cx, window, 3);
-    crate::alloc::purge(first.as_bytes(0).unwrap());
-    shown.set(true);
-    frames(&mut cx, window, 1);
-    let again = kept(&cover).2.expect("decoded again");
-    assert_ne!(again.id, first.id, "decoded again");
-    assert!(!on_gpu(&mut cx, first.id), "the zeros were never uploaded");
-    assert!(on_gpu(&mut cx, again.id));
+    // Only macOS takes pixels back.
+    if cfg!(target_os = "macos") {
+        shown.set(false);
+        frames(&mut cx, window, 3);
+        crate::alloc::purge(first.as_bytes(0).unwrap());
+        shown.set(true);
+        frames(&mut cx, window, 1);
+        let again = kept(&cover).2.expect("decoded again");
+        assert_ne!(again.id, first.id, "decoded again");
+        assert!(!on_gpu(&mut cx, first.id), "the zeros were never uploaded");
+        assert!(on_gpu(&mut cx, again.id));
+    }
     crate::ui::image::decode_now(false);
 }
 
 /// Drawn by the GPU: a cover whose pixels macOS took while it was off screen shows red once
 /// it's back, not the black of the zeros left.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_purged_cover_is_drawn_from_new_pixels_not_zeros() {
     use crate::ui::image::kept;
@@ -769,6 +773,7 @@ fn a_purged_cover_is_drawn_from_new_pixels_not_zeros() {
 }
 
 /// A pixel picture whose pixels macOS took isn't drawn, and its maker is told, once.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_purged_page_is_not_drawn_and_its_maker_is_told() {
     use crate::ui::{Picture, picture};
