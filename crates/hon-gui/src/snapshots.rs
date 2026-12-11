@@ -543,6 +543,19 @@ fn covers_decode_near_the_screen_at_their_size() {
     for c in &covers[8..] {
         assert_eq!(decoded(c), None, "a cover far below the screen");
     }
+    let uploaded = |cx: &mut HeadlessAppContext, c: &Picture| {
+        let id = kept(c).2.expect("decoded").id;
+        window
+            .update(cx, |_, window, _| window.has_image_frame_atlas_entry(id, 0))
+            .unwrap()
+    };
+    for c in &covers[..5] {
+        assert!(uploaded(&mut cx, c), "a cover on screen is on the GPU");
+    }
+    assert!(
+        !uploaded(&mut cx, &covers[7]),
+        "a cover decoded ahead but hidden isn't uploaded"
+    );
 
     side.set(300.0);
     window

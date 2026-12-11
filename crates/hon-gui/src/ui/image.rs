@@ -487,6 +487,12 @@ fn paint(
     key: Option<Key>,
     window: &mut Window,
 ) -> bool {
+    // gpui uploads whatever is painted, even where its content mask hides all of it, as the
+    // pages and covers kept ready just past the edge of a scrollable. Those stay decoded,
+    // and their textures go like those of any picture not drawn lately.
+    if !bounds.intersects(&window.content_mask().bounds) {
+        return true;
+    }
     let bytes = pixels(image);
     if !alloc::set_nonvolatile(bytes) {
         CACHE.with_borrow_mut(|c| c.on_gpu.remove(&image.id));
