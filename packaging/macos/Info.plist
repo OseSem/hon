@@ -25,14 +25,18 @@
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.books</string>
 	<!-- Decoded pages and covers are freed in bursts of tens of megabytes. macOS keeps freed
-	     blocks that size cached in the app, where they count as its memory, unless told not to. -->
+	     blocks that size cached in the app, where they count as its memory, unless told not to.
+	     MallocSpaceEfficient keeps less freed small memory: Home 83 → 71 MB. Set here, hon-gui
+	     doesn't have to restart itself to turn it on (main.rs `space_efficient_malloc`). -->
 	<key>LSEnvironment</key>
 	<dict>
 		<key>MallocLargeCache</key>
 		<string>0</string>
+		<key>MallocSpaceEfficient</key>
+		<string>1</string>
 	</dict>
 	<key>LSMinimumSystemVersion</key>
-	<string>11.0</string>
+	<string>12.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

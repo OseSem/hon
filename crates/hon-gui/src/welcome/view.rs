@@ -1,18 +1,21 @@
 //! The welcome's screens: one card at a time, centered, with the steps marked above it and
 //! Back and Continue below.
 
-use iced::widget::{Column, Row, button, column, container, row, scrollable, space, text};
-use iced::{Alignment, Color, Element, Length, Padding};
+use gpui::prelude::FluentBuilder;
+use gpui::{AnyElement, Div, IntoElement, ParentElement, SharedString, Styled, div, px};
 
 use super::{Msg, Step, Welcome};
 use crate::settings::Mode;
-use crate::theme::{self, colors, icon};
-use crate::{App, Folder, Message, Pref, views};
+use crate::theme::{self, Color, alpha, colors, icon};
+use crate::ui;
+use crate::views::common::{column, row, setting, switch};
+use crate::views::settings::{look_cards, look_switches};
+use crate::{App, Folder, Message, Pref, send, send_with};
 
 const WIDTH: f32 = 680.0;
 
-pub fn view<'a>(app: &'a App, w: &'a Welcome) -> Element<'a, Message> {
-    let body: Element<'a, Message> = match w.step {
+pub fn view(app: &App, w: &Welcome) -> AnyElement {
+    let body = match w.step {
         Step::Hello => return framed(hello()),
         Step::Look => look(app, w),
         Step::Reading => reading(app, w),
@@ -21,135 +24,122 @@ pub fn view<'a>(app: &'a App, w: &'a Welcome) -> Element<'a, Message> {
         Step::Done => done(app),
     };
     // The steps and the buttons stay put; what's between them scrolls when it's tall.
-    let body = scrollable(container(body).padding(Padding {
-        right: 14.0,
-        ..Padding::ZERO
-    }))
-    .height(Length::Fill)
-    .style(theme::scroll);
-    let content = column![dots(w.step), body, footer(app, w)]
-        .spacing(28)
-        .height(Length::Fill);
-    framed(
-        container(content)
-            .max_width(WIDTH + 14.0)
-            .max_height(860.0)
-            .into(),
-    )
+    let body = ui::scrollable("page:welcome", div().w_full().pr(px(14.)).child(body))
+        .w_full()
+        .flex_1()
+        .min_h_0();
+    let content = column(28.)
+        .w_full()
+        .max_w(px(WIDTH + 14.))
+        .h_full()
+        .max_h(px(860.))
+        .child(dots(w.step))
+        .child(body)
+        .child(footer(app, w));
+    framed(content.into_any_element())
 }
 
 /// The welcome fills the window, its content centered.
-fn framed(content: Element<'_, Message>) -> Element<'_, Message> {
-    container(content)
-        .center(Length::Fill)
-        .padding(Padding {
-            top: 48.0,
-            right: 32.0,
-            bottom: 32.0,
-            left: 32.0,
-        })
-        .style(theme::page)
-        .into()
+fn framed(content: AnyElement) -> AnyElement {
+    theme::page()
+        .on(div())
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .pt(px(48.))
+        .pr(px(32.))
+        .pb(px(32.))
+        .pl(px(32.))
+        .child(content)
+        .into_any_element()
 }
 
-fn hello<'a>() -> Element<'a, Message> {
+fn hello() -> AnyElement {
     let c = colors();
-    let mut covers = Row::new().spacing(14).align_y(Alignment::End);
-    for (i, hue) in [
-        Color::from_rgb(0.85, 0.25, 0.3),
-        Color::from_rgb(0.95, 0.6, 0.2),
-        Color::from_rgb(0.2, 0.45, 0.85),
-        Color::from_rgb(0.3, 0.7, 0.4),
-        Color::from_rgb(0.6, 0.35, 0.8),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let tall = [118.0, 140.0, 160.0, 140.0, 118.0][i];
-        covers = covers.push(
-            container(
-                container(space())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(theme::rounded_wash(Some(hue), 10.0)),
-            )
-            .width(tall * 0.7)
-            .height(tall)
-            .style(theme::shadow(10.0)),
+    let mut covers = div().flex().flex_row().items_end().gap(px(14.));
+    for (hue, tall) in [
+        (Color::from_rgb(0.85, 0.25, 0.3), 118.),
+        (Color::from_rgb(0.95, 0.6, 0.2), 140.),
+        (Color::from_rgb(0.2, 0.45, 0.85), 160.),
+        (Color::from_rgb(0.3, 0.7, 0.4), 140.),
+        (Color::from_rgb(0.6, 0.35, 0.8), 118.),
+    ] {
+        covers = covers.child(
+            theme::shadow(10.)
+                .on(div())
+                .flex_none()
+                .w(px(tall * 0.7))
+                .h(px(tall))
+                .child(theme::rounded_wash(Some(hue), 10.).on(div()).size_full()),
         );
     }
-    let start = button(
-        row![
-            text("Get started").font(theme::BOLD).size(16),
-            icon(icon::PLAY, 14.0)
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+    let start = ui::button(
+        "get-started",
+        theme::primary,
+        Some(send(Message::Welcome(Msg::Next))),
     )
-    .on_press(Message::Welcome(Msg::Next))
-    .padding([14, 30])
-    .style(theme::primary);
-    column![
-        covers,
-        column![
-            text("hon").font(theme::BLACK).size(96),
-            text("Manga and comics from your folders and your sources, read the way you like.")
-                .size(18)
-                .color(c.muted)
-                .align_x(Alignment::Center),
-        ]
-        .spacing(6)
-        .align_x(Alignment::Center),
-        start,
-    ]
-    .spacing(40)
-    .align_x(Alignment::Center)
-    .width(Length::Fill)
-    .into()
+    .px(px(30.))
+    .py(px(14.))
+    .gap(px(10.))
+    .child(ui::text("Get started", 16., theme::BOLD))
+    .child(ui::icon(icon::PLAY, 14.));
+    column(40.)
+        .w_full()
+        .items_center()
+        .child(covers)
+        .child(
+            column(6.)
+                .items_center()
+                .child(ui::text("hon", 96., theme::BLACK))
+                .child(
+                    ui::text(
+                        "Manga and comics from your folders and your sources, read the way you \
+                         like.",
+                        18.,
+                        theme::BODY,
+                    )
+                    .text_color(c.muted)
+                    .text_center(),
+                ),
+        )
+        .child(start)
+        .into_any_element()
 }
 
 /// The steps after the hello, the current one drawn long in the accent.
-fn dots<'a>(step: Step) -> Element<'a, Message> {
+fn dots(step: Step) -> Div {
     let c = colors();
-    let mut dots = Row::new().spacing(6).align_y(Alignment::Center);
+    let mut dots = row(6.).flex_none();
     for s in &Step::ALL[1..] {
         let (width, color) = match s.cmp(&step) {
             std::cmp::Ordering::Equal => (26.0, c.accent),
-            std::cmp::Ordering::Less => (8.0, theme::alpha(c.text, 0.45)),
-            std::cmp::Ordering::Greater => (8.0, theme::alpha(c.text, 0.14)),
+            std::cmp::Ordering::Less => (8.0, alpha(c.text, 0.45)),
+            std::cmp::Ordering::Greater => (8.0, alpha(c.text, 0.14)),
         };
-        dots = dots.push(
-            container(space())
-                .width(width)
-                .height(8)
-                .style(theme::fill(color, 4.0)),
-        );
+        dots = dots.child(div().w(px(width)).h(px(8.)).rounded(px(4.)).bg(color));
     }
-    dots.into()
+    dots
 }
 
-fn heading<'a>(title: &'a str, line: &'a str) -> Element<'a, Message> {
-    column![
-        text(title).font(theme::BLACK).size(34),
-        text(line).size(15).color(colors().muted),
-    ]
-    .spacing(8)
-    .into()
+fn heading(title: &'static str, line: &'static str) -> Div {
+    column(8.)
+        .child(ui::text(title, 34., theme::BLACK))
+        .child(ui::text(line, 15., theme::BODY).text_color(colors().muted))
 }
 
-fn footer<'a>(app: &'a App, w: &'a Welcome) -> Element<'a, Message> {
+fn footer(app: &App, w: &Welcome) -> Div {
     let c = colors();
-    let back = button(
-        row![
-            icon(icon::LEFT, 14.0),
-            text("Back").font(theme::BOLD).size(14)
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+    let back = ui::button(
+        "welcome-back",
+        theme::ghost,
+        Some(send(Message::Welcome(Msg::Back))),
     )
-    .on_press(Message::Welcome(Msg::Back))
-    .padding([11, 18])
-    .style(theme::ghost);
+    .px(px(18.))
+    .py(px(11.))
+    .gap(px(8.))
+    .child(ui::icon(icon::LEFT, 14.))
+    .child(ui::text("Back", 14., theme::BOLD));
     let waiting = w.waiting_for();
     let skippable = match w.step {
         Step::Library => app.library_folders().is_empty(),
@@ -161,175 +151,176 @@ fn footer<'a>(app: &'a App, w: &'a Welcome) -> Element<'a, Message> {
         _ if skippable => ("Skip", Message::Welcome(Msg::Next)),
         _ => ("Continue", Message::Welcome(Msg::Next)),
     };
-    let next = button(text(label).font(theme::BOLD).size(14))
-        .on_press_maybe(waiting.is_none().then_some(msg))
-        .padding([11, 26])
-        .style(if skippable {
-            theme::secondary
-        } else {
-            theme::primary
-        });
-    let mut right = Row::new().spacing(14).align_y(Alignment::Center);
-    if let Some(why) = waiting {
-        right = right.push(text(why).size(13).color(c.faint));
-    }
-    right = right.push(next);
-    row![back, space().width(Length::Fill), right]
-        .align_y(Alignment::Center)
-        .into()
+    let style = if skippable {
+        theme::secondary
+    } else {
+        theme::primary
+    };
+    let next = ui::button("welcome-next", style, waiting.is_none().then(|| send(msg)))
+        .px(px(26.))
+        .py(px(11.))
+        .child(ui::text(label, 14., theme::BOLD));
+    let right = row(14.)
+        .when_some(waiting, |r, why| {
+            r.child(ui::text(why, 13., theme::BODY).text_color(c.faint))
+        })
+        .child(next);
+    row(0.)
+        .w_full()
+        .flex_none()
+        .child(back)
+        .child(div().flex_1())
+        .child(right)
 }
 
-fn look<'a>(app: &'a App, w: &'a Welcome) -> Element<'a, Message> {
-    column![
-        heading(
+fn look(app: &App, w: &Welcome) -> AnyElement {
+    column(22.)
+        .child(heading(
             "Pick a look",
-            "Change it any time in Settings. Pick a card to try it."
-        ),
-        views::look_cards(app, w.looked),
-        super::preview(),
-        views::look_switches(app),
-    ]
-    .spacing(22)
-    .into()
+            "Change it any time in Settings. Pick a card to try it.",
+        ))
+        .child(look_cards(app, w.looked))
+        .child(super::preview())
+        .child(look_switches(app))
+        .into_any_element()
 }
 
 /// A tiny diagram for a reading choice: pages as small cards, in the order they're read.
-fn pages<'a>(mode: Mode, right_to_left: bool) -> Element<'a, Message> {
+fn pages(mode: Mode, right_to_left: bool) -> Div {
     let c = colors();
-    let page = |n: &'a str, w: f32, h: f32| {
-        container(text(n).font(theme::BOLD).size(11).color(c.muted))
-            .center(Length::Fixed(w))
-            .height(h)
-            .style(theme::fill(theme::alpha(c.text, 0.12), 3.0))
+    let page = |n: &'static str, w: f32, h: f32| {
+        div()
+            .w(px(w))
+            .h(px(h))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.))
+            .bg(alpha(c.text, 0.12))
+            .child(ui::text(n, 11., theme::BOLD).text_color(c.muted))
     };
     match mode {
-        Mode::Strip => column![
-            page("1", 34.0, 22.0),
-            page("2", 34.0, 22.0),
-            page("3", 34.0, 22.0)
-        ]
-        .spacing(3)
-        .into(),
+        Mode::Strip => column(3.)
+            .child(page("1", 34., 22.))
+            .child(page("2", 34., 22.))
+            .child(page("3", 34., 22.)),
         Mode::Pages => {
             let order = if right_to_left {
                 ["2", "1"]
             } else {
                 ["1", "2"]
             };
-            row![page(order[0], 30.0, 44.0), page(order[1], 30.0, 44.0)]
-                .spacing(3)
-                .into()
+            row(3.)
+                .child(page(order[0], 30., 44.))
+                .child(page(order[1], 30., 44.))
         }
     }
 }
 
-fn option<'a>(
-    diagram: Element<'a, Message>,
-    title: &'a str,
-    line: &'a str,
+/// A choice drawn as a card. The outline is drawn inside the padding, as iced drew it, so
+/// picking one doesn't move what's in it.
+fn option(
+    id: &'static str,
+    diagram: Div,
+    title: &'static str,
+    line: &'static str,
     on: bool,
     msg: Message,
-) -> Element<'a, Message> {
-    button(
-        row![
-            container(diagram).center_x(64).center_y(76),
-            column![
-                text(title).font(theme::BOLD).size(16),
-                text(line).size(13).color(colors().muted),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center),
-    )
-    .on_press(msg)
-    .padding([14, 18])
-    .width(Length::Fill)
-    .style(theme::choice(on))
-    .into()
-}
-
-fn arrow<'a>(right_to_left: bool) -> Element<'a, Message> {
-    let c = colors();
-    let label = if right_to_left { "3  2  1" } else { "1  2  3" };
-    column![
-        text(label).font(theme::HEAVY).size(15),
-        icon(
-            if right_to_left {
-                icon::ARROW_LEFT
-            } else {
-                icon::ARROW_RIGHT
-            },
-            18.0
+) -> AnyElement {
+    let edge = if on { 2. } else { 1. };
+    ui::button(id, theme::choice(on), Some(send(msg)))
+        .flex_1()
+        .min_w_0()
+        .px(px(18. - edge))
+        .py(px(14. - edge))
+        .gap(px(16.))
+        .child(
+            div()
+                .w(px(64.))
+                .h(px(76.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(diagram),
         )
-        .color(c.accent),
-    ]
-    .spacing(4)
-    .align_x(Alignment::Center)
-    .into()
+        .child(
+            column(4.)
+                .flex_1()
+                .min_w_0()
+                .child(ui::text(title, 16., theme::BOLD))
+                .child(ui::text(line, 13., theme::BODY).text_color(colors().muted)),
+        )
+        .into_any_element()
 }
 
-fn reading<'a>(app: &'a App, w: &'a Welcome) -> Element<'a, Message> {
+fn arrow(right_to_left: bool) -> Div {
+    let label = if right_to_left { "3  2  1" } else { "1  2  3" };
+    let glyph = if right_to_left {
+        icon::ARROW_LEFT
+    } else {
+        icon::ARROW_RIGHT
+    };
+    column(4.)
+        .items_center()
+        .child(ui::text(label, 15., theme::HEAVY).whitespace_nowrap())
+        .child(ui::icon(glyph, 18.).text_color(colors().accent))
+}
+
+fn reading(app: &App, w: &Welcome) -> AnyElement {
     let r = &app.prefs.reader;
     let mode_on = |m| w.picked_mode && r.mode == m;
     let order_on = |rtl| w.picked_order && r.right_to_left == rtl;
-    let label = |t: &'a str| text(t).font(theme::BOLD).size(13).color(colors().muted);
-    column![
-        heading(
+    let label = |t: &'static str| ui::text(t, 13., theme::BOLD).text_color(colors().muted);
+    let pair =
+        |a: AnyElement, b: AnyElement| div().flex().flex_row().gap(px(12.)).child(a).child(b);
+    column(24.)
+        .child(heading(
             "How do you read?",
-            "The reader starts this way. Each chapter can still be read either way."
-        ),
-        column![
-            label("Show chapters as"),
-            row![
-                option(
-                    pages(Mode::Strip, r.right_to_left),
-                    "A strip",
-                    "One long page you scroll, as webtoons are made.",
-                    mode_on(Mode::Strip),
-                    Message::Pref(Pref::Mode(Mode::Strip)),
-                ),
-                option(
-                    pages(Mode::Pages, r.right_to_left),
-                    "Pages",
-                    "Turned one by one, like a printed volume.",
-                    mode_on(Mode::Pages),
-                    Message::Pref(Pref::Mode(Mode::Pages)),
-                ),
-            ]
-            .spacing(12),
-        ]
-        .spacing(10),
-        column![
-            label("Page order"),
-            row![
-                option(
-                    arrow(true),
-                    "Right to left",
-                    "As manga is printed.",
-                    order_on(true),
-                    Message::Pref(Pref::RightToLeft(true)),
-                ),
-                option(
-                    arrow(false),
-                    "Left to right",
-                    "As most comics and webtoons.",
-                    order_on(false),
-                    Message::Pref(Pref::RightToLeft(false)),
-                ),
-            ]
-            .spacing(12),
-        ]
-        .spacing(10),
-    ]
-    .spacing(24)
-    .into()
+            "The reader starts this way. Each chapter can still be read either way.",
+        ))
+        .child(column(10.).child(label("Show chapters as")).child(pair(
+            option(
+                "mode-strip",
+                pages(Mode::Strip, r.right_to_left),
+                "A strip",
+                "One long page you scroll, as webtoons are made.",
+                mode_on(Mode::Strip),
+                Message::Pref(Pref::Mode(Mode::Strip)),
+            ),
+            option(
+                "mode-pages",
+                pages(Mode::Pages, r.right_to_left),
+                "Pages",
+                "Turned one by one, like a printed volume.",
+                mode_on(Mode::Pages),
+                Message::Pref(Pref::Mode(Mode::Pages)),
+            ),
+        )))
+        .child(column(10.).child(label("Page order")).child(pair(
+            option(
+                "order-rtl",
+                arrow(true),
+                "Right to left",
+                "As manga is printed.",
+                order_on(true),
+                Message::Pref(Pref::RightToLeft(true)),
+            ),
+            option(
+                "order-ltr",
+                arrow(false),
+                "Left to right",
+                "As most comics and webtoons.",
+                order_on(false),
+                Message::Pref(Pref::RightToLeft(false)),
+            ),
+        )))
+        .into_any_element()
 }
 
-fn library(app: &App) -> Element<'_, Message> {
+fn library(app: &App) -> AnyElement {
     let c = colors();
-    let mut rows = Column::new().spacing(8);
+    let mut rows = column(8.);
     let folders = app.config().map(|c| c.library.clone()).unwrap_or_default();
     for (i, dir) in folders.iter().enumerate() {
         let found = app
@@ -342,69 +333,74 @@ fn library(app: &App) -> Element<'_, Message> {
             1 => "1 series".to_string(),
             n => format!("{n} series"),
         };
-        rows = rows.push(
-            container(
-                row![
-                    icon(icon::FOLDER, 16.0).color(c.accent),
-                    column![
-                        text(hon::config::collapse_home(dir))
-                            .font(theme::SEMI)
-                            .size(14),
-                        text(found).size(12).color(c.muted),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    button(icon(icon::CLOSE, 13.0))
-                        .on_press(Message::RemoveFolder(i))
-                        .padding(7)
-                        .style(theme::round_icon(false)),
-                ]
-                .spacing(14)
-                .align_y(Alignment::Center),
-            )
-            .padding([12, 16])
-            .style(theme::fill(c.surface, 12.0)),
+        rows = rows.child(
+            theme::fill(c.surface, 12.)
+                .on(row(14.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(ui::icon(icon::FOLDER, 16.).text_color(c.accent))
+                .child(
+                    column(2.)
+                        .flex_1()
+                        .min_w_0()
+                        .child(ui::text(hon::config::collapse_home(dir), 14., theme::SEMI))
+                        .child(ui::text(found, 12., theme::BODY).text_color(c.muted)),
+                )
+                .child(
+                    ui::button(
+                        ("remove-folder", i),
+                        theme::round_icon(false),
+                        Some(send(Message::RemoveFolder(i))),
+                    )
+                    .p(px(7.))
+                    .child(ui::icon(icon::CLOSE, 13.)),
+                ),
         );
     }
-    let add = button(
-        row![
-            icon(icon::FOLDER_PLUS, 15.0),
-            text("Add a folder").font(theme::BOLD).size(14)
-        ]
-        .spacing(9)
-        .align_y(Alignment::Center),
+    let add = ui::button(
+        "add-folder",
+        theme::secondary,
+        Some(send(Message::PickFolder(Folder::Library))),
     )
-    .on_press(Message::PickFolder(Folder::Library))
-    .padding([11, 20])
-    .style(theme::secondary);
-    let downloads = app.download_dir();
-    let change = button(text("Change").font(theme::SEMI).size(13))
-        .on_press(Message::PickFolder(Folder::Downloads))
-        .padding([6, 12])
-        .style(theme::ghost);
-    column![
-        heading(
+    .px(px(20.))
+    .py(px(11.))
+    .gap(px(9.))
+    .child(ui::icon(icon::FOLDER_PLUS, 15.))
+    .child(ui::text("Add a folder", 14., theme::BOLD));
+    let change = ui::button(
+        "change-downloads",
+        theme::ghost,
+        Some(send(Message::PickFolder(Folder::Downloads))),
+    )
+    .px(px(12.))
+    .py(px(6.))
+    .child(ui::text("Change", 13., theme::SEMI));
+    column(18.)
+        .child(heading(
             "Add your comics",
-            "Folders with your manga and comics. hon keeps an eye on them for new chapters."
-        ),
-        rows,
-        add,
-        row![
-            icon(icon::DOWNLOADED, 14.0).color(c.faint),
-            text(format!(
-                "Downloads go to {}",
-                hon::config::collapse_home(&downloads)
-            ))
-            .size(13)
-            .color(c.faint)
-            .width(Length::Fill),
-            change,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(18)
-    .into()
+            "Folders with your manga and comics. hon keeps an eye on them for new chapters.",
+        ))
+        .child(rows)
+        .child(div().flex().child(add))
+        .child(
+            row(10.)
+                .child(ui::icon(icon::DOWNLOADED, 14.).text_color(c.faint))
+                .child(
+                    ui::text(
+                        format!(
+                            "Downloads go to {}",
+                            hon::config::collapse_home(&app.download_dir())
+                        ),
+                        13.,
+                        theme::BODY,
+                    )
+                    .text_color(c.faint)
+                    .flex_1()
+                    .min_w_0(),
+                )
+                .child(change),
+        )
+        .into_any_element()
 }
 
 fn repos(app: &App) -> usize {
@@ -414,61 +410,58 @@ fn repos(app: &App) -> usize {
         .unwrap_or_default()
 }
 
-fn sources(app: &App) -> Element<'_, Message> {
+/// A line with a check before it, for what's set up already.
+fn done_line(line: String) -> Div {
+    let c = colors();
+    row(10.)
+        .child(ui::icon(icon::CIRCLE_CHECK, 15.).text_color(c.success))
+        .child(ui::text(line, 13., theme::BODY).text_color(c.muted))
+}
+
+fn sources(app: &App) -> AnyElement {
     let c = colors();
     let form = match &app.sources_page {
-        Some(page) => page.add_form().map(Message::Sources),
-        None => text("Sources can't be set up: hon's data couldn't be opened.")
-            .size(13)
-            .color(c.danger)
-            .into(),
+        Some(page) => page.add_form(),
+        None => ui::text(
+            "Sources can't be set up: hon's data couldn't be opened.",
+            13.,
+            theme::BODY,
+        )
+        .text_color(c.danger)
+        .into_any_element(),
     };
     let added = repos(app);
-    let mut col = column![
-        heading(
-            "Add a source repo",
-            "Sources search sites for manga. They come from repos other people keep up, \
-             and hon shows what they find."
-        ),
-        form,
-    ]
-    .spacing(18);
     let installed = app.plugin_sources();
-    if !installed.is_empty() {
+    let after = if !installed.is_empty() {
         let names: Vec<String> = installed
             .iter()
             .map(|s| s.id().name().to_string())
             .collect();
-        col = col.push(
-            row![
-                icon(icon::CIRCLE_CHECK, 15.0).color(c.success),
-                text(format!("Installed already: {}.", names.join(", ")))
-                    .size(13)
-                    .color(c.muted),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        );
+        Some(done_line(format!(
+            "Installed already: {}.",
+            names.join(", ")
+        )))
     } else if added > 0 {
-        col = col.push(
-            row![
-                icon(icon::CIRCLE_CHECK, 15.0).color(c.success),
-                text(if added == 1 {
-                    "1 repo added. Install its sources on the Sources page.".to_string()
-                } else {
-                    format!("{added} repos added. Install their sources on the Sources page.")
-                })
-                .size(13)
-                .color(c.muted),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        );
-    }
-    col.into()
+        Some(done_line(if added == 1 {
+            "1 repo added. Install its sources on the Sources page.".to_string()
+        } else {
+            format!("{added} repos added. Install their sources on the Sources page.")
+        }))
+    } else {
+        None
+    };
+    column(18.)
+        .child(heading(
+            "Add a source repo",
+            "Sources search sites for manga. They come from repos other people keep up, and \
+             hon shows what they find.",
+        ))
+        .child(form)
+        .children(after)
+        .into_any_element()
 }
 
-fn done(app: &App) -> Element<'_, Message> {
+fn done(app: &App) -> AnyElement {
     let c = colors();
     let r = &app.prefs.reader;
     let folders = app.library_folders().len();
@@ -478,58 +471,67 @@ fn done(app: &App) -> Element<'_, Message> {
         1 => format!("1 {one}"),
         n => format!("{n} {many}"),
     };
-    let fact = |name: &'static str, value: String| -> Element<'_, Message> {
-        row![
-            text(name).size(14).color(c.muted).width(120),
-            text(value).font(theme::SEMI).size(14),
-        ]
-        .padding([12, 0])
-        .into()
+    let fact = |name: &'static str, value: String| {
+        row(0.)
+            .items_start()
+            .py(px(12.))
+            .child(
+                ui::text(name, 14., theme::BODY)
+                    .text_color(c.muted)
+                    .w(px(120.))
+                    .flex_none(),
+            )
+            .child(ui::text(SharedString::from(value), 14., theme::SEMI))
     };
-    let summary = container(
-        column![
-            fact("Look", app.prefs.theme.name()),
-            fact(
-                "Reading",
-                format!(
-                    "{} · {}",
-                    if r.mode == Mode::Strip {
-                        "Strip"
-                    } else {
-                        "Pages"
-                    },
-                    if r.right_to_left {
-                        "Right to left"
-                    } else {
-                        "Left to right"
-                    }
-                ),
-            ),
-            fact("Library", count(folders, "folder", "folders")),
-            fact("Sources", count(installed, "source", "sources")),
-        ]
-        .padding([4, 20]),
-    )
-    .style(theme::fill(c.surface, 12.0));
-    let mut col = column![
-        heading(
+    let reading = format!(
+        "{} · {}",
+        if r.mode == Mode::Strip {
+            "Strip"
+        } else {
+            "Pages"
+        },
+        if r.right_to_left {
+            "Right to left"
+        } else {
+            "Left to right"
+        }
+    );
+    let summary = theme::fill(c.surface, 12.)
+        .on(div())
+        .self_start()
+        .flex()
+        .flex_col()
+        .px(px(20.))
+        .py(px(4.))
+        .child(fact("Look", app.prefs.theme.name()))
+        .child(fact("Reading", reading))
+        .child(fact("Library", count(folders, "folder", "folders")))
+        .child(fact("Sources", count(installed, "source", "sources")));
+    column(20.)
+        .child(heading(
             "You're set",
-            "Here's how hon starts. All of it is in Settings."
-        ),
-        summary
-    ]
-    .spacing(20);
-    if folders == 0 && installed == 0 {
-        col = col.push(
-            text("With no folders or sources, the library starts empty. Add either from Settings or Sources.")
-                .size(13)
-                .color(c.faint),
-        );
-    }
-    col.push(views::setting(
-        "Covers from AniList",
-        "hon looks titles up on AniList for their covers and artwork.",
-        views::switch(app.prefs.covers, |on| Message::Pref(Pref::Covers(on))),
-    ))
-    .into()
+            "Here's how hon starts. All of it is in Settings.",
+        ))
+        .child(summary)
+        .when(folders == 0 && installed == 0, |col| {
+            col.child(
+                ui::text(
+                    "With no folders or sources, the library starts empty. Add either from \
+                     Settings or Sources.",
+                    13.,
+                    theme::BODY,
+                )
+                .text_color(c.faint),
+            )
+        })
+        .child(setting(
+            "Covers from AniList",
+            "hon looks titles up on AniList for their covers and artwork.",
+            switch(
+                "covers",
+                app.prefs.covers,
+                send_with(|on| Message::Pref(Pref::Covers(on))),
+            ),
+        ))
+        .into_any_element()
 }

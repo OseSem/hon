@@ -19,7 +19,7 @@
   <img src="../../docs/images/desktop-reader.jpg" alt="Two pages side by side in hon-gui's reader" width="49%">
 </p>
 
-hon-gui is the desktop half of hon, written in Rust with [iced](https://iced.rs). It reads
+hon-gui is the desktop half of hon, written in Rust with [gpui](https://gpui.rs). It reads
 from the same sources as [hon in the terminal](../hon), and from the comics already on your
 disk. Both apps share one config file, database and download folder, so either one picks
 up where the other stopped.
@@ -62,8 +62,15 @@ the desktop file.
 
 ### From source
 
-Rust 1.90 or newer and a C compiler. A plain `cargo build` at the top of the repo skips
-hon-gui, so name it:
+The latest stable Rust (gpui follows it; 1.100 today) and a C compiler. On macOS you also
+need Xcode and its Metal shader compiler (`xcodebuild -downloadComponent MetalToolchain`).
+On Linux, install the libraries gpui draws with; on Debian and Ubuntu:
+
+```sh
+sudo apt install libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
+```
+
+A plain `cargo build` at the top of the repo skips hon-gui, so name it:
 
 ```sh
 git clone https://github.com/OseSem/hon
@@ -198,12 +205,12 @@ every AniList lookup off, and covers then come from the first page.
 
 ## Rendering screens without a window
 
-The `snapshots` tests render screens to PNG with iced's headless renderer. They run the
+The `snapshots` tests render screens to PNG in an off-screen gpui window (only tried on macOS). They run the
 app's real tasks (searches, covers, folder scans), so point them at a copy of hon's files.
 Leave out `anilist.json`, or reading to the end of a chapter sends progress to AniList:
 
 ```sh
-HON_HOME=/tmp/hon-copy HON_SNAPSHOTS=/tmp/shots cargo test -p hon-gui snapshots -- --ignored
+HON_HOME=/tmp/hon-copy HON_SNAPSHOTS=/tmp/shots cargo test -p hon-gui snapshots -- --ignored --test-threads=1
 ```
 
 `snapshots::readme` makes this page's screenshots. Its doc comment says how to set up the

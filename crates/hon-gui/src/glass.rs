@@ -1,8 +1,7 @@
 //! Liquid Glass (macOS 26+), or the older frosted view before it, behind the window.
 //!
-//! winit expects its own view to stay the window's content view, so the glass goes beside
-//! it, one level up in the frame view, ordered below. iced then shows it wherever it
-//! paints see-through.
+//! gpui's view stays the window's content view, so the glass goes beside it, one level up
+//! in the frame view, ordered below, and shows wherever hon paints see-through.
 
 use std::cell::RefCell;
 

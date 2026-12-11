@@ -21,15 +21,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::task::widget::{self as operation, AbsoluteOffset};
+use crate::task::{Op, Task, window};
+use crate::theme::Color;
+use crate::ui::Picture;
 use futures::{SinkExt, StreamExt};
 use hon::commands::Ctx;
 use hon_core::db::Series;
 use hon_core::model::{ChapterRef, PageRef, SourceId};
 use hon_core::sources::Source;
-use iced::widget::image;
-use iced::widget::operation::{self, AbsoluteOffset};
-use iced::widget::scrollable;
-use iced::{Color, Point, Task, window};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
@@ -82,18 +82,20 @@ pub enum Kept {
     File(PathBuf),
     Memory(Arc<Vec<u8>>),
 }
-/// A decoded page, its size in pixels, and the look and widest size it was decoded for.
-type Decoded = (image::Handle, (u32, u32), Look, u32);
+/// A decoded page, its size in pixels before turning, and the look, widest size and quarter
+/// turns it was decoded for.
+type Decoded = (Picture, (u32, u32), Look, u32, u8);
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Listed(u64, Result<Arc<Vec<PageRef>>, String>),
     Fetched(u64, usize, Result<Fetched, String>),
     Decoded(u64, usize, Result<Decoded, String>),
-    Thumb(u64, usize, Result<image::Handle, String>),
+    Thumb(u64, usize, Result<Picture, String>),
     /// Jumps to a page.
     Seek(u16),
-    Scrolled(scrollable::Viewport),
+    /// Where the strip is scrolled to: its top, in points.
+    Scrolled(f32),
     /// Opens a chapter at its first page.
     Chapter(usize),
     /// Opens a chapter at its last page, for reading backwards into it.
@@ -104,7 +106,7 @@ pub enum Msg {
     /// Turns this many pages forward (back when negative) in page mode.
     Turn(i32),
     /// Where the pointer is over the pages.
-    Pointer(Point),
+    Pointer(gpui::Point<f32>),
     Click,
     DoubleClick,
     Set(Setting),
@@ -174,7 +176,7 @@ pub enum Edge {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChapterChoice {
     index: usize,
-    label: String,
+    label: gpui::SharedString,
 }
 
 impl std::fmt::Display for ChapterChoice {
@@ -195,12 +197,12 @@ struct Slot {
     fetched: bool,
     /// Its bytes, kept only for a page that isn't read from a file.
     bytes: Option<Kept>,
-    image: Option<image::Handle>,
-    /// The decoded image's look and the widest it was decoded for.
-    shown: Option<(Look, u32)>,
+    image: Option<Picture>,
+    /// The decoded image's look, the widest it was decoded for, and its quarter turns.
+    shown: Option<(Look, u32, u8)>,
     decoding: bool,
     error: Option<String>,
-    thumb: Option<image::Handle>,
+    thumb: Option<Picture>,
     thumbing: bool,
 }
 
@@ -219,7 +221,7 @@ struct Section {
     /// Where downloaded pages are kept, deleted with the section.
     kept: Option<kept::ChapterDir>,
     /// Dropping it stops the running fetch.
-    _fetch: Option<iced::task::Handle>,
+    _fetch: Option<crate::task::AbortOnDrop>,
 }
 
 impl Section {
@@ -359,6 +361,7 @@ impl Section {
         window: Range<usize>,
         max_width: u32,
         look: Look,
+        turns: u8,
         source: &Arc<dyn Source>,
         rt: &Handle,
     ) -> Task<Msg> {
@@ -375,8 +378,8 @@ impl Section {
             }
             // Decoded for a width within a fifth of today's is close enough.
             let current = match slot.shown {
-                Some((shown, max)) if slot.image.is_some() => {
-                    shown == look && max >= max_width / 5 * 4
+                Some((shown, max, turned)) if slot.image.as_ref().is_some_and(|p| !p.purged()) => {
+                    shown == look && turned == turns && max >= max_width / 5 * 4
                 }
                 _ => false,
             };
@@ -385,7 +388,13 @@ impl Section {
             }
             slot.decoding = true;
             let generation = self.generation;
-            let job = rt.spawn(decoded(self.bytes(i, source), max_width, look, &DECODING));
+            let job = rt.spawn(decoded(
+                self.bytes(i, source),
+                max_width,
+                look,
+                turns,
+                &DECODING,
+            ));
             tasks.push(Task::perform(job, move |r| {
                 Msg::Decoded(generation, i, r.unwrap_or_else(|e| Err(e.to_string())))
             }));
@@ -398,7 +407,7 @@ impl Section {
         let mut tasks = Vec::new();
         for i in 0..self.slots.len() {
             let slot = &mut self.slots[i];
-            if !slot.fetched || slot.thumb.is_some() || slot.thumbing {
+            if !slot.fetched || slot.thumb.as_ref().is_some_and(|t| !t.purged()) || slot.thumbing {
                 continue;
             }
             slot.thumbing = true;
@@ -407,6 +416,7 @@ impl Section {
                 self.bytes(i, source),
                 width,
                 Look::default(),
+                0,
                 &THUMBING,
             ));
             tasks.push(Task::perform(job, move |r| {
@@ -423,11 +433,12 @@ async fn decoded(
     bytes: impl Future<Output = Result<Arc<Vec<u8>>, String>>,
     max_width: u32,
     look: Look,
+    quarter_turns: u8,
     turns: &Semaphore,
 ) -> Result<Decoded, String> {
     let _turn = turns.acquire().await.map_err(|e| e.to_string())?;
     let bytes = bytes.await?;
-    tokio::task::spawn_blocking(move || decode(&bytes, max_width, look))
+    tokio::task::spawn_blocking(move || decode(&bytes, max_width, look, quarter_turns))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("{e:#}"))
@@ -471,12 +482,9 @@ pub struct Reader {
     rotation: u8,
     fullscreen: bool,
     transition: Option<Edge>,
-    pointer: Option<Point>,
+    pointer: Option<gpui::Point<f32>>,
     /// When auto-scroll last moved the strip, while it runs.
     autoscroll: Option<Instant>,
-    /// Shown again, so the strip is drawn anew: the first offset it reports may be its own
-    /// start, not where the reading is.
-    restoring: bool,
 }
 
 pub struct Opening {
@@ -513,7 +521,7 @@ impl Reader {
             .enumerate()
             .map(|(index, c)| ChapterChoice {
                 index,
-                label: chapter_label(c),
+                label: chapter_label(c).into(),
             })
             .collect();
         let (sec, task) = Section::list(
@@ -554,7 +562,6 @@ impl Reader {
             transition: None,
             pointer: None,
             autoscroll: None,
-            restoring: false,
         };
         (reader, task)
     }
@@ -581,6 +588,28 @@ impl Reader {
 
     pub fn autoscrolling(&self) -> bool {
         self.autoscroll.is_some()
+    }
+
+    /// Takes in chapters a newer look-up found after the last one this reader has, when it
+    /// lists the rest the same. Any other change waits for the reader to open again, since
+    /// what's on screen is found by its place in the list.
+    pub fn more_chapters(&mut self, fresh: &[ChapterRef]) {
+        let have = self.chapters.len();
+        if fresh.len() <= have || fresh[..have] != self.chapters[..] {
+            return;
+        }
+        for (index, c) in fresh.iter().enumerate().skip(have) {
+            self.choices.push(ChapterChoice {
+                index,
+                label: chapter_label(c).into(),
+            });
+        }
+        self.chapters = fresh.to_vec();
+    }
+
+    #[cfg(test)]
+    pub fn chapter_count(&self) -> usize {
+        self.chapters.len()
     }
 
     pub fn next(&self) -> Option<usize> {
@@ -814,9 +843,6 @@ impl Reader {
         if self.mode() != Mode::Strip {
             return (Task::none(), None);
         }
-        if std::mem::take(&mut self.restoring) && (y - self.offset).abs() > 1.0 {
-            return (self.scroll_to_offset(), None);
-        }
         self.offset = y;
         let (follow, mut note) = self.follow(ctx, rt);
         if let Err(e) = self.track(ctx) {
@@ -905,12 +931,12 @@ impl Reader {
                 }
                 let mut tasks = vec![];
                 match result {
-                    Ok((handle, size, look, max)) => {
+                    Ok((handle, size, look, max, turns)) => {
                         tasks.push(self.resize_page(g, i, size));
                         let shown = self.window_pages(g).contains(&i);
                         if let Some(s) = self.section_mut(g).filter(|_| shown) {
                             s.slots[i].image = Some(handle);
-                            s.slots[i].shown = Some((look, max));
+                            s.slots[i].shown = Some((look, max, turns));
                         }
                     }
                     Err(e) => {
@@ -952,7 +978,7 @@ impl Reader {
                 tasks.push(self.decode_window(rt));
                 (Task::batch(tasks), note)
             }
-            Msg::Scrolled(viewport) => self.scrolled(viewport.absolute_offset().y, ctx, rt),
+            Msg::Scrolled(y) => self.scrolled(y, ctx, rt),
             Msg::Turn(by) => self.turn(by, ctx, rt),
             Msg::Chapter(index) => self.go_to_chapter(index, 0, ctx, rt),
             Msg::ChapterFromEnd(index) => self.go_to_chapter(index, u32::MAX, ctx, rt),
@@ -991,7 +1017,7 @@ impl Reader {
             }
             Msg::Rotate => {
                 self.rotation = (self.rotation + 1) % 4;
-                (Task::none(), None)
+                (self.decode_window(rt), None)
             }
             Msg::ToggleFullscreen => {
                 self.fullscreen = !self.fullscreen;
@@ -1000,10 +1026,7 @@ impl Reader {
                 } else {
                     window::Mode::Windowed
                 };
-                (
-                    window::latest().and_then(move |id| window::set_mode(id, mode)),
-                    None,
-                )
+                (window::set_mode(mode), None)
             }
             Msg::TogglePanel => {
                 self.panel = !self.panel;
@@ -1047,7 +1070,7 @@ impl Reader {
                 (self.scroll_by(dy), None)
             }
             Msg::Retry => (self.list(self.sec.index, rt), None),
-            Msg::Drag => (window::latest().and_then(window::drag), None),
+            Msg::Drag => (window::drag(), None),
             // The app closes the reader.
             Msg::Close => (Task::none(), None),
         }
@@ -1282,17 +1305,23 @@ impl Reader {
         operation::scroll_to(PAGE_ID, AbsoluteOffset { x: 0.0, y: 0.0 })
     }
 
-    /// Shown again after something else was. The strip is drawn anew, starting at its top
-    /// or where another tab's was, so it goes back to where the reading is, and what it
-    /// reports before it's there is passed over.
+    /// Shown again after something else was. The strip's scroll position is shared by
+    /// every tab's reader, so it goes back to where this one's reading is.
     pub fn shown_again(&mut self, rt: &Handle) -> Task<Msg> {
         self.resting = false;
         let decode = self.decode_window(rt);
         if self.mode() != Mode::Strip {
             return decode;
         }
-        self.restoring = true;
         Task::batch([decode, self.scroll_to_offset()])
+    }
+
+    /// macOS took the pixels of some decoded pages or thumbnails: makes them again.
+    pub fn purged(&mut self, rt: &Handle) -> Task<Msg> {
+        if self.resting {
+            return Task::none();
+        }
+        Task::batch([self.decode_window(rt), self.thumbs(rt)])
     }
 
     /// Off screen now: lets go of the decoded pages, which are most of a reader's memory.
@@ -1383,10 +1412,15 @@ impl Reader {
         self.scroll_to_offset()
     }
 
+    /// Scrolls the strip or the page by `dy`. The strip then says where it got to, as a
+    /// wheel turn does: a scroll from here doesn't report on its own.
     pub fn scroll_by(&self, dy: f32) -> Task<Msg> {
+        let by = AbsoluteOffset { x: 0.0, y: dy };
         match self.mode() {
-            Mode::Strip => operation::scroll_by(STRIP_ID, AbsoluteOffset { x: 0.0, y: dy }),
-            Mode::Pages => operation::scroll_by(PAGE_ID, AbsoluteOffset { x: 0.0, y: dy }),
+            Mode::Strip => Task::op(Op::ScrollBy(STRIP_ID.into(), by), |_| {
+                Some(Msg::Scrolled(crate::ui::scroll::offset(STRIP_ID).1))
+            }),
+            Mode::Pages => operation::scroll_by(PAGE_ID, by),
         }
     }
 
@@ -1459,10 +1493,19 @@ impl Reader {
         self.scale.clamp(1.0, MAX_SCALE)
     }
 
+    /// Quarter turns the pages are shown at: only in page mode.
+    fn turns(&self) -> u8 {
+        match self.mode() {
+            Mode::Pages => self.rotation,
+            Mode::Strip => 0,
+        }
+    }
+
     /// Decodes the pages near what's on screen in every chapter shown, and drops the rest.
     fn decode_window(&mut self, rt: &Handle) -> Task<Msg> {
         let max_width = self.decode_width();
         let look = self.look();
+        let turns = self.turns();
         let windows: Vec<Range<usize>> = self
             .sections()
             .map(|s| self.window_pages(s.generation))
@@ -1471,7 +1514,7 @@ impl Reader {
         let tasks: Vec<Task<Msg>> = self
             .sections_mut()
             .zip(windows)
-            .map(|(s, window)| s.decode(window, max_width, look, &source, rt))
+            .map(|(s, window)| s.decode(window, max_width, look, turns, &source, rt))
             .collect();
         Task::batch(tasks)
     }
@@ -1593,15 +1636,24 @@ async fn write_whole(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     tokio::fs::rename(&part, file).await
 }
 
-/// Decodes a page with `look`, scaled down to `max_width` when it's wider.
-fn decode(bytes: &[u8], max_width: u32, look: Look) -> anyhow::Result<Decoded> {
+/// Decodes a page with `look`, scaled down to `max_width` when it's wider, and turned
+/// `turns` quarter turns clockwise. The size is the page's before turning.
+fn decode(bytes: &[u8], max_width: u32, look: Look, turns: u8) -> anyhow::Result<Decoded> {
     let rgba = look::render(bytes, max_width, look)?;
+    let size = rgba.dimensions();
+    let rgba = match turns % 4 {
+        1 => ::image::imageops::rotate90(&rgba),
+        2 => ::image::imageops::rotate180(&rgba),
+        3 => ::image::imageops::rotate270(&rgba),
+        _ => rgba,
+    };
     let (w, h) = rgba.dimensions();
     Ok((
-        image::Handle::from_rgba(w, h, rgba.into_raw()),
-        (w, h),
+        Picture::from_rgba(w, h, rgba.into_raw()),
+        size,
         look,
         max_width,
+        turns,
     ))
 }
 
@@ -1781,8 +1833,8 @@ mod tests {
     /// Hands the reader a decoded first page of the chapter being read.
     fn decode_first(r: &mut Reader, ctx: &Ctx, rt: &tokio::runtime::Runtime) {
         let g = r.sec.generation;
-        let handle = image::Handle::from_rgba(1, 1, vec![0; 4]);
-        let decoded = (handle, (800, 1000), r.look(), r.decode_width());
+        let handle = Picture::from_rgba(1, 1, vec![0; 4]);
+        let decoded = (handle, (800, 1000), r.look(), r.decode_width(), 0);
         let _ = r.update(Msg::Decoded(g, 0, Ok(decoded)), ctx, rt.handle());
     }
 
@@ -1805,6 +1857,23 @@ mod tests {
             decode_first(&mut r, &ctx, &rt);
             assert!(r.sec.slots[0].image.is_some(), "decoded again once shown");
         }
+    }
+
+    #[test]
+    fn a_page_whose_pixels_were_purged_is_decoded_again() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = ctx();
+        let mut r = open(&rt, 1, 0, Mode::Strip);
+        list_open(&mut r, 3, &ctx, &rt);
+        r.sec.slots[0].fetched = true;
+        decode_first(&mut r, &ctx, &rt);
+        assert!(!r.sec.slots[0].decoding, "decoded as it should be");
+        let _ = r.purged(rt.handle());
+        assert!(!r.sec.slots[0].decoding, "nothing to make again");
+
+        r.sec.slots[0].image.as_ref().unwrap().found_purged();
+        let _ = r.purged(rt.handle());
+        assert!(r.sec.slots[0].decoding, "a purged page is decoded again");
     }
 
     #[test]

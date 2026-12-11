@@ -4,7 +4,8 @@ description = "Desktop manga reader on top of hon"
 keywords = ["manga", "reader", "gui"]
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# gpui uses `drop_guard`, stable in 1.100; the rest of the workspace keeps 1.90.
+rust-version = "1.100"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -21,6 +22,11 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-w
 installers = []
 include = ["../../packaging/hon-gui.desktop"]
 
+[features]
+# Compiles the Metal shaders when hon-gui starts, for a Mac without the Metal toolchain.
+# Releases build without it, with the shaders compiled ahead of time.
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
 [dependencies]
 hon.workspace = true
 hon-core.workspace = true
@@ -30,11 +36,13 @@ dirs.workspace = true
 # Scales pages down for the screen with SIMD, several times faster than `image` does.
 fast_image_resize.workspace = true
 futures.workspace = true
-# `advanced` is for `art`, a widget of hon's own.
-iced = { workspace = true, features = ["advanced"] }
+gpui = "0.3.0"
+# font-kit: without it gpui draws no text on macOS. wayland and x11: without either, gpui on
+# Linux runs headless and opens no window, with no error.
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 image.workspace = true
 jiff.workspace = true
-# The desktop's light or dark mode and accent color; iced already builds it on Linux.
+# The desktop's light or dark mode and accent color.
 mundy = { version = "0.2.3", default-features = false, features = ["async-io", "color-scheme", "accent-color"] }
 notify.workspace = true
 open.workspace = true
@@ -45,11 +53,13 @@ serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
+libc = "0.2"
 
 [dev-dependencies]
 hon-core = { workspace = true, features = ["test-util"] }
 # Renders screens to PNG without a window, for `cargo test -p hon-gui snapshots -- --ignored`.
-iced_test = "0.14.0"
+gpui = { version = "0.3.0", features = ["test-support"] }
+gpui_platform = { version = "0.3.0", features = ["test-support"] }
 minisign.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -57,3 +67,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSAppearance", "NSView", "NSGlassEffectView", "NSVisualEffectView", "NSResponder", "NSWindow"] }
 objc2-foundation = { version = "0.3", features = ["NSGeometry"] }
 raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The snapshots' text: gpui's Mac platform, which owns it, only starts on the main thread.
+gpui_platform_apple = { version = "0.3.0", features = ["font-kit"] }

@@ -25,6 +25,9 @@ const PARSE_CAP: usize = 16 << 20;
 const NODE_BUDGET: usize = 2_000_000;
 /// Input bytes of live documents: plain text parses to a few nodes but keeps every byte.
 const BYTE_BUDGET: usize = 64 << 20;
+/// Once live documents hold this much input, a parse first collects garbage, so a script that
+/// parses page after page in one call doesn't keep every dropped tree until the call ends.
+const COLLECT_AT: usize = 4 << 20;
 /// The deepest element nesting a document may have, counting `<html>` and `<body>`.
 pub const MAX_DEPTH: usize = 512;
 /// Parsing takes the input this much at a time, checking the depth and the stop flag between
@@ -286,8 +289,9 @@ fn max_depth(html: &Html) -> usize {
 pub(crate) fn install(lua: &Lua, jobs: HostJobs) -> mlua::Result<()> {
     let budget = Arc::new(Budget::default());
     let module = lua.create_table()?;
+    let charge_to = budget.clone();
     let parse = lua.create_async_function(move |lua, text: LuaString| {
-        let (budget, jobs) = (budget.clone(), jobs.clone());
+        let (budget, jobs) = (charge_to.clone(), jobs.clone());
         async move {
             if text.as_bytes().len() > PARSE_CAP {
                 return Err(over_cap("html.parse: the input", PARSE_CAP));
@@ -307,7 +311,11 @@ pub(crate) fn install(lua: &Lua, jobs: HostJobs) -> mlua::Result<()> {
                     Ok((html, charged))
                 })
                 .await?;
-            // Documents the plugin dropped still count until the GC collects them.
+            // Documents the plugin dropped still count until the GC collects them. The GC
+            // sees only their small userdata, so it doesn't know to hurry.
+            if budget.held().bytes >= COLLECT_AT {
+                lua.gc_collect()?;
+            }
             if budget.try_charge(charged).is_err() {
                 lua.gc_collect()?;
                 if let Err(limit) = budget.try_charge(charged) {
@@ -325,6 +333,16 @@ pub(crate) fn install(lua: &Lua, jobs: HostJobs) -> mlua::Result<()> {
         }
     })?;
     module.raw_set("parse", parse)?;
+    #[cfg(test)]
+    {
+        // What live documents hold, for tests to see when they are freed.
+        let budget = budget.clone();
+        let held = lua.create_function(move |_, ()| {
+            let held = budget.held();
+            Ok((held.nodes, held.bytes))
+        })?;
+        module.raw_set("held", held)?;
+    }
     lua.globals().set("html", module)
 }
 
@@ -442,6 +460,35 @@ mod tests {
         ))
         .await;
         assert_eq!(n, 6);
+    }
+
+    /// Parsing 1 MiB documents one after another and dropping each: past 4 MiB held, a parse
+    /// collects the dropped ones first instead of keeping them all until the call ends.
+    #[tokio::test]
+    async fn html_dropped_documents_go_before_they_pile_up() {
+        let (nodes, bytes): (usize, usize) = run(r#"local s = string.rep("x", 1024 * 1024)
+               for i = 1, 12 do html.parse(s):select_one("body") end
+               return html.held()"#)
+        .await;
+        assert!(nodes > 0);
+        assert!(bytes <= 5 << 20, "{bytes}");
+    }
+
+    /// A document the script dropped is freed once the runtime collects, not whenever the
+    /// collector next steps.
+    #[tokio::test]
+    async fn html_dropped_documents_go_on_collect() {
+        // Returns what was held before it parsed (and dropped) a document of its own.
+        let rt = crate::plugins::host::testing::runtime(
+            r#"local nodes, bytes = html.held()
+               html.parse("<p>x</p>"):select_one("p")
+               return nodes, bytes"#,
+        );
+        let held = async || rt.call::<_, (usize, usize)>("run", ()).await.unwrap();
+        assert_eq!(held().await, (0, 0));
+        assert_ne!(held().await, (0, 0), "the collector hasn't stepped yet");
+        rt.collect_garbage();
+        assert_eq!(held().await, (0, 0));
     }
 
     /// Each invalid byte decodes to U+FFFD (3 bytes), which is what the document keeps.

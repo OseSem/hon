@@ -92,6 +92,18 @@ pub fn listen(dir: &Path) -> anyhow::Result<Listening> {
     Ok(Listening { file, token })
 }
 
+impl Listening {
+    /// A port file for `token` at `file`, with nothing listening behind it.
+    #[cfg(test)]
+    pub fn fake(file: PathBuf, token: &str) -> Listening {
+        write_private(&file, &format!("1 {token}\n")).unwrap();
+        Listening {
+            file,
+            token: token.to_string(),
+        }
+    }
+}
+
 impl Drop for Listening {
     /// Removes the port file, unless a newer hon-gui wrote its own since.
     fn drop(&mut self) {

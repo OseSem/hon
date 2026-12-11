@@ -6,32 +6,41 @@
 // the warnings.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod art;
+mod alloc;
+mod chrome;
 mod covers;
 mod downloads;
+#[cfg(target_os = "macos")]
+mod drawables;
 #[cfg(target_os = "macos")]
 mod glass;
 mod instance;
 mod local;
 mod look;
+mod menus;
 mod reader;
+mod root;
+mod saved_chapters;
 mod settings;
 #[cfg(test)]
 mod snapshots;
 mod sources;
 mod strip;
+mod task;
 mod theme;
 mod tracking;
+mod ui;
 mod views;
 mod watch;
 mod welcome;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui::AnyElement;
 use hon::commands::Ctx;
 use hon::commands::all_chapters;
 use hon::commands::track::{Choice as LinkChoice, Tracking, note, record, take_in, with_timeout};
@@ -43,34 +52,91 @@ use hon_core::download::{delete_chapter, downloaded, existing_download};
 use hon_core::local::{LocalSeries, LocalSource};
 use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
 use hon_core::plugins::store::Store;
-use hon_core::search::{SearchOutcome, SourceSummary, TitleGroup, known, search_all};
+use hon_core::search::{
+    SearchOutcome, SourceSummary, TitleGroup, known, search_all, search_progress,
+};
 use hon_core::sources::Source;
 use hon_core::track::library::{first_status, missing_from_list, take_in_list};
 use hon_core::track::{ANILIST, Listed, Match, local_number};
-use iced::keyboard::{self, Key, key::Named};
-use iced::{Element, Size, Subscription, Task, Theme, mouse, window};
 use tokio::runtime::Handle;
 
 use crate::covers::{Cover, Covers, Trend};
 use crate::reader::{Opening, Reader};
+pub use crate::root::{read_app, send, send_with};
 use crate::settings::{Backdrop, Fit, Magnifier, Mode, OpenTab, Prefs, Sort, View};
+use crate::task::{Task, window};
 use crate::theme::source::{Choice, Loaded, Places, Source as Look};
 use crate::theme::watch::Desktop;
+use crate::ui::Picture;
+use crate::ui::keyboard::{self, Key, Named};
 use crate::welcome::Welcome;
 use crate::welcome::gate::{self, Decision, Evidence};
 
+/// A width and height, in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Size {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Size {
+    pub const fn new(width: f32, height: f32) -> Size {
+        Size { width, height }
+    }
+}
+
 const WINDOW: Size = Size::new(1180.0, 900.0);
+/// The smallest the window goes.
+const MIN_WINDOW: Size = Size::new(940.0, 620.0);
 const SEARCH_INPUT: &str = "search";
 /// How long fetching the whole AniList list may take.
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Starting hon looks for new chapters when the last look is older than this, in seconds.
 const CHECK_EVERY: i64 = 60 * 60;
+/// How long a restored tab reading from saved chapters waits before looking them up again.
+const LOOK_UP_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 2 });
+
+/// How long after starting hon looks for new chapters. Tests run what starting does to
+/// its end, so there they don't wait.
+const CHECK_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 3 });
 /// Library series looked up at once when looking for new chapters.
 const CHECKS_AT_ONCE: usize = 4;
 /// New chapters the Updates screen lists.
 const UPDATES_SHOWN: usize = 200;
 
-fn main() -> iced::Result {
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: alloc::Alloc = alloc::Alloc;
+
+/// Starts hon-gui again with macOS malloc in its space-efficient mode, which it reads only as a
+/// process starts. That mode keeps far less freed memory around: Home 83 → 71 MB, reader
+/// 79 → 64 MB. Exec keeps the process, so it's the same app to the Dock and LaunchServices.
+/// Set `MallocSpaceEfficient=0` to run without it.
+#[cfg(target_os = "macos")]
+fn space_efficient_malloc() {
+    use std::os::unix::process::CommandExt;
+
+    const VAR: &str = "MallocSpaceEfficient";
+    if std::env::var_os(VAR).is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let err = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env(VAR, "1")
+        .exec();
+    eprintln!("warning: couldn't restart with space-efficient malloc: {err}");
+}
+
+fn main() {
+    #[cfg(target_os = "macos")]
+    space_efficient_malloc();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    alloc::map_big_blocks();
     abort_on_panic();
     std::thread::spawn(reader::kept::sweep);
     let launch = Launch::parse(std::env::args().skip(1));
@@ -84,9 +150,9 @@ fn main() -> iced::Result {
         && let Some(dir) = &data
         && instance::hand_over(dir, &launch)
     {
-        return Ok(());
+        return;
     }
-    let _listening = data.as_deref().filter(|_| one_window).and_then(|dir| {
+    let listening = data.as_deref().filter(|_| one_window).and_then(|dir| {
         instance::listen(dir)
             .map_err(|e| eprintln!("warning: other hon-guis can't hand over to this one: {e:#}"))
             .ok()
@@ -100,55 +166,66 @@ fn main() -> iced::Result {
         start().map_err(|e| format!("{e:#}"))
     };
     let latest = started.as_ref().ok().map(|s| s.latest.clone());
-    let boot = Cell::new(Some((started, launch)));
     let handle = rt.handle().clone();
-    let result = iced::application(
-        move || {
-            let (started, launch) = boot.take().expect("booted once");
-            App::boot(started, launch, handle.clone())
-        },
-        App::update,
-        App::view,
-    )
-    .title("hon")
-    .window(window_settings())
-    .default_font(theme::BODY)
-    .theme(App::theme)
-    .style(|_, _| iced::theme::Style {
-        // See-through where glass shows; the window always is on macOS, so glass can be
-        // turned on and off while hon runs.
-        background_color: if theme::glass() {
-            iced::Color::TRANSPARENT
-        } else {
-            theme::colors().bg
-        },
-        text_color: theme::colors().text,
-    })
-    .subscription(App::subscription);
-    let result = theme::FONTS
-        .into_iter()
-        .fold(result, |app, font| app.font(font))
-        .run();
-    if let Some(latest) = latest {
-        let ctx = latest.borrow().clone();
-        rt.block_on(ctx.finish_tracking());
+    let boot_handle = handle.clone();
+    gpui_platform::application().run(move |cx: &mut gpui::App| {
+        if let Err(e) = theme::load_fonts(cx) {
+            eprintln!("warning: hon's fonts didn't load: {e:#}");
+        }
+        let (app, boot) = App::boot(started, launch, boot_handle);
+        let opening = cx.open_window(window_options(cx), move |window, cx| {
+            window.set_window_title("hon");
+            // Building the menu bar takes AppKit 10-15 ms, which needn't hold up the window.
+            window.on_next_frame(|_, cx| menus::install(cx));
+            gpui::AppContext::new(cx, |cx| root::Root::new(app, boot, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            if let Err(e) = opening.await {
+                eprintln!("error: hon's window didn't open: {e:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        // On a Mac gpui's quit ends the process, so `run` never returns: a quit hook is the
+        // last that runs, on every platform.
+        cx.on_app_quit(on_quit(latest, listening, handle)).detach();
+        cx.activate(true);
+    });
+}
+
+/// What's left to do as hon quits: send AniList what's still waiting, and remove the file
+/// other hon-guis find this one by.
+fn on_quit(
+    latest: Option<Rc<RefCell<Rc<Ctx>>>>,
+    listening: Option<instance::Listening>,
+    rt: Handle,
+) -> impl FnMut(&mut gpui::App) -> std::future::Ready<()> {
+    let mut last = Some((latest, listening));
+    move |_| {
+        if let Some((latest, listening)) = last.take() {
+            // Blocks rather than handing gpui a future: gpui waits 200 ms for those, and
+            // AniList may take up to FINISH_TIMEOUT. iced's did the same once its window
+            // was gone.
+            if let Some(latest) = latest {
+                let ctx = latest.borrow().clone();
+                rt.block_on(ctx.finish_tracking());
+            }
+            drop(listening);
+        }
+        std::future::ready(())
     }
-    result
 }
 
 /// Puts Liquid Glass (or the older frosted view) behind the window's see-through parts, or
 /// takes it out, and matches the window's own light or dark look to the palette.
 fn glass(on: bool, light: bool) -> Task<Message> {
     #[cfg(target_os = "macos")]
-    return window::oldest()
-        .and_then(move |id| {
-            window::run(id, move |w| {
-                if let Err(e) = glass::apply(w, on, light) {
-                    eprintln!("warning: no glass: {e}");
-                }
-            })
-        })
-        .discard();
+    return window::run(move |w, _| {
+        if let Err(e) = glass::apply(&*w, on, light) {
+            eprintln!("warning: no glass: {e}");
+        }
+    });
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (on, light);
@@ -157,25 +234,34 @@ fn glass(on: bool, light: bool) -> Task<Message> {
 }
 
 /// The window: content runs under a hidden title bar on macOS, as media apps do.
-fn window_settings() -> window::Settings {
-    window::Settings {
-        size: WINDOW,
-        min_size: Some(Size::new(940.0, 620.0)),
-        #[cfg(target_os = "macos")]
-        platform_specific: window::settings::PlatformSpecific {
-            title_hidden: true,
-            titlebar_transparent: true,
-            fullsize_content_view: true,
+fn window_options(cx: &gpui::App) -> gpui::WindowOptions {
+    let size = gpui::size(gpui::px(WINDOW.width), gpui::px(WINDOW.height));
+    gpui::WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+            None, size, cx,
+        ))),
+        window_min_size: Some(gpui::size(
+            gpui::px(MIN_WINDOW.width),
+            gpui::px(MIN_WINDOW.height),
+        )),
+        // Elsewhere the system's title bar stays: on Windows a hidden one takes the caption
+        // buttons and the window's move with it.
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("hon".into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos")
+                .then(|| gpui::point(gpui::px(12.), gpui::px(12.))),
+        }),
+        // See-through on macOS, so glass can be turned on and off while hon runs.
+        window_background: if cfg!(target_os = "macos") {
+            gpui::WindowBackgroundAppearance::Transparent
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
         },
         // Matches the desktop entry's name and StartupWMClass, so docks group the window
         // with it.
-        #[cfg(target_os = "linux")]
-        platform_specific: window::settings::PlatformSpecific {
-            application_id: "hon-gui".into(),
-            ..Default::default()
-        },
-        transparent: cfg!(target_os = "macos"),
-        ..window::Settings::default()
+        app_id: Some("hon-gui".into()),
+        ..Default::default()
     }
 }
 
@@ -406,6 +492,8 @@ pub enum Message {
     WelcomeDone,
     /// For controls that only show what they'd look like, as in the welcome's preview.
     Ignore,
+    /// macOS took the pixels of decoded pages: the readers make them again.
+    Purged,
     /// Stops waiting to read the series shown, and shows its chapters.
     ShowChapters,
     /// Esc in the reader with nothing of its own to leave, and whether the window is full
@@ -424,6 +512,8 @@ pub enum Message {
     Help,
     Query(String),
     Search,
+    /// What a search has found so far, before every source has answered.
+    SearchedSome(u64, Arc<SearchOutcome>),
     Searched(u64, Arc<SearchOutcome>),
     ClearSearch,
     /// A search result, by index.
@@ -438,6 +528,9 @@ pub enum Message {
     /// The series' chapters from the sources it was found on before; `None` when none
     /// answered, so it's searched for instead.
     Known(i64, bool, Option<Box<TitleGroup>>),
+    /// The chapters a restored tab's series had when last looked up, read from disk while
+    /// the look-up runs.
+    Remembered(i64, Box<TitleGroup>),
     CoverLoaded(String, Box<Cover>),
     /// AniList's names for a title, by cover key; `None` when AniList couldn't be asked.
     NamesLoaded(String, Option<covers::Names>),
@@ -469,7 +562,6 @@ pub enum Message {
     Sources(sources::Msg),
     Key(keyboard::Event),
     Resized(Size),
-    WindowOpened(window::Id),
     Scale(f32),
     Dismiss,
     /// A series in the library folders, by its folder or file.
@@ -499,7 +591,7 @@ pub enum Message {
     /// Asks again which AniList entry a series is, to change it.
     ChangeLink(i64),
     /// A match's poster: series id, entry id, and the image when it came.
-    Poster(i64, i64, Option<iced::widget::image::Handle>),
+    Poster(i64, i64, Option<Picture>),
     /// The AniList list, to take into the library.
     Listed(Result<Vec<Listed>, String>),
     /// How many library series went on the AniList list.
@@ -600,6 +692,9 @@ pub struct App {
     searching: bool,
     generation: u64,
     outcome: Option<Arc<SearchOutcome>>,
+    /// The search and series of a result opened before every source answered, which takes
+    /// in the sources that answer after.
+    opened_early: Option<(u64, i64)>,
     /// Open series, each with its reader when reading. Without tabs there's one at most.
     tabs: Vec<Tab>,
     /// The tab shown; `None` shows the library screens.
@@ -921,6 +1016,46 @@ pub fn cover_key(title: &str) -> String {
 
 impl App {
     fn boot(started: Result<Started, String>, launch: Launch, rt: Handle) -> (App, Task<Message>) {
+        let mut app = App::assemble(started, &launch, rt);
+        if app.welcome.is_some()
+            && let (Some(page), Ok(ctx)) = (&mut app.sources_page, &app.ctx)
+        {
+            page.refresh(&ctx.db);
+        }
+        app.desktop = theme::watch::desktop_now();
+        let mut tasks = vec![
+            app.apply_theme(),
+            app.refresh_library(),
+            app.load_trending(),
+            app.rescan(),
+        ];
+        if let Ok(ctx) = app.ctx.clone() {
+            tasks.push(app.restore_tabs(&ctx));
+        }
+        if let Ok(ctx) = app.ctx.clone() {
+            tasks.push(app.sync_list(&ctx));
+        }
+        if let Ok(ctx) = app.ctx.clone() {
+            tasks.push(app.launch(&ctx, launch));
+        }
+        if app.welcome.is_none() && app.check_due() {
+            // After the tab being read has its first pages: the look-ups go to the same
+            // sources, and run at once they held resuming up by about a tenth of a second
+            // or more.
+            let wait = async { tokio::time::sleep(CHECK_AFTER).await };
+            tasks.push(Task::perform(wait, |()| Message::CheckUpdates));
+        }
+        (app, Task::batch(tasks))
+    }
+
+    /// An app with nothing in it, that has done nothing: to hold a place.
+    #[cfg(test)]
+    fn empty(rt: Handle) -> App {
+        App::assemble(Err(String::new()), &Launch::default(), rt)
+    }
+
+    /// The app's state from what `start` found, before anything runs.
+    fn assemble(started: Result<Started, String>, launch: &Launch, rt: Handle) -> App {
         let (ctx, latest, sources, page, covers, store, paths, config, local) = match started {
             Ok(s) => (
                 Ok(s.ctx),
@@ -952,7 +1087,7 @@ impl App {
         let decision = gate::decide(evidence, settings::WELCOME);
         let welcome = (decision == Decision::Welcome)
             .then(|| Welcome::at(welcome::Step::from_index(prefs.welcome_step)));
-        let mut app = App {
+        App {
             rt,
             ctx,
             latest,
@@ -989,6 +1124,7 @@ impl App {
             searching: false,
             generation: 0,
             outcome: None,
+            opened_early: None,
             tabs: Vec::new(),
             active: None,
             next_tab: 0,
@@ -1006,36 +1142,7 @@ impl App {
             updates: Vec::new(),
             checking: None,
             unseen: 0,
-        };
-        if app.welcome.is_some()
-            && let (Some(page), Ok(ctx)) = (&mut app.sources_page, &app.ctx)
-        {
-            page.refresh(&ctx.db);
         }
-        app.desktop = theme::watch::desktop_now();
-        let mut tasks = vec![
-            app.apply_theme(),
-            app.refresh_library(),
-            app.load_trending(),
-            app.rescan(),
-        ];
-        if let Ok(ctx) = app.ctx.clone() {
-            tasks.push(app.restore_tabs(&ctx));
-        }
-        if let Ok(ctx) = app.ctx.clone() {
-            tasks.push(app.sync_list(&ctx));
-        }
-        if let Ok(ctx) = app.ctx.clone() {
-            tasks.push(app.launch(&ctx, launch));
-        }
-        if app.welcome.is_none() && app.check_due() {
-            tasks.push(app.update(Message::CheckUpdates));
-        }
-        (app, Task::batch(tasks))
-    }
-
-    fn theme(&self) -> Theme {
-        theme::theme()
     }
 
     /// Whether the look in use is the desktop's light or dark mode and accent.
@@ -1089,52 +1196,13 @@ impl App {
         }
     }
 
-    fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![
-            keyboard::listen().map(Message::Key),
-            window::resize_events().map(|(_, size)| Message::Resized(size)),
-        ];
-        if let Some(tab) = self.tab()
-            && tab.reader.as_ref().is_some_and(Reader::autoscrolling)
-        {
-            subs.push(
-                window::frames()
-                    .with(tab.id)
-                    .map(|(id, at)| Message::Reader(id, reader::Msg::Frame(at))),
-            );
-        }
-        if let Some(local) = &self.local {
-            subs.push(Subscription::run_with(local.roots(), watch::changes).map(Message::Watch));
-        }
-        subs.push(Subscription::run(instance::launches).map(Message::Launched));
-        // Always, so the desktop's card shows its accent even when it isn't the look in use.
-        subs.push(Subscription::run(theme::watch::desktop).map(Message::Desktop));
-        if let Some(places) = &self.places
-            && !self.prefs.theme.watches(places).is_empty()
-        {
-            subs.push(
-                Subscription::run_with(
-                    (self.prefs.theme.clone(), places.clone()),
-                    theme::watch::changes,
-                )
-                .map(Message::ThemeRead),
-            );
-        }
-        subs.push(iced::event::listen_with(|event, _, id| match event {
-            iced::Event::Window(window::Event::FileDropped(path)) => {
-                Some(Message::OpenPath(path, None))
-            }
-            iced::Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(id)),
-            iced::Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => {
-                Some(Message::MouseBack)
-            }
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => {
-                Some(Message::Forward)
-            }
-            _ => None,
-        }));
-        Subscription::batch(subs)
+    /// The tab whose reader scrolls by itself, which wants a tick each frame.
+    fn autoscrolling(&self) -> Option<u64> {
+        let tab = self.tab()?;
+        tab.reader
+            .as_ref()
+            .is_some_and(Reader::autoscrolling)
+            .then_some(tab.id)
     }
 
     fn window_size(&self) -> (f32, f32) {
@@ -1189,7 +1257,20 @@ impl App {
         let Some(covers) = self.covers.clone().filter(|_| self.prefs.covers) else {
             return Task::none();
         };
-        let job = self.rt.spawn(async move { covers.trending().await });
+        // An old saved list isn't shown while a newer one comes: the covers it replaced would
+        // stay decoded, up to the off-screen budget. It's kept for when AniList can't be
+        // reached.
+        let job = self.rt.spawn(async move {
+            let saved = covers.saved_trending().await;
+            if let Some((trends, true)) = saved {
+                return trends;
+            }
+            let trends = covers.trending().await;
+            match saved {
+                Some((old, _)) if trends.is_empty() => old,
+                _ => trends,
+            }
+        });
         Task::perform(job, |trends| Message::Trending(trends.unwrap_or_default()))
     }
 
@@ -1279,6 +1360,19 @@ impl App {
             }));
         }
         Task::batch(tasks)
+    }
+
+    /// Shows a search's results, asking for their covers and AniList's names for them.
+    fn show_results(&mut self, ctx: &Ctx, outcome: Arc<SearchOutcome>) -> Task<Message> {
+        let titles: Vec<(String, Option<i64>)> = outcome
+            .groups
+            .iter()
+            .map(|g| (g.title.clone(), ctx.db.find_series(&g.keys).ok().flatten()))
+            .collect();
+        self.outcome = Some(outcome);
+        let names = self.want_names(&titles);
+        self.join_results();
+        Task::batch([self.want_covers(titles), names])
     }
 
     /// Joins search results AniList says are one series, once its names for them are in.
@@ -1506,7 +1600,7 @@ impl App {
                 self.leave();
                 self.screen = screen;
                 match screen {
-                    Screen::Discover => iced::widget::operation::focus(SEARCH_INPUT),
+                    Screen::Discover => task::widget::focus(SEARCH_INPUT),
                     Screen::Sources => {
                         if let Some(page) = &mut self.sources_page {
                             page.refresh(&ctx.db);
@@ -1649,11 +1743,19 @@ impl App {
                 Task::none()
             }
             Message::Ignore => Task::none(),
+            Message::Purged => {
+                let tasks = self.tabs.iter_mut().filter_map(|tab| {
+                    let id = tab.id;
+                    let reader = tab.reader.as_mut()?;
+                    Some(reader.purged(&self.rt).map(move |m| Message::Reader(id, m)))
+                });
+                Task::batch(tasks.collect::<Vec<_>>())
+            }
             Message::ReaderEscape(window::Mode::Fullscreen) => {
                 if let Some(reader) = self.tab_mut().and_then(|t| t.reader.as_mut()) {
                     reader.set_fullscreen(false);
                 }
-                window::latest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
+                window::set_mode(window::Mode::Windowed)
             }
             Message::ReaderEscape(_) => {
                 self.close_reader(&ctx);
@@ -1721,31 +1823,44 @@ impl App {
                 self.screen = Screen::Discover;
                 let generation = self.generation;
                 let sources = self.sources.clone();
-                let job = self
-                    .rt
-                    .spawn(async move { search_all(&sources, &query).await });
-                Task::perform(job, move |outcome| {
-                    let outcome = outcome.unwrap_or_else(|e| SearchOutcome {
+                let (tx, rx) = futures::channel::mpsc::unbounded();
+                let found = tx.clone();
+                let job = self.rt.spawn(async move {
+                    search_progress(&sources, &query, |o| {
+                        let _ =
+                            found.unbounded_send(Message::SearchedSome(generation, Arc::new(o)));
+                    })
+                    .await
+                });
+                self.rt.spawn(async move {
+                    let outcome = job.await.unwrap_or_else(|e| SearchOutcome {
                         groups: Vec::new(),
                         failures: vec![(SourceId::new("hon", "hon"), e.to_string())],
                     });
-                    Message::Searched(generation, Arc::new(outcome))
-                })
+                    let _ = tx.unbounded_send(Message::Searched(generation, Arc::new(outcome)));
+                });
+                Task::run(rx, |m| m)
+            }
+            Message::SearchedSome(generation, outcome) => {
+                if generation != self.generation {
+                    return Task::none();
+                }
+                self.show_results(&ctx, outcome)
             }
             Message::Searched(generation, outcome) => {
                 if generation != self.generation {
                     return Task::none();
                 }
                 self.searching = false;
-                let titles: Vec<(String, Option<i64>)> = outcome
-                    .groups
-                    .iter()
-                    .map(|g| (g.title.clone(), ctx.db.find_series(&g.keys).ok().flatten()))
-                    .collect();
-                self.outcome = Some(outcome);
-                let names = self.want_names(&titles);
-                self.join_results();
-                let covers = Task::batch([self.want_covers(titles), names]);
+                let mut covers = self.show_results(&ctx, outcome);
+                if let Some((asked, id)) = self.opened_early.take()
+                    && asked == generation
+                    && let Some(outcome) = self.outcome.clone()
+                    && matches!(find_group(&ctx.db, id, &outcome), Ok(Some(_)))
+                {
+                    let rest = self.update(Message::Found(id, false, Ok(outcome)));
+                    covers = Task::batch([covers, rest]);
+                }
                 if !std::mem::take(&mut self.read_first) {
                     return covers;
                 }
@@ -1777,6 +1892,9 @@ impl App {
                         let title = view.series.title.clone();
                         let id = view.series.id;
                         self.show(view);
+                        if self.searching {
+                            self.opened_early = Some((self.generation, id));
+                        }
                         let cover = self.want_covers(vec![(title.clone(), Some(id))]);
                         return Task::batch([cover, self.want_banner(&title)]);
                     }
@@ -1787,7 +1905,7 @@ impl App {
             Message::OpenEntry { id, read } => self.open_by_id(&ctx, id, read, None),
             Message::OpenPath(path, page) => self.open_path(&ctx, &path, page),
             Message::Launched(launch) => {
-                let focus = window::latest().and_then(window::gain_focus);
+                let focus = window::gain_focus();
                 Task::batch([focus, self.launch(&ctx, launch)])
             }
             Message::Known(id, read, group) => {
@@ -1800,7 +1918,9 @@ impl App {
                         if let Err(e) = record_listed(&ctx.db, id, &group) {
                             self.notes.push(format!("{e:#}"));
                         }
-                        view.set_group(*group);
+                        self.save_chapters(id, &group);
+                        self.tabs[i].series.set_group(*group);
+                        self.take_more_chapters(i);
                         let pull = self.pull(&ctx, i);
                         // `opening` is cleared when Show chapters or Esc cancels the read.
                         if (read && self.tabs[i].opening) || self.resumes(i) {
@@ -1831,7 +1951,9 @@ impl App {
                         if let Err(e) = remembered {
                             self.notes.push(format!("{e:#}"));
                         }
+                        self.save_chapters(id, &group);
                         self.tabs[i].series.set_group(group);
+                        self.take_more_chapters(i);
                         let pull = self.pull(&ctx, i);
                         // `opening` is cleared when Show chapters or Esc cancels the read.
                         if (read && self.tabs[i].opening) || self.resumes(i) {
@@ -1845,6 +1967,20 @@ impl App {
                         Task::none()
                     }
                 }
+            }
+            Message::Remembered(id, group) => {
+                let Some(i) = self.tab_of(id) else {
+                    return Task::none();
+                };
+                // The look-up got there first.
+                if self.tabs[i].series.group.is_some() {
+                    return Task::none();
+                }
+                self.tabs[i].series.set_group(*group);
+                if self.resumes(i) {
+                    return self.continue_in(i);
+                }
+                Task::none()
             }
             Message::CoverLoaded(key, cover) => {
                 let found = cover.image.is_some();
@@ -1901,7 +2037,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Drag => window::latest().and_then(window::drag),
+            Message::Drag => window::drag(),
             Message::PickSource(views::SourceChoice(id)) => {
                 if let Some(tab) = self.tab_mut() {
                     tab.series.set_source(id);
@@ -2028,7 +2164,11 @@ impl App {
                 };
                 checking.done += 1;
                 checking.found += found;
-                if let Ok(unread) = ctx.db.unread_counts() {
+                // Counted over every chapter, which takes milliseconds in a big library: only
+                // when there's something new. The refresh at the end counts once more.
+                if found > 0
+                    && let Ok(unread) = ctx.db.unread_counts()
+                {
                     self.unread = unread;
                 }
                 if checking.done < checking.total {
@@ -2056,7 +2196,7 @@ impl App {
                 if !full {
                     return Task::none();
                 }
-                window::latest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
+                window::set_mode(window::Mode::Windowed)
             }
             Message::Reader(_, reader::Msg::Drag) => self.update(Message::Drag),
             Message::Reader(id, msg) => {
@@ -2102,12 +2242,9 @@ impl App {
                             .map(move |m| Message::Reader(id, m)),
                     )
                 });
-                let mode = window::latest()
-                    .and_then(window::mode)
-                    .map(Message::WindowMode);
+                let mode = window::mode().map(Message::WindowMode);
                 Task::batch(tasks.chain([mode]).collect::<Vec<_>>())
             }
-            Message::WindowOpened(id) => window::scale_factor(id).map(Message::Scale),
             Message::Scale(scale) => {
                 self.scale = scale;
                 let tasks = self.tabs.iter_mut().filter_map(|tab| {
@@ -2819,6 +2956,31 @@ impl App {
         })
     }
 
+    /// [`App::look_up`], not reading, after `wait` if any: for a restored tab whose reader
+    /// opens from saved chapters, so its pages go first.
+    fn look_up_after(
+        &self,
+        ctx: &Ctx,
+        id: i64,
+        title: String,
+        wait: Option<std::time::Duration>,
+    ) -> Task<Message> {
+        let Some(wait) = wait else {
+            return self.look_up(ctx, id, false, title);
+        };
+        let entries = known_entries(ctx, &self.sources, id);
+        if entries.is_empty() {
+            return self.search_series(id, false, title);
+        }
+        let job = self.rt.spawn(async move {
+            tokio::time::sleep(wait).await;
+            known(&entries, &title).await
+        });
+        Task::perform(job, move |group| {
+            Message::Known(id, false, group.ok().flatten().map(Box::new))
+        })
+    }
+
     /// Loads the installed plugins again, after one was installed, updated or removed.
     fn reload_sources(&mut self, ctx: &Ctx) {
         let Some(page) = &self.sources_page else {
@@ -3180,6 +3342,27 @@ impl App {
         self.save_prefs();
     }
 
+    /// Where each series' chapters are kept between runs, for [`saved_chapters`].
+    fn chapters_dir(&self) -> Option<PathBuf> {
+        self.data_dir().map(|d| d.join("chapters"))
+    }
+
+    fn save_chapters(&self, series: i64, group: &TitleGroup) {
+        if let Some(dir) = self.chapters_dir() {
+            self.rt
+                .spawn(saved_chapters::save(dir, series, group.clone()));
+        }
+    }
+
+    /// Gives tab `i`'s reader the chapters out since the list it opened with.
+    fn take_more_chapters(&mut self, i: usize) {
+        let tab = &mut self.tabs[i];
+        let chapters = tab.series.chapters();
+        if let Some(reader) = &mut tab.reader {
+            reader.more_chapters(chapters);
+        }
+    }
+
     /// Opens the tabs saved last time. Only the shown one reads at once; the others open
     /// their reader when shown.
     fn restore_tabs(&mut self, ctx: &Ctx) -> Task<Message> {
@@ -3210,7 +3393,22 @@ impl App {
                 self.active = Some(self.tabs.len() - 1);
             }
             tasks.push(self.want_covers(vec![(title.clone(), Some(open.series))]));
-            tasks.push(self.look_up(ctx, open.series, false, title));
+            let mut wait = None;
+            if open.reading
+                && let Some(dir) = self.chapters_dir()
+                && saved_chapters::exists(&dir, open.series)
+            {
+                let series = open.series;
+                let job = self.rt.spawn(saved_chapters::load(dir, series));
+                tasks.push(Task::perform(job, move |group| match group {
+                    Ok(Some(group)) => Message::Remembered(series, Box::new(group)),
+                    _ => Message::Ignore,
+                }));
+                // The reader asks the same source for its pages, and sources take requests
+                // a few a second: going first, they come about 0.3 s sooner.
+                wait = Some(LOOK_UP_AFTER);
+            }
+            tasks.push(self.look_up_after(ctx, open.series, title, wait));
         }
         self.save_tabs();
         Task::batch(tasks)
@@ -3258,9 +3456,7 @@ impl App {
             if tab.reader.is_some() {
                 // Full screen however it was entered (F, the window's button, the window
                 // manager) is left first; the next Esc closes the reader.
-                return window::latest()
-                    .and_then(window::mode)
-                    .map(Message::ReaderEscape);
+                return window::mode().map(Message::ReaderEscape);
             }
         }
         if let Some(i) = self.active {
@@ -3502,13 +3698,16 @@ impl App {
         }
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, shell: &views::shell::Shell) -> AnyElement {
+        use gpui::prelude::FluentBuilder;
+        use gpui::{IntoElement, ParentElement, Styled, div};
+        use views::shell::{help, with_notes};
         let ctx = match &self.ctx {
             Ok(ctx) => ctx,
             Err(e) => return views::failed_to_start(e),
         };
         if let Some(w) = &self.welcome {
-            return views::with_notes(welcome::view(self, w), &self.notes);
+            return with_notes(welcome::view(self, w), &self.notes);
         }
         let reading = self.tab().and_then(|t| Some((t.id, t.reader.as_ref()?)));
         let opening = self
@@ -3517,9 +3716,13 @@ impl App {
         let screen = if let Some(tab) = opening {
             views::opening(self, tab)
         } else if let Some((id, reader)) = reading {
-            let view = reader.view().map(move |m| Message::Reader(id, m));
+            let view = reader.view(id);
             if theme::glass() {
-                iced::widget::container(view).style(theme::page).into()
+                theme::page()
+                    .on(div())
+                    .size_full()
+                    .child(view)
+                    .into_any_element()
             } else {
                 view
             }
@@ -3540,24 +3743,24 @@ impl App {
                     Screen::Downloads => views::downloads(self),
                     Screen::Discover => views::discover(self),
                     Screen::Sources => match &self.sources_page {
-                        Some(page) => views::scroll_page(page.view().map(Message::Sources)),
+                        Some(page) => views::common::scroll_page("page:sources", page.view()),
                         None => views::no_sources(),
                     },
                     Screen::Settings => views::settings(self, ctx),
                 }
             };
-            views::shell(self, main)
+            shell.frame(main)
         };
         // While tabs are open, the screen stays the column's second child with the strip
-        // hidden too: hiding the reader's bars hides the strip, and a reader that moved in
-        // the widget tree would lose its scroll position.
+        // hidden too, as it did under iced.
         let screen = if self.prefs.tabs && self.tabs.iter().any(Tab::reading) {
-            let strip = if self.tab_strip_shown() {
-                views::tab_strip(self)
-            } else {
-                iced::widget::space().into()
-            };
-            iced::widget::column![strip, screen].into()
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .when(self.tab_strip_shown(), |d| d.child(shell.strip()))
+                .child(div().flex_1().min_h_0().w_full().child(screen))
+                .into_any_element()
         } else {
             screen
         };
@@ -3568,12 +3771,8 @@ impl App {
             Some((picking, view)) => views::link_popup(screen, picking, view),
             None => screen,
         };
-        let screen = if self.help {
-            views::help(screen)
-        } else {
-            screen
-        };
-        views::with_notes(screen, &self.notes)
+        let screen = if self.help { help(screen) } else { screen };
+        with_notes(screen, &self.notes)
     }
 
     /// Tabs are on and open, and no reader wants the whole window.
@@ -3660,6 +3859,26 @@ fn not_found(title: &str, outcome: &SearchOutcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// gpui runs the quit hook as it shuts down, wherever `run` returns or not.
+    #[test]
+    fn quitting_removes_the_port_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gui.instance");
+        let listening = instance::Listening::fake(file.clone(), "token");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let text = Arc::new(gpui::NoopTextSystem::new());
+        let mut cx = gpui::HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+        cx.update(|cx| {
+            cx.on_app_quit(on_quit(None, Some(listening), rt.handle().clone()))
+                .detach()
+        });
+        assert!(file.exists());
+        cx.update(|cx| cx.shutdown());
+        assert!(!file.exists(), "the port file went with the app");
+    }
     use hon_core::model::MangaRef;
     use hon_core::model::test_ids::{alpha, beta};
     use hon_core::search::SourceSummary;
@@ -3850,15 +4069,156 @@ mod tests {
     fn press(key: Named) -> keyboard::Event {
         keyboard::Event::KeyPressed {
             key: Key::Named(key),
-            modified_key: Key::Named(key),
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
             modifiers: keyboard::Modifiers::default(),
-            text: None,
-            repeat: false,
         }
+    }
+
+    /// What a search found before every source answered shows while it goes on; what an
+    /// earlier search found doesn't.
+    #[test]
+    fn early_results_show_while_searching() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(dir.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let config = Config::load(&paths).unwrap();
+        let ctx = Rc::new(Ctx {
+            sources: Vec::new(),
+            db: Db::open(&paths.db_file).unwrap(),
+            config: config.clone(),
+            tracking: None,
+        });
+        let data = dir.path().to_path_buf();
+        let started = Started {
+            latest: Rc::new(RefCell::new(ctx.clone())),
+            ctx,
+            sources: Vec::new(),
+            sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
+            covers: Covers::new(data.join("covers")),
+            settings: settings::Store::new(&data),
+            local: Arc::new(LocalSource::new(config.local_roots())),
+            paths,
+            config,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut h = crate::snapshots::Harness::from(started, rt);
+        h.app.welcome = None;
+        let on = |title: &str, sources: &[&str]| {
+            let sources = (sources.iter())
+                .map(|s| {
+                    let manga = hon_core::model::MangaRef {
+                        source: SourceId::new(s, s),
+                        id: title.into(),
+                        title: title.into(),
+                        alt_titles: Vec::new(),
+                        url: String::new(),
+                    };
+                    SourceSummary::new(manga, Vec::new())
+                })
+                .collect();
+            Arc::new(SearchOutcome {
+                groups: vec![TitleGroup {
+                    keys: vec![title.to_lowercase()],
+                    title: title.into(),
+                    sources,
+                    unavailable: Vec::new(),
+                }],
+                failures: Vec::new(),
+            })
+        };
+        let found = |title: &str| on(title, &["a"]);
+        let shown = |h: &crate::snapshots::Harness| {
+            (h.app.outcome.as_ref()).map(|o| o.groups[0].title.clone())
+        };
+        h.app.searching = true;
+        h.app.generation = 2;
+        h.send(Message::SearchedSome(1, found("Before")));
+        assert_eq!(shown(&h), None);
+        h.send(Message::SearchedSome(2, found("Early")));
+        assert_eq!(shown(&h).as_deref(), Some("Early"));
+        assert!(h.app.searching, "still asking the slower sources");
+        h.send(Message::Searched(2, found("All")));
+        assert_eq!(shown(&h).as_deref(), Some("All"));
+        assert!(!h.app.searching);
+
+        // A result opened early takes in the sources that answer after.
+        h.app.searching = true;
+        h.app.generation = 3;
+        h.send(Message::SearchedSome(3, found("Early")));
+        h.send(Message::OpenResult(0));
+        let on_sources = |h: &crate::snapshots::Harness| {
+            let group = h.app.tab().and_then(|t| t.series.group.as_ref());
+            group.map_or(0, |g| g.sources.len())
+        };
+        assert_eq!(on_sources(&h), 1);
+        h.send(Message::Searched(3, on("Early", &["a", "b"])));
+        assert_eq!(on_sources(&h), 2);
+    }
+
+    /// A tab restored at start reads from the chapters saved last time, before the look-up
+    /// is back; a chapter the look-up finds then is one the reader can go on to.
+    #[test]
+    fn a_restored_tab_reads_from_saved_chapters() {
+        use hon_core::download::{Format, chapter_path, test_images, write_chapter};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(dir.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let downloads = &paths.default_download_dir;
+        for n in ["1", "2", "3"] {
+            let path = chapter_path(
+                downloads,
+                "Title",
+                ChapterNo::parse(n).unwrap(),
+                Format::Cbz,
+            );
+            write_chapter(&vec![test_images::png(); 2], Format::Cbz, &path).unwrap();
+        }
+        let series = downloads.join("Title");
+        let config = Config::load(&paths).unwrap();
+        let ctx = Rc::new(Ctx {
+            sources: Vec::new(),
+            db: Db::open(&paths.db_file).unwrap(),
+            config: config.clone(),
+            tracking: None,
+        });
+        let data = dir.path().to_path_buf();
+        let started = Started {
+            latest: Rc::new(RefCell::new(ctx.clone())),
+            ctx,
+            sources: Vec::new(),
+            sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
+            covers: Covers::new(data.join("covers")),
+            settings: settings::Store::new(&data),
+            local: Arc::new(LocalSource::new(config.local_roots())),
+            paths,
+            config,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut h = crate::snapshots::Harness::from(started, rt);
+        h.app.welcome = None;
+        h.send(Message::OpenLocal(series));
+        let id = h.app.tab().unwrap().series.series.id;
+        let saved = h.app.tab().unwrap().series.group.clone().unwrap();
+        // As restored: the chapters not known yet, and the reader to open once they are.
+        let tab = h.app.tab_mut().unwrap();
+        tab.series.group = None;
+        tab.resume = true;
+        h.send(Message::Remembered(id, Box::new(saved.clone())));
+        let count = |h: &crate::snapshots::Harness| h.app.reader().map(|r| r.chapter_count());
+        assert_eq!(count(&h), Some(3), "read from what was saved");
+
+        // The look-up, back later, has a chapter 4.
+        let mut found = saved.clone();
+        let last = found.sources[0].chapters.last().unwrap().clone();
+        found.sources[0].chapters.push(ChapterRef {
+            id: "4".into(),
+            number: ChapterNo::parse("4").unwrap(),
+            ..last
+        });
+        h.send(Message::Known(id, false, Some(Box::new(found))));
+        assert_eq!(count(&h), Some(4));
+        // A saved list coming in after the look-up changes nothing.
+        h.send(Message::Remembered(id, Box::new(saved)));
+        assert_eq!(count(&h), Some(4));
     }
 
     /// Showing a reading tab again keeps the chapter and the spot in it, though the strip it
