@@ -6,6 +6,7 @@ pub mod gate;
 mod preview;
 mod view;
 
+#[allow(unused_imports, reason = "phase B draws the screens that use these")]
 pub use preview::preview;
 pub use view::view;
 

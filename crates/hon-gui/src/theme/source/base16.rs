@@ -4,8 +4,8 @@
 
 use std::path::Path;
 
+use crate::theme::color::Color;
 use anyhow::{Context, anyhow};
-use iced::Color;
 
 use super::read;
 use crate::theme::{Base, hex};

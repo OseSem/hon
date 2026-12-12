@@ -228,6 +228,8 @@ impl Runtime {
         host.http
             .configure(&manifest)
             .map_err(|e| anyhow!("{chunk_name}: {e:#}"))?;
+        // Loading leaves garbage behind (the chunk's source, building the host modules).
+        let _ = lua.gc_collect();
         Ok(Runtime {
             lua,
             plugin,
@@ -266,6 +268,12 @@ impl Runtime {
             Ok(r) => Ok(r?),
             Err(_) => bail!("`{func}` exceeded its time limit"),
         }
+    }
+
+    /// Runs a full collection, so what earlier calls dropped (parsed documents among it, whose
+    /// trees live outside the Lua heap) is freed now. Under a millisecond on a plugin's heap.
+    pub fn collect_garbage(&self) {
+        let _ = self.lua.gc_collect();
     }
 
     /// The modules `require` has loaded so far, in order.

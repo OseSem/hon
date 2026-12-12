@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use futures::future::join_all;
+use futures::FutureExt;
+use futures::future::{BoxFuture, join_all};
+use futures::stream::{FuturesUnordered, StreamExt};
 
 use crate::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
 use crate::sources::Source;
@@ -79,62 +81,120 @@ fn describe(e: &anyhow::Error) -> String {
 }
 
 pub async fn search_all(sources: &[Arc<dyn Source>], query: &str) -> SearchOutcome {
+    search_progress(sources, query, |_| {}).await
+}
+
+/// A search or a chapter list come in.
+enum Answer {
+    Search(usize, anyhow::Result<Vec<MangaRef>>),
+    Chapters(MangaRef, anyhow::Result<Vec<ChapterRef>>),
+}
+
+/// [`search_all`], showing `seen` what's found so far whenever more comes in, so what the
+/// fast sources find doesn't wait for the slowest. A title's chapters are fetched as soon
+/// as it's among the top titles, while other sources may still be searching; one pushed
+/// out of the top by later answers may have had them fetched for nothing. The outcome at
+/// the end is [`search_all`]'s.
+pub async fn search_progress(
+    sources: &[Arc<dyn Source>],
+    query: &str,
+    mut seen: impl FnMut(SearchOutcome),
+) -> SearchOutcome {
+    let mut pending: FuturesUnordered<BoxFuture<'_, Answer>> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, s)| async move { Answer::Search(i, timed(s.search(query)).await) }.boxed())
+        .collect();
+    let mut searched: Vec<Option<anyhow::Result<Vec<MangaRef>>>> =
+        sources.iter().map(|_| None).collect();
+    let mut chapters = HashMap::new();
+    let mut asked = BTreeSet::new();
+    let mut grouped = Vec::new();
+    while let Some(answer) = pending.next().await {
+        match answer {
+            Answer::Search(i, res) => searched[i] = Some(res),
+            Answer::Chapters(m, res) => {
+                chapters.insert(key(&m), res);
+            }
+        }
+        // In source order, as `group` wants them, however they came in.
+        let results = searched.iter().flatten().flat_map(|r| r.iter().flatten());
+        grouped = group(results.cloned().collect());
+        rank(&mut grouped, query);
+        grouped.truncate(MAX_GROUPS);
+        for m in grouped.iter().flat_map(|c| &c.members) {
+            let Some(src) = sources.iter().find(|s| s.id() == m.source) else {
+                continue;
+            };
+            if asked.insert(key(m)) {
+                let m = m.clone();
+                pending.push(
+                    async move {
+                        let res = timed(src.chapters(&m)).await;
+                        Answer::Chapters(m, res)
+                    }
+                    .boxed(),
+                );
+            }
+        }
+        let done = searched.iter().all(Option::is_some)
+            && (grouped.iter().flat_map(|c| &c.members)).all(|m| chapters.contains_key(&key(m)));
+        if done {
+            break;
+        }
+        let outcome = gather(sources, &searched, &grouped, &chapters);
+        if !outcome.groups.is_empty() {
+            seen(outcome);
+        }
+    }
+    gather(sources, &searched, &grouped, &chapters)
+}
+
+fn key(m: &MangaRef) -> (SourceId, String) {
+    (m.source.clone(), m.id.clone())
+}
+
+/// The outcome of the searches and chapter lists in so far: the groups with at least
+/// one source's chapters in.
+fn gather(
+    sources: &[Arc<dyn Source>],
+    searched: &[Option<anyhow::Result<Vec<MangaRef>>>],
+    grouped: &[Candidate],
+    chapters: &HashMap<(SourceId, String), anyhow::Result<Vec<ChapterRef>>>,
+) -> SearchOutcome {
     let mut failures = Vec::new();
     let mut failed_search = Vec::new();
-    let mut results = Vec::new();
-    let searches = join_all(
-        sources
-            .iter()
-            .map(|s| async move { (s.id(), timed(s.search(query)).await) }),
-    )
-    .await;
-    for (id, res) in searches {
-        match res {
-            Ok(found) => results.extend(found),
-            Err(e) => {
-                failed_search.push(id.clone());
-                failures.push((id, describe(&e)));
-            }
+    for (src, res) in sources.iter().zip(searched) {
+        if let Some(Err(e)) = res {
+            failed_search.push(src.id());
+            failures.push((src.id(), describe(e)));
         }
     }
-
-    let mut grouped = group(results);
-    rank(&mut grouped, query);
-    grouped.truncate(MAX_GROUPS);
-
-    let fetches = grouped.iter().enumerate().flat_map(|(gi, candidate)| {
-        candidate.members.iter().filter_map(move |m| {
-            let src = sources.iter().find(|s| s.id() == m.source)?;
-            Some(async move { (gi, m, timed(src.chapters(m)).await) })
-        })
-    });
-    let mut summaries: Vec<Vec<SourceSummary>> = vec![Vec::new(); grouped.len()];
-    let mut unavailable: Vec<Vec<SourceId>> = vec![failed_search; grouped.len()];
-    for (gi, manga, res) in join_all(fetches).await {
-        match res {
-            Ok(chapters) => summaries[gi].push(SourceSummary::new(manga.clone(), chapters)),
-            Err(e) => {
-                unavailable[gi].push(manga.source.clone());
-                failures.push((manga.source.clone(), describe(&e)));
+    let mut groups = Vec::new();
+    for candidate in grouped {
+        let mut summaries = Vec::new();
+        let mut unavailable = failed_search.clone();
+        for m in &candidate.members {
+            match chapters.get(&key(m)) {
+                Some(Ok(list)) => summaries.push(SourceSummary::new(m.clone(), list.clone())),
+                Some(Err(e)) => {
+                    unavailable.push(m.source.clone());
+                    failures.push((m.source.clone(), describe(e)));
+                }
+                None => {}
             }
         }
+        if summaries.is_empty() {
+            continue;
+        }
+        summaries.sort_by_key(|s| Reverse(s.latest));
+        groups.push(TitleGroup {
+            keys: candidate.keys.clone(),
+            title: candidate.title.clone(),
+            sources: summaries,
+            unavailable,
+        });
     }
-
-    let groups = grouped
-        .into_iter()
-        .zip(summaries)
-        .zip(unavailable)
-        .filter(|((_, sources), _)| !sources.is_empty())
-        .map(|((candidate, mut sources), unavailable)| {
-            sources.sort_by_key(|s| Reverse(s.latest));
-            TitleGroup {
-                keys: candidate.keys,
-                title: candidate.title,
-                sources,
-                unavailable,
-            }
-        })
-        .collect();
     SearchOutcome { groups, failures }
 }
 
@@ -646,6 +706,84 @@ mod tests {
             shown(search_all(&sources, "alpha 12").await)[..3],
             ["Alpha 12", "Alpha 0", "Beta 0"],
             "an exact match still leads"
+        );
+    }
+
+    /// A source that answers a search only once let go.
+    struct Held(Fake, Arc<tokio::sync::Notify>);
+
+    #[async_trait::async_trait]
+    impl Source for Held {
+        fn id(&self) -> SourceId {
+            self.0.id()
+        }
+
+        async fn search(&self, query: &str) -> anyhow::Result<Vec<MangaRef>> {
+            self.1.notified().await;
+            self.0.search(query).await
+        }
+
+        async fn chapters(&self, manga: &MangaRef) -> anyhow::Result<Vec<ChapterRef>> {
+            self.0.chapters(manga).await
+        }
+
+        async fn pages(&self, _chapter: &ChapterRef) -> anyhow::Result<Vec<PageRef>> {
+            unimplemented!()
+        }
+
+        async fn fetch_page(&self, _page: &PageRef) -> anyhow::Result<Vec<u8>> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_sources_show_before_slow_ones_answer() {
+        let fast = || Fake {
+            id: alpha(),
+            search: Ok(vec![manga(alpha(), "md", "Solo Leveling", &[])]),
+            chapters: vec!["1", "2"],
+        };
+        let slow = || Fake {
+            id: beta(),
+            search: Ok(vec![
+                manga(beta(), "x", "Other", &[]),
+                manga(beta(), "mk", "Solo Leveling", &[]),
+            ]),
+            chapters: vec!["1", "50"],
+        };
+        let go = Arc::new(tokio::sync::Notify::new());
+        let sources: Vec<Arc<dyn Source>> =
+            vec![Arc::new(fast()), Arc::new(Held(slow(), go.clone()))];
+        let mut shown = Vec::new();
+        let search = search_progress(&sources, "solo leveling", |o| {
+            shown.push(o);
+            go.notify_one();
+        });
+        let out = tokio::time::timeout(Duration::from_secs(5), search)
+            .await
+            .expect("the slow source is let go once the fast one shows");
+        let first = &shown[0];
+        assert_eq!(first.groups.len(), 1);
+        assert_eq!(first.groups[0].sources.len(), 1);
+        assert_eq!(first.groups[0].best_source(), alpha());
+
+        let unheld: Vec<Arc<dyn Source>> = vec![Arc::new(fast()), Arc::new(slow())];
+        let all = search_all(&unheld, "solo leveling").await;
+        let titles = |o: &SearchOutcome| -> Vec<(String, Vec<SourceId>)> {
+            (o.groups.iter())
+                .map(|g| {
+                    let on = g.sources.iter().map(|s| s.manga.source.clone()).collect();
+                    (g.title.clone(), on)
+                })
+                .collect()
+        };
+        assert_eq!(titles(&out), titles(&all), "the end is search_all's");
+        assert_eq!(
+            titles(&out),
+            [
+                ("Solo Leveling".to_string(), vec![beta(), alpha()]),
+                ("Other".to_string(), vec![beta()]),
+            ]
         );
     }
 

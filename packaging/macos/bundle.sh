@@ -7,7 +7,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 dest=${1:-"$HOME/Applications"}
 
-cargo build --manifest-path "$root/Cargo.toml" -p hon-gui --release
+# gpui compiles its Metal shaders at build time. Xcode 26 and later ship the compiler as a
+# separate download; without it, build with the shaders compiled when hon-gui starts.
+if xcrun --sdk macosx metal --version >/dev/null 2>&1; then
+    cargo build --manifest-path "$root/Cargo.toml" -p hon-gui --release
+else
+    echo "bundle.sh: no Metal shader compiler (xcrun metal fails), so hon-gui will compile its" >&2
+    echo "  shaders each time it starts. Install it with: xcodebuild -downloadComponent MetalToolchain" >&2
+    cargo build --manifest-path "$root/Cargo.toml" -p hon-gui --release --features runtime-shaders
+fi
 "$here/app.sh" "$root/target/release/hon-gui" "$root/target/release"
 
 mkdir -p "$dest"

@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::theme::color::Color;
 use anyhow::{Context, anyhow};
-use iced::Color;
 
 use super::{Places, read};
 use crate::theme::Base;

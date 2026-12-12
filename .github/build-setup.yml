@@ -19,3 +19,10 @@
     fi
     pip3 install --user --break-system-packages cargo-zigbuild==0.24.1 ziglang==0.17.1
     echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+# hon-gui's Linux builds (the gnu targets) link gpui against the desktop's libraries.
+- name: Install gpui's Linux libraries
+  if: runner.os == 'Linux' && contains(join(matrix.targets, ','), 'linux-gnu')
+  shell: bash
+  run: |
+    sudo apt-get update
+    sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1

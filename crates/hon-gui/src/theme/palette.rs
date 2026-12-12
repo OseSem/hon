@@ -1,6 +1,6 @@
 //! The colors hon draws with, and how a theme's few colors become all of them.
 
-use iced::{Color, color};
+use super::color::{Color, color};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {

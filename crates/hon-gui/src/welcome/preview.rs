@@ -1,11 +1,12 @@
 //! A small hon, drawn with the real styles, so a look can be judged before it's kept. It
 //! reads the palette in use, like the rest of the app, so it changes as soon as a look does.
 
-use iced::widget::{Column, button, column, container, row, space, text, toggler};
-use iced::{Alignment, Color, Element, Length};
+use gpui::{AnyElement, Div, IntoElement, ParentElement, Styled, div, px};
 
-use crate::Message;
-use crate::theme::{self, colors, icon};
+use crate::theme::{self, Color, alpha, colors, icon};
+use crate::ui;
+use crate::views::common::{column, row};
+use crate::{Message, send, send_with};
 
 /// Made-up covers: each hue stands for a series' cover color.
 const COVERS: [(Color, &str, u32); 4] = [
@@ -15,9 +16,9 @@ const COVERS: [(Color, &str, u32); 4] = [
     (Color::from_rgb(0.6, 0.35, 0.8), "Night Market", 5),
 ];
 
-pub fn preview<'a>() -> Element<'a, Message> {
+pub fn preview() -> AnyElement {
     let c = colors();
-    let mut nav = Column::new().spacing(2);
+    let mut nav = column(2.);
     for (i, (glyph, name)) in [
         (icon::HOME, "Home"),
         (icon::LIBRARY, "Library"),
@@ -27,143 +28,134 @@ pub fn preview<'a>() -> Element<'a, Message> {
     .enumerate()
     {
         let on = i == 1;
-        nav = nav.push(
-            button(
-                row![
-                    icon(glyph, 13.0).color(if on { c.accent } else { c.muted }),
-                    text(name).font(theme::SEMI).size(12),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+        nav = nav.child(
+            ui::button(
+                ("preview-nav", i),
+                theme::nav(on),
+                Some(send(Message::Ignore)),
             )
-            .on_press(Message::Ignore)
-            .padding([6, 9])
-            .width(Length::Fill)
-            .style(theme::nav(on)),
+            .w_full()
+            .px(px(9.))
+            .py(px(6.))
+            .gap(px(8.))
+            .child(ui::icon(glyph, 13.).text_color(if on { c.accent } else { c.muted }))
+            .child(ui::text(name, 12., theme::SEMI)),
         );
     }
-    let sidebar = container(column![text("hon").font(theme::BLACK).size(18), nav,].spacing(14))
-        .padding([14, 10])
-        .width(132)
-        .height(Length::Fill)
-        .style(|_: &iced::Theme| container::Style {
-            background: Some(colors().deep.into()),
-            border: iced::Border {
-                radius: iced::border::Radius::new(0).top_left(13).bottom_left(13),
-                ..iced::Border::default()
-            },
-            ..container::Style::default()
-        });
+    let sidebar = column(14.)
+        .w(px(132.))
+        .h_full()
+        .flex_none()
+        .px(px(10.))
+        .py(px(14.))
+        .rounded_l(px(13.))
+        .bg(c.deep)
+        .child(ui::text("hon", 18., theme::BLACK))
+        .child(nav);
 
-    let search = container(
-        row![
-            icon(icon::SEARCH, 12.0).color(c.muted),
-            text("Search your sources").size(12).color(c.faint),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .padding([7, 14])
-    .width(220)
-    .style(|_: &iced::Theme| {
-        let c = colors();
-        container::Style {
-            background: Some(theme::alpha(c.text, 0.08).into()),
-            border: iced::Border {
-                radius: 100.0.into(),
-                ..iced::Border::default()
-            },
-            ..container::Style::default()
-        }
-    });
+    let search = row(8.)
+        .w(px(220.))
+        .px(px(14.))
+        .py(px(7.))
+        .rounded(px(100.))
+        .bg(alpha(c.text, 0.08))
+        .child(ui::icon(icon::SEARCH, 12.).text_color(c.muted))
+        .child(ui::text("Search your sources", 12., theme::BODY).text_color(c.faint));
 
-    let mut shelf = iced::widget::Row::new().spacing(12);
+    let mut shelf = div().flex().flex_row().w_full().gap(px(12.));
     for (hue, title, read) in COVERS {
         let tone = theme::vivid(Some(hue));
-        shelf = shelf.push(
-            column![
-                container(space())
-                    .width(Length::Fill)
-                    .height(84)
-                    .style(theme::rounded_wash(Some(hue), 8.0)),
-                text(title).font(theme::SEMI).size(12),
-                meter(read, 12, tone),
-            ]
-            .spacing(7)
-            .width(Length::Fill),
+        shelf = shelf.child(
+            column(7.)
+                .flex_1()
+                .min_w_0()
+                .child(
+                    theme::rounded_wash(Some(hue), 8.)
+                        .on(div())
+                        .w_full()
+                        .h(px(84.)),
+                )
+                .child(ui::text(title, 12., theme::SEMI).whitespace_nowrap())
+                .child(meter(read, 12, tone)),
         );
     }
 
-    let actions = row![
-        button(
-            row![
-                icon(icon::PLAY, 12.0),
-                text("Continue").font(theme::BOLD).size(12)
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center)
+    let actions = row(10.)
+        .w_full()
+        .child(
+            ui::button(
+                "preview-continue",
+                theme::primary,
+                Some(send(Message::Ignore)),
+            )
+            .px(px(16.))
+            .py(px(8.))
+            .gap(px(7.))
+            .child(ui::icon(icon::PLAY, 12.))
+            .child(ui::text("Continue", 12., theme::BOLD)),
         )
-        .on_press(Message::Ignore)
-        .padding([8, 16])
-        .style(theme::primary),
-        button(text("Chapters").font(theme::BOLD).size(12))
-            .on_press(Message::Ignore)
-            .padding([8, 16])
-            .style(theme::secondary),
-        space().width(Length::Fill),
-        text("Unread only").size(12).color(c.muted),
-        toggler(true)
-            .on_toggle(|_| Message::Ignore)
-            .size(18)
-            .style(theme::switch),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
+        .child(
+            ui::button(
+                "preview-chapters",
+                theme::secondary,
+                Some(send(Message::Ignore)),
+            )
+            .px(px(16.))
+            .py(px(8.))
+            .child(ui::text("Chapters", 12., theme::BOLD)),
+        )
+        .child(div().flex_1())
+        .child(ui::text("Unread only", 12., theme::BODY).text_color(c.muted))
+        .child(ui::toggle(
+            "preview-unread",
+            true,
+            18.,
+            Some(send_with(|_| Message::Ignore)),
+        ));
 
-    let main = container(
-        column![
-            search,
-            text("Keep reading").font(theme::HEAVY).size(18),
-            shelf,
-            actions
-        ]
-        .spacing(14),
-    )
-    .padding([16, 20])
-    .width(Length::Fill)
-    .height(Length::Fill);
+    let main = column(14.)
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .px(px(20.))
+        .py(px(16.))
+        .child(search)
+        .child(ui::text("Keep reading", 18., theme::HEAVY))
+        .child(shelf)
+        .child(actions);
 
-    container(row![sidebar, main])
-        .padding(1)
-        .height(300)
-        .width(Length::Fill)
-        .clip(true)
-        .style(|_: &iced::Theme| {
-            let c = colors();
-            container::Style {
-                background: Some(c.bg.into()),
-                border: iced::Border {
-                    color: c.line,
-                    width: 1.0,
-                    radius: 14.0.into(),
-                },
-                ..container::Style::default()
-            }
-        })
-        .into()
+    // iced drew the outline over a 1-point padding; gpui's border takes that room itself.
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .h(px(300.))
+        .flex_none()
+        .overflow_hidden()
+        .rounded(px(14.))
+        .border_1()
+        .border_color(c.line)
+        .bg(c.bg)
+        .child(sidebar)
+        .child(main)
+        .into_any_element()
 }
 
-fn meter<'a>(done: u32, total: u32, color: Color) -> Element<'a, Message> {
-    let portion = |n: u32| Length::FillPortion(n as u16);
-    row![
-        container(space())
-            .width(portion(done))
-            .height(3)
-            .style(theme::fill(color, 1.5)),
-        container(space())
-            .width(portion(total - done))
-            .height(3)
-            .style(theme::fill(theme::alpha(colors().text, 0.14), 1.5)),
-    ]
-    .into()
+/// How far a made-up series is read: the read part in its color, the rest faint.
+fn meter(done: u32, total: u32, color: Color) -> Div {
+    let bar = |share: u32, c: Color| {
+        div()
+            .h(px(3.))
+            .rounded(px(1.5))
+            .bg(c)
+            .flex_grow(share as f32)
+            .flex_shrink(1.)
+            .flex_basis(px(0.))
+    };
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .child(bar(done, color))
+        .child(bar(total - done, alpha(colors().text, 0.14)))
 }

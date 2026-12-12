@@ -5,11 +5,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::task::Task;
 use hon::commands::track::check_token;
 use hon_core::track::Match;
 use hon_core::track::anilist::{AUTHORIZE_URL, ENDPOINT};
 use hon_core::track::login::{self, Login};
-use iced::Task;
 use tokio::runtime::Handle;
 
 pub const TOKEN_INPUT: &str = "anilist-token";
@@ -46,7 +46,7 @@ pub struct Picking {
     /// `None` while AniList is searched.
     pub matches: Option<Result<Vec<Match>, String>>,
     /// The matches' posters by entry id, as they come in.
-    pub posters: HashMap<i64, iced::widget::image::Handle>,
+    pub posters: HashMap<i64, crate::ui::Picture>,
     /// The match ← and → move to, and Enter picks.
     pub selected: usize,
 }
@@ -94,10 +94,7 @@ impl Page {
                 self.error = None;
                 self.notice = None;
                 let _ = open::that_detached(AUTHORIZE_URL);
-                return (
-                    iced::widget::operation::focus(TOKEN_INPUT),
-                    Outcome::Nothing,
-                );
+                return (crate::task::widget::focus(TOKEN_INPUT), Outcome::Nothing);
             }
             Msg::OpenPage => {
                 let _ = open::that_detached(AUTHORIZE_URL);

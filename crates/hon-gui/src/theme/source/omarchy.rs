@@ -97,7 +97,7 @@ pub fn parse(text: &str) -> anyhow::Result<Base> {
 }
 
 /// Whether `c` is clearly a color near `hue` (in degrees), not a grey.
-fn looks_like(c: iced::Color, hue: f32) -> bool {
+fn looks_like(c: crate::theme::color::Color, hue: f32) -> bool {
     let (h, s, l) = palette::hsl(c);
     let off = (h - hue).abs().min(360.0 - (h - hue).abs());
     s > 0.3 && (0.15..0.85).contains(&l) && off < 45.0

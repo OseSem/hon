@@ -5,9 +5,9 @@ use std::path::Path;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
+use crate::theme::color::Color;
 use futures::channel::mpsc;
 use futures::stream::{Stream, StreamExt};
-use iced::Color;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use super::source::{Loaded, Places, Source, Watch};

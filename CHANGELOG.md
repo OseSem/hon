@@ -4,6 +4,12 @@
 
 ### hon-gui
 
+- hon-gui is now drawn with gpui, the toolkit Zed is built on, instead of iced. Scrolling
+  a strip holds 120 fps on a 120 Hz display where iced dropped frames, and reading takes
+  less memory. Building it from source needs the latest stable Rust, and on macOS Xcode's
+  Metal shader compiler.
+- Long lists (chapters, library, updates, history, downloads) only draw the rows on screen,
+  and each has a scrollbar you can drag.
 - hon-gui uses far less memory. On a Retina Mac with 110 series in the library, Home went
   from 318 MB to 125 MB, the library from 466 MB to 113 MB, and reading a strip of large
   pages from 535 MB to 248 MB.

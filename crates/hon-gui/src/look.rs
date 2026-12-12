@@ -90,8 +90,8 @@ pub fn render(bytes: &[u8], max_width: u32, look: Look) -> anyhow::Result<RgbaIm
     Ok(rgba)
 }
 
-/// Scales a page down to `width` pixels wide, keeping its shape.
-fn shrink(img: DynamicImage, width: u32) -> anyhow::Result<DynamicImage> {
+/// Scales a page or a cover down to `width` pixels wide, keeping its shape.
+pub(crate) fn shrink(img: DynamicImage, width: u32) -> anyhow::Result<DynamicImage> {
     // Grey, colour, or colour with alpha, 8 bits each: what pages are, and what's resized.
     let img = match img {
         DynamicImage::ImageLuma8(_) | DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => {
