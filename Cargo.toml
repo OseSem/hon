@@ -31,7 +31,7 @@ futures = "0.3.34"
 html5ever = "0.40.1"
 image = "0.25.10"
 jiff = "1.0.3"
-lopdf = "0.47.0"
+lopdf = "0.48.0"
 minisign-verify = "0.3.0"
 notify = "8.2.2"
 mlua = { version = "0.12.3", features = ["luau", "async", "send", "serialize"] }
