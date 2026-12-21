@@ -6,6 +6,7 @@ pub mod download;
 pub mod epub;
 pub mod local;
 pub mod model;
+pub mod novels;
 pub mod plugins;
 pub mod search;
 pub mod sources;
