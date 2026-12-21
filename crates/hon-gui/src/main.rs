@@ -50,7 +50,7 @@ use hon_core::db::{
 };
 use hon_core::download::{delete_chapter, downloaded, existing_download};
 use hon_core::local::{LocalSeries, LocalSource};
-use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
+use hon_core::model::{ChapterNo, ChapterRef, Kind, MangaRef, SourceId, normalize_title};
 use hon_core::plugins::store::Store;
 use hon_core::search::{
     SearchOutcome, SourceSummary, TitleGroup, known, search_all, search_progress,
@@ -391,9 +391,10 @@ fn start() -> anyhow::Result<Started> {
     })
 }
 
-/// The installed plugins. Must run inside the tokio runtime.
+/// The installed manga plugins. Must run inside the tokio runtime.
 fn installed_sources(db: &Db, plugins_dir: &Path) -> anyhow::Result<Vec<Arc<dyn Source>>> {
-    Store::new(db, plugins_dir).load_installed()
+    let installed = Store::new(db, plugins_dir).load_installed()?;
+    Ok(hon_core::sources::of_kind(installed, Kind::Manga))
 }
 
 /// As in the terminal app: a panic ends hon, since Luau errors unwind through Rust frames

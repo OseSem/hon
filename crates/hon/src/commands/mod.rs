@@ -14,11 +14,11 @@ use crate::viewer::{is_hon_gui, open_chapter, open_in_hon_gui, opencomic};
 use hon_core::db::{Db, Progress, Series, resume_chapter};
 use hon_core::download::Format;
 use hon_core::download::{chapter_of, chapter_path, existing_download, fetch_pages, write_chapter};
-use hon_core::model::{ChapterNo, ChapterRef, SourceId};
+use hon_core::model::{ChapterNo, ChapterRef, Kind, SourceId};
 use hon_core::search::{
     SearchOutcome, SourceSummary, TitleGroup, missing_elsewhere, resolve, search_all,
 };
-use hon_core::sources::Source;
+use hon_core::sources::{Source, of_kind};
 
 pub mod plugins;
 pub mod track;
@@ -36,9 +36,10 @@ pub struct Ctx {
     pub tracking: Option<track::Tracking>,
 }
 
-/// The installed sources, plus the Local source when a library folder or the download
+/// The installed manga sources, plus the Local source when a library folder or the download
 /// folder exists, so hon without plugins still reads what's on disk.
-pub fn with_local(mut sources: Vec<Arc<dyn Source>>, config: &Config) -> Vec<Arc<dyn Source>> {
+pub fn with_local(sources: Vec<Arc<dyn Source>>, config: &Config) -> Vec<Arc<dyn Source>> {
+    let mut sources = of_kind(sources, Kind::Manga);
     let roots = config.local_roots();
     if roots.iter().any(|r| r.is_dir()) {
         sources.push(Arc::new(hon_core::local::LocalSource::new(roots)));

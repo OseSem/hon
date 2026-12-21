@@ -149,7 +149,7 @@ pub enum SourceCommand {
     },
 }
 
-/// Which plugin function `hon source test` runs: exactly one of the three.
+/// Which plugin function `hon source test` runs: exactly one of the four.
 #[derive(Args)]
 #[group(required = true, multiple = false)]
 pub struct TestCall {
@@ -162,6 +162,9 @@ pub struct TestCall {
     /// Run `pages` for this chapter id
     #[arg(long, value_name = "CHAPTER-ID")]
     pub pages: Option<String>,
+    /// Run `text` for this chapter id and print the text as hon reads it
+    #[arg(long, value_name = "CHAPTER-ID")]
+    pub text: Option<String>,
 }
 
 /// Inclusive chapter ranges; `None` as the end means open-ended.

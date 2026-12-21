@@ -392,7 +392,7 @@ fn source_list_statuses() {
     repo.lib("util", UTIL)
         .source("alpha", &plugin("alpha", base), json!({}))
         .source("beta", &plugin("beta", base), json!({ "version": 3 }))
-        .source("gamma", &plugin("gamma", base), json!({ "api": 2 }))
+        .source("gamma", &plugin("gamma", base), json!({ "api": 3 }))
         .source("delta", &plugin("delta", base), json!({ "lang": "ja" }))
         .source("epsilon", &plugin("epsilon", base), json!({ "nsfw": true }));
     repo.publish();
@@ -523,6 +523,50 @@ async fn source_test_runs_file_without_installing() {
 }
 
 #[test]
+fn a_novel_plugin_can_be_tried_indexed_and_installed() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = Repo::new();
+    let novel = r#"return {
+        id = "novel", name = "Novel", lang = "en", api = 2, kind = "novel",
+        search = function() return {} end,
+        chapters = function()
+            return { { id = "a", volume = 1, title = "Prologue" }, { id = "b", volume = 1, number = 1 } }
+        end,
+        text = function(chapter)
+            return "<h1>" .. chapter.id .. "</h1><p>One<br>two</p><hr>"
+                .. "<img src='//x.test/1.png' alt='Map'>"
+        end,
+    }"#;
+    repo.write("sources/novel.lua", novel.as_bytes());
+    let file = repo.dir.path().join("sources/novel.lua");
+    let test = |call: &str| {
+        ok(
+            home.path(),
+            &["source", "test", file.to_str().unwrap(), call, "a"],
+        )
+    };
+    assert_eq!(test("--chapters"), "1:0  a  Prologue\n1:1  b\n");
+    assert_eq!(
+        test("--text"),
+        "# a\n\nOne\ntwo\n\n---\n\n![Map](https://x.test/1.png)\n\n"
+    );
+
+    ok(home.path(), &["source", "index", repo.path()]);
+    let index = std::fs::read(repo.dir.path().join("index.json")).unwrap();
+    let index: Value = serde_json::from_slice(&index).unwrap();
+    assert_eq!(index["sources"][0]["kind"], "novel");
+    repo.sign();
+    ok(home.path(), &["repo", "add", repo.path()]);
+    ok(home.path(), &["source", "install", "novel"]);
+    let out = hon_in(home.path(), &["search", "x"]);
+    assert!(
+        stderr(&out).contains("No sources installed"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn source_index_writes_hashes() {
     let home = tempfile::tempdir().unwrap();
     let repo = Repo::new();
@@ -564,7 +608,7 @@ fn source_index_writes_hashes() {
         index,
         json!({
             "name": name,
-            "api": 1,
+            "api": 2,
             "sources": [
                 {
                     "id": "alpha", "name": "ALPHA", "version": 1, "lang": "en", "nsfw": false,

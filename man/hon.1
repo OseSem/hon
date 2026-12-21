@@ -160,7 +160,7 @@ Remove an installed source
 <\fIID\fR>
 The installed source\*(Aqs id
 .SS "hon source test"
-\fBhon source test\fR [\fB\-\-lib\-dir\fR] <\fB\-\-search\fR|\fB\-\-chapters\fR|\fB\-\-pages\fR> <\fIFILE.LUA\fR> 
+\fBhon source test\fR [\fB\-\-lib\-dir\fR] <\fB\-\-search\fR|\fB\-\-chapters\fR|\fB\-\-pages\fR|\fB\-\-text\fR> <\fIFILE.LUA\fR> 
 .PP
 Run one function of a plugin file without installing it
 .TP
@@ -175,6 +175,9 @@ Run `chapters` for this manga id
 .TP
 \fB\-\-pages\fR \fI<CHAPTER\-ID>\fR
 Run `pages` for this chapter id
+.TP
+\fB\-\-text\fR \fI<CHAPTER\-ID>\fR
+Run `text` for this chapter id and print the text as hon reads it
 .TP
 <\fIFILE.LUA\fR>
 The plugin file

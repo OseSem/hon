@@ -885,7 +885,7 @@ mod tests {
         }
         assert_eq!(shown.len(), 1, "{shown:?}");
         assert!(
-            shown[0].starts_with("PagesListed(ChapterNo(2.0)"),
+            shown[0].starts_with("PagesListed(ChapterNo") && shown[0].contains("number: 2.0 }"),
             "{shown:?}"
         );
     }

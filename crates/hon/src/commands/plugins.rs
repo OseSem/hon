@@ -17,6 +17,7 @@ use hon_core::plugins::runtime::{API_VERSION, LibSource, display_text, sha256_he
 use hon_core::plugins::source::{LoadOpts, PluginSource};
 use hon_core::plugins::store::{SourceRow, Store};
 use hon_core::sources::Source;
+use hon_core::text::Block;
 
 pub async fn repo(paths: &Paths, command: RepoCommand, out: &mut impl Write) -> anyhow::Result<()> {
     let db = Db::open(&paths.db_file)?;
@@ -210,18 +211,33 @@ async fn test(
             }
         }
     } else if let Some(id) = &call.pages {
-        let chapter = ChapterRef {
-            source: source.id(),
-            id: id.clone(),
-            number: ChapterNo::parse("0").expect("0 is a chapter number"),
-            title: None,
-            published: None,
-        };
-        for page in source.pages(&chapter).await? {
+        for page in source.pages(&chapter(&source, id)).await? {
             writeln!(out, "{}", page.url)?;
+        }
+    } else if let Some(id) = &call.text {
+        for block in source.text(&chapter(&source, id)).await?.blocks {
+            match &block {
+                Block::Heading { level, .. } => {
+                    writeln!(out, "{} {}\n", "#".repeat((*level).into()), block.text())?;
+                }
+                Block::Paragraph { .. } => writeln!(out, "{}\n", block.text())?,
+                Block::Image { page, alt } => writeln!(out, "![{alt}]({})\n", page.url)?,
+                Block::Rule => writeln!(out, "---\n")?,
+            }
         }
     }
     Ok(())
+}
+
+/// The chapter with the id `id`, for a call that has nothing else to go by.
+fn chapter(source: &PluginSource, id: &str) -> ChapterRef {
+    ChapterRef {
+        source: source.id(),
+        id: id.to_string(),
+        number: ChapterNo::parse("0").expect("0 is a chapter number"),
+        title: None,
+        published: None,
+    }
 }
 
 /// The file's name, for error messages and the log.
@@ -266,6 +282,7 @@ fn index(repo_dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
                 .iter()
                 .map(|name| format!("lib/{name}.lua"))
                 .collect(),
+            kind: m.kind,
         });
     }
     if sources.is_empty() {
