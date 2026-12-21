@@ -19,6 +19,7 @@ use gpui::{
 
 use super::common::{column, count_badge, row};
 use super::{SIDEBAR_W, TITLEBAR};
+use crate::new_version::{Msg as VersionMsg, State};
 use crate::theme::{self, Color, Palette, alpha, colors, icon};
 use crate::ui::{self, Picture};
 use crate::{App, Message, SEARCH_INPUT, Screen, Shelf, send};
@@ -59,6 +60,7 @@ pub struct SidebarProps {
     /// Downloads pending, while there are any downloads at all.
     downloads: Option<usize>,
     strip_shown: bool,
+    new_version: State,
     paint: Paint,
 }
 
@@ -97,6 +99,7 @@ impl SidebarProps {
             unseen: app.unseen,
             downloads: (!app.downloads.is_empty()).then(|| app.downloads.pending()),
             strip_shown: app.tab_strip_shown(),
+            new_version: app.new_version.clone(),
             paint: Paint::now(),
         }
     }
@@ -361,7 +364,48 @@ fn sidebar(p: &SidebarProps) -> impl IntoElement {
                 .min_h_0()
                 .w_full(),
         )
-        .child(div().p(px(10.)).child(settings))
+        .child(
+            column(2.)
+                .p(px(10.))
+                .children(new_version(&p.new_version))
+                .child(settings),
+        )
+}
+
+/// The newer hon there is, and what a click does about it.
+fn new_version(state: &State) -> Option<impl IntoElement> {
+    let (glyph, label, msg) = match state {
+        State::Available(r) if r.download.is_some() => (
+            icon::DOWNLOAD,
+            format!("Update to {}", r.version),
+            Some(VersionMsg::Install),
+        ),
+        State::Available(r) => (
+            icon::EXTERNAL,
+            format!("Get hon {}", r.version),
+            Some(VersionMsg::Page),
+        ),
+        State::Installing(_, percent) => (icon::DOWNLOAD, format!("Updating, {percent}%"), None),
+        State::Installed(..) => (
+            icon::REFRESH,
+            "Restart to update".to_string(),
+            Some(VersionMsg::Restart),
+        ),
+        State::Unknown | State::Checking | State::Newest | State::Failed(_) => return None,
+    };
+    let c = colors();
+    let button = ui::button(
+        "new-version",
+        theme::nav(false),
+        msg.map(|m| send(Message::NewVersion(m))),
+    )
+    .w_full()
+    .px(px(14.))
+    .py(px(10.))
+    .gap(px(14.))
+    .child(ui::icon(glyph, 18.).text_color(c.accent))
+    .child(ui::text(label, 14., theme::SEMI).text_color(c.accent));
+    Some(button)
 }
 
 fn topbar(p: &TopbarProps) -> impl IntoElement {

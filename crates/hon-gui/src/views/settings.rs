@@ -10,6 +10,7 @@ use hon_core::download::Format;
 use super::CONTENT_MAX;
 use super::common::{column, group, row, seg_text, segmented, setting, switch, tip};
 use super::shell::SHORTCUTS;
+use crate::new_version::{self, Msg as VersionMsg, State};
 use crate::settings::{Backdrop, Fit, Mode};
 use crate::theme::{self, Color, Palette, alpha, colors, icon};
 use crate::tracking::Msg as TrackingMsg;
@@ -983,6 +984,74 @@ fn keyboard_rows() -> Vec<AnyElement> {
         .collect()
 }
 
+/// The newer hon there is, what to do about it, and whether hon looks for one by itself.
+fn version_settings(app: &App) -> AnyElement {
+    let button = |id, style: fn(ui::Status) -> ui::Look, label, msg: Option<VersionMsg>| {
+        small_button(id, style, label, msg.map(Message::NewVersion))
+    };
+    let whats_new = || {
+        button(
+            "whats-new",
+            theme::ghost,
+            "What's new",
+            Some(VersionMsg::Page),
+        )
+    };
+    let act = |label, msg| button("new-version", theme::primary, label, msg);
+    let end = row(8.).flex_none();
+    let check = |on: bool| {
+        let msg = on.then_some(VersionMsg::Check);
+        button("check-version", theme::secondary, "Check now", msg)
+    };
+    let (status, end) = match &app.new_version {
+        State::Unknown => (String::new(), end.child(check(true))),
+        State::Checking => ("Checking…".to_string(), end.child(check(false))),
+        State::Newest => (
+            "You have the newest version.".to_string(),
+            end.child(check(true)),
+        ),
+        State::Failed(e) => (format!("Couldn't check: {e}"), end.child(check(true))),
+        State::Available(r) if r.download.is_some() => (
+            format!("hon {} is out.", r.version),
+            end.child(whats_new())
+                .child(act("Update", Some(VersionMsg::Install))),
+        ),
+        State::Available(r) => (
+            format!(
+                "hon {} is out. hon can't replace itself where it is, so get it from its page.",
+                r.version
+            ),
+            end.child(act("Open page", Some(VersionMsg::Page))),
+        ),
+        State::Installing(r, percent) => (
+            format!("Installing hon {}: {percent}%", r.version),
+            end.child(whats_new()).child(act("Update", None)),
+        ),
+        State::Installed(r, _) => (
+            format!("hon {} is ready. It starts when you restart.", r.version),
+            end.child(whats_new())
+                .child(act("Restart", Some(VersionMsg::Restart))),
+        ),
+    };
+    group(
+        None,
+        vec![
+            setting(&format!("hon {}", new_version::VERSION), status, end).into_any_element(),
+            setting(
+                "Look for a new version when hon starts",
+                "Asks GitHub for the newest release. Nothing installs until you say so.",
+                switch(
+                    "check-version-on-start",
+                    app.prefs.check_version,
+                    send_with(|on| Message::Pref(Pref::CheckVersion(on))),
+                ),
+            )
+            .into_any_element(),
+        ],
+    )
+    .into_any_element()
+}
+
 fn about_settings(app: &App, ctx: &Ctx) -> Vec<AnyElement> {
     let mut names: Vec<String> = app
         .plugin_sources()
@@ -1002,7 +1071,11 @@ fn about_settings(app: &App, ctx: &Ctx) -> Vec<AnyElement> {
         .data_dir()
         .map(hon::config::collapse_home)
         .unwrap_or_default();
-    vec![
+    let mut out = Vec::new();
+    if new_version::ENABLED {
+        out.push(version_settings(app));
+    }
+    out.push(
         group(
             None,
             vec![
@@ -1044,17 +1117,16 @@ fn about_settings(app: &App, ctx: &Ctx) -> Vec<AnyElement> {
             ],
         )
         .into_any_element(),
-        row(10.)
-            .px(px(4.))
-            .child(ui::text("hon", 18., theme::BLACK))
-            .child(
-                ui::text(
-                    format!("version {}", env!("CARGO_PKG_VERSION")),
-                    13.,
-                    theme::BODY,
-                )
-                .text_color(colors().faint),
-            )
-            .into_any_element(),
-    ]
+    );
+    if !new_version::ENABLED {
+        let version = format!("version {}", new_version::VERSION);
+        out.push(
+            row(10.)
+                .px(px(4.))
+                .child(ui::text("hon", 18., theme::BLACK))
+                .child(ui::text(version, 13., theme::BODY).text_color(colors().faint))
+                .into_any_element(),
+        );
+    }
+    out
 }

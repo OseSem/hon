@@ -32,8 +32,8 @@ jobs:
           xcrun --sdk macosx metal --version
       - name: Build hon-gui
         run: |
-          cargo build --locked --profile dist -p hon-gui --target aarch64-apple-darwin
-          cargo build --locked --profile dist -p hon-gui --target x86_64-apple-darwin
+          cargo build --locked --profile dist -p hon-gui --features self-update --target aarch64-apple-darwin
+          cargo build --locked --profile dist -p hon-gui --features self-update --target x86_64-apple-darwin
       - name: Make hon.app
         run: |
           set -eu

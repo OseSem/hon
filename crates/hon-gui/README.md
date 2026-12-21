@@ -60,6 +60,21 @@ The archive holds `hon-gui` and `hon-gui.desktop`. It needs glibc 2.35 or newer 
 `~/.local/bin`, and see [Opening files from other apps](#opening-files-from-other-apps) for
 the desktop file.
 
+### New versions
+
+hon-gui from the releases page or the Homebrew cask updates itself. When there's a new
+version, a button for it shows at the bottom of the sidebar and under Settings → About.
+Click it to install the update, then restart when it suits you. A switch there turns off the
+look for a new version when hon starts.
+
+hon checks the download against the checksum GitHub lists, and starts the new version once to
+see that it runs, before it replaces the old one. When hon can't write to the folder it's in,
+the button opens the releases page instead. Versions up to 0.2.2 can't do this yet, so get the
+next one by hand or with `brew upgrade --cask hon-gui`.
+
+A hon-gui you built yourself doesn't look for new versions. Packagers get that too, unless they
+build with the `self-update` feature.
+
 ### From source
 
 The latest stable Rust (gpui follows it; 1.100 today) and a C compiler. On macOS you also
