@@ -942,7 +942,7 @@ mod tests {
             &page_item("one"),
             r#"<spine><itemref idref="one"/></spine>"#,
         );
-        let mut open = |algorithm: &str| {
+        let open = |algorithm: &str| {
             let encryption = encryption(algorithm);
             test_books::write(
                 &path,

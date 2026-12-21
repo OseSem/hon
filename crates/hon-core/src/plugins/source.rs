@@ -605,14 +605,15 @@ fn number_novel(listed: &mut [Listed]) {
     for i in order {
         let volume = volume(&listed[i]);
         let number = listed[i].number.unwrap_or_else(|| {
-            // In hundredths, so adding up doesn't drift.
+            // In hundredths, so adding up doesn't drift, and far from where a plugin's
+            // number could overflow it.
             let step = if has_numbers.contains(&volume) {
                 1
             } else {
                 100
             };
             let mut at = match last.get(&volume) {
-                Some(n) => (n.value() * 100.0).round() as u64 + step,
+                Some(n) => (n.value() * 100.0).round().min(1e15) as u64 + step,
                 None if step == 1 => 0,
                 None => step,
             };
@@ -1167,6 +1168,11 @@ mod tests {
             ["0 zero", "0.01 x", "0.02 pro"],
             "a number taken already isn't given twice"
         );
+        let huge = format!(
+            r#"{{ id = "a", number = "{}" }}, {{ id = "b" }}"#,
+            "9".repeat(30)
+        );
+        assert_eq!(listed(&huge).await.len(), 2);
     }
 
     #[tokio::test]

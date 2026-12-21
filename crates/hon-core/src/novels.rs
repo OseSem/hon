@@ -26,6 +26,9 @@ pub fn id() -> SourceId {
     SourceId::new(SLUG, "Local")
 }
 
+/// A book, or why it can't be read.
+pub type Opened = Result<Arc<Book>, String>;
+
 #[derive(Clone, Debug)]
 pub struct NovelSeries {
     pub title: String,
@@ -38,8 +41,7 @@ pub struct Volume {
     /// `None` for a book on its own that has none.
     pub number: Option<ChapterNo>,
     pub path: PathBuf,
-    /// Or why it can't be read.
-    pub book: Result<Arc<Book>, String>,
+    pub book: Opened,
 }
 
 impl NovelSeries {
@@ -184,10 +186,10 @@ type Stamp = (Option<SystemTime>, u64);
 
 /// The books opened so far.
 #[derive(Default)]
-struct Books(Mutex<HashMap<PathBuf, (Stamp, Result<Arc<Book>, String>)>>);
+struct Books(Mutex<HashMap<PathBuf, (Stamp, Opened)>>);
 
 impl Books {
-    fn open(&self, path: &Path) -> Result<Arc<Book>, String> {
+    fn open(&self, path: &Path) -> Opened {
         let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let stamp = (meta.modified().ok(), meta.len());
         let known = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -283,7 +285,7 @@ fn without_tag(title: &str) -> String {
 /// A file and what it could be a volume of.
 struct Found {
     path: PathBuf,
-    book: Result<Arc<Book>, String>,
+    book: Opened,
     series: String,
     volume: Option<ChapterNo>,
     /// `Overlord` and 3 for a book titled `Overlord 3`: a volume when there are more like it,
@@ -292,7 +294,7 @@ struct Found {
 }
 
 impl Found {
-    fn new(book: Result<Arc<Book>, String>, path: PathBuf, roots: &[PathBuf]) -> Found {
+    fn new(book: Opened, path: PathBuf, roots: &[PathBuf]) -> Found {
         let file = file_title(&path);
         let details = book.as_ref().ok();
         let title = details
