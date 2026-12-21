@@ -6,13 +6,21 @@ use anyhow::Context;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-/// Pages are stored uncompressed (images are already compressed) as `001.ext`, `002.ext`, …
-pub fn write_cbz(pages: &[Vec<u8>], dest: &Path) -> anyhow::Result<()> {
+use crate::comicinfo::{self, ComicInfo};
+
+/// Pages are stored uncompressed (images are already compressed) as `001.ext`, `002.ext`, …,
+/// with a `ComicInfo.xml` after them when there's anything to put in it.
+pub fn write_cbz(pages: &[Vec<u8>], info: &ComicInfo, dest: &Path) -> anyhow::Result<()> {
     let mut zip = ZipWriter::new(BufWriter::new(File::create(dest)?));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     for (i, bytes) in pages.iter().enumerate() {
         zip.start_file(super::page_name(i, bytes)?, options)?;
         zip.write_all(bytes)?;
+    }
+    if *info != comicinfo::NOTHING {
+        // At the top and in this case, or Komga doesn't see it.
+        zip.start_file(comicinfo::FILE_NAME, options)?;
+        zip.write_all(info.to_xml().as_bytes())?;
     }
     zip.finish()?.flush()?;
     Ok(())
@@ -82,7 +90,7 @@ mod tests {
             test_images::jpeg_gray(),
             test_images::png(),
         ];
-        write_cbz(&pages, &dest).unwrap();
+        write_cbz(&pages, &comicinfo::NOTHING, &dest).unwrap();
 
         let mut zip = ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
         let names: Vec<_> = (0..zip.len())
@@ -96,5 +104,26 @@ mod tests {
             entry.read_to_end(&mut bytes).unwrap();
             assert_eq!(&bytes, page);
         }
+    }
+
+    #[test]
+    fn comicinfo_goes_in_after_the_pages_and_isnt_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("c.cbz");
+        let info = ComicInfo {
+            series: Some("Re:Zero".into()),
+            ..comicinfo::NOTHING
+        };
+        write_cbz(&[test_images::png()], &info, &dest).unwrap();
+
+        let mut zip = ZipArchive::new(File::open(&dest).unwrap()).unwrap();
+        let names: Vec<_> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+        assert_eq!(names, ["001.png", "ComicInfo.xml"]);
+        let mut xml = String::new();
+        let mut entry = zip.by_name("ComicInfo.xml").unwrap();
+        entry.read_to_string(&mut xml).unwrap();
+        assert_eq!(xml, info.to_xml());
+
+        assert_eq!(Zip::open(File::open(&dest).unwrap()).unwrap().len(), 1);
     }
 }

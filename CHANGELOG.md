@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Chapters downloaded as `.cbz` contain a `ComicInfo.xml` with the series, chapter number,
+  title and language, so Komga, Kavita, YACReader and similar apps show them right. Files
+  you already have aren't changed.
+- Local series read `ComicInfo.xml` from `.cbz`, `.zip` and image folders, for chapter
+  titles and for the numbers of files whose names don't give one. Numbers in file names
+  still come first, so your progress stays where it is. The exception is a series hon had
+  to number in name order: when `ComicInfo.xml` numbers its files, those numbers are used
+  now, and chapters you read there may need marking again.
+
 ## 0.2.2
 
 ### hon-gui
