@@ -1138,3 +1138,103 @@ fn installed_paths_come_from_ids_not_index_files() {
         assert_eq!(lib_name(bad), None, "{bad}");
     }
 }
+
+fn saved(repo: &Repo, sources: &[&str]) -> SavedRepo {
+    SavedRepo {
+        name: repo.name.clone(),
+        location: canonical_dir(repo.dir.path())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string(),
+        pubkey: repo.pubkey(),
+        sources: sources.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn a_backups_repo_installs_through_the_usual_checks() {
+    let site = site().await;
+    let repo = repo_with_t(&site.uri());
+    let env = Env::new();
+    let store = env.store();
+    let wanted = saved(&repo, &["t", "gone"]);
+    assert_eq!(
+        store.wanted(&wanted).unwrap(),
+        Wanted::Install {
+            repo: wanted.clone(),
+            new: true
+        }
+    );
+    assert!(
+        store.list_repos().unwrap().is_empty(),
+        "asking adds nothing"
+    );
+    let done = store.install_saved(&wanted).await;
+    assert_eq!(done.sources, ["t"]);
+    assert_eq!(done.failed.len(), 1);
+    assert_eq!(done.failed[0].0, "gone");
+    assert_eq!(store.load_installed().unwrap().len(), 1);
+    assert_eq!(
+        store.wanted(&saved(&repo, &["t"])).unwrap(),
+        Wanted::Nothing
+    );
+}
+
+#[tokio::test]
+async fn a_backup_cant_get_round_signatures_or_hashes() {
+    let site = site().await;
+    let repo = repo_with_t(&site.uri());
+    let env = Env::new();
+    let store = env.store();
+    let other = KeyPair::generate_unencrypted_keypair().unwrap();
+
+    let mut wrong_key = saved(&repo, &["t"]);
+    wrong_key.pubkey = other.pk.to_base64();
+    let done = store.install_saved(&wrong_key).await;
+    assert!(
+        done.sources.is_empty() && done.failed.len() == 1,
+        "{done:?}"
+    );
+    assert!(store.list_repos().unwrap().is_empty());
+
+    repo.write("sources/t.lua", b"return 'tampered'");
+    let done = store.install_saved(&saved(&repo, &["t"])).await;
+    assert!(
+        done.sources.is_empty() && done.failed.len() == 1,
+        "{done:?}"
+    );
+    assert!(store.load_installed().unwrap().is_empty());
+
+    // The repo is here now, with its own key: the backup can't swap it.
+    let refused = store.wanted(&wrong_key).unwrap();
+    assert!(matches!(refused, Wanted::Unavailable(_)), "{refused:?}");
+    store.install_saved(&wrong_key).await;
+    assert_eq!(store.list_repos().unwrap()[0].pubkey, repo.pubkey());
+}
+
+#[test]
+fn a_backups_repo_must_be_reachable_here() {
+    let env = Env::new();
+    let store = env.store();
+    let key = KeyPair::generate_unencrypted_keypair().unwrap().pk;
+    for location in [
+        "/no/such/folder",
+        "relative",
+        "http://example.com/index.json",
+        "git:ext::sh -c evil",
+        "https://example.com/r",
+    ] {
+        let repo = SavedRepo {
+            name: "R".into(),
+            location: location.into(),
+            pubkey: key.to_base64(),
+            sources: Vec::new(),
+        };
+        let wanted = store.wanted(&repo).unwrap();
+        assert!(
+            matches!(wanted, Wanted::Unavailable(_)),
+            "{location}: {wanted:?}"
+        );
+    }
+}

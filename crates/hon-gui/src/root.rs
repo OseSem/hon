@@ -32,6 +32,7 @@ use gpui::{
 use tokio::runtime::Handle;
 
 use crate::task::{Done, Op, Step, Task, window::Mode};
+use crate::theme::source::Theme as _;
 use crate::theme::{self, Color};
 use crate::ui::keyboard::{self, Key};
 use crate::ui::{self, Handler};

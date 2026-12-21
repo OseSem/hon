@@ -52,7 +52,8 @@ pub fn take_in_list(
 }
 
 /// What to put on the list for each library series linked to an entry not in `on_list`:
-/// the entry, hon's number for it, and reading once something's read, else planning.
+/// the entry, hon's number for it, and reading once something's read, else planning. Series
+/// a restore brought in are left out until they're read here.
 pub fn missing_from_list(
     db: &Db,
     tracker: &str,
@@ -67,7 +68,10 @@ pub fn missing_from_list(
         else {
             continue;
         };
-        if on_list.contains(&id) || missing.iter().any(|&(m, _, _)| m == id) {
+        if on_list.contains(&id)
+            || missing.iter().any(|&(m, _, _)| m == id)
+            || db.tracking_held(series.id)?
+        {
             continue;
         }
         let number = local_number(&db.progress(series.id)?);

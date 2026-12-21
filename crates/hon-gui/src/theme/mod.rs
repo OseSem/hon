@@ -119,6 +119,7 @@ pub mod icon {
     pub const WINDOWED: char = '\u{e11d}';
     pub const SLIDERS: char = '\u{e299}';
     pub const SAVE: char = '\u{e540}';
+    pub const ARCHIVE: char = '\u{e045}';
     pub const PAUSE: char = '\u{e131}';
     pub const SKIP_BACK: char = '\u{e162}';
     pub const SKIP_FORWARD: char = '\u{e163}';

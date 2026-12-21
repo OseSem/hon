@@ -11,42 +11,11 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
 
 use super::watch::Desktop;
 use super::{Base, Palette, derive};
 
-/// The look chosen in the settings. Saved in `gui.json` as `"theme": "omarchy"`, or
-/// `"theme": { "base16": "/path/scheme.yaml" }`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Source {
-    /// hon's near-black.
-    Dark,
-    /// Finder's graphite.
-    Graphite,
-    Light,
-    /// The first of Omarchy, KDE or the desktop's light/dark and accent that's there.
-    System,
-    Omarchy,
-    Pywal,
-    Base16(PathBuf),
-    Kde,
-    /// The desktop's light or dark mode and accent color, on any system.
-    Desktop,
-    /// `theme.toml` beside `config.toml`, which matugen, wallust, tinty or Stylix can write.
-    File,
-}
-
-impl Default for Source {
-    fn default() -> Source {
-        if cfg!(target_os = "macos") {
-            Source::Graphite
-        } else {
-            Source::Dark
-        }
-    }
-}
+pub use hon::prefs::Source;
 
 /// A palette, and what it came from, for the settings to show.
 #[derive(Debug, Clone, PartialEq)]
@@ -149,10 +118,37 @@ impl Watch {
     }
 }
 
-impl Source {
+/// What hon-gui does with the look chosen.
+pub trait Theme: Sized {
     /// The choices to offer: hon's own, then the themes found on this machine. A base16
     /// scheme is offered once one's been picked.
-    pub fn offered(places: &Places, current: &Source) -> Vec<Source> {
+    fn offered(places: &Places, current: &Source) -> Vec<Source>;
+
+    /// Whether this theme is there to read.
+    fn found(&self, places: &Places) -> bool;
+
+    /// What `System` stands for here. pywal is never picked by itself: a cache left from
+    /// an old wallpaper would restyle hon unasked.
+    fn resolve(&self, places: &Places) -> Source;
+
+    /// A line about hon's own looks, which have no file to name.
+    fn blurb(&self) -> Option<&'static str>;
+
+    fn name(&self) -> String;
+
+    /// The palette, read now. `Desktop` comes from the desktop's settings instead (see
+    /// [`Source::read`]), so here it reads as hon's own.
+    fn load(&self, places: &Places) -> anyhow::Result<Loaded>;
+
+    /// The palette, with the desktop's settings for `Desktop`.
+    fn read(&self, places: &Places, desktop: &Desktop) -> Result<Loaded, String>;
+
+    /// What to watch so a change to the theme shows at once.
+    fn watches(&self, places: &Places) -> Vec<Watch>;
+}
+
+impl Theme for Source {
+    fn offered(places: &Places, current: &Source) -> Vec<Source> {
         let mut out = vec![
             Source::Dark,
             Source::Graphite,
@@ -174,8 +170,7 @@ impl Source {
         out
     }
 
-    /// Whether this theme is there to read.
-    pub fn found(&self, places: &Places) -> bool {
+    fn found(&self, places: &Places) -> bool {
         match self {
             Source::Dark | Source::Graphite | Source::Light | Source::System => true,
             Source::Omarchy => omarchy::colors_file(places).is_file(),
@@ -187,9 +182,7 @@ impl Source {
         }
     }
 
-    /// What `System` stands for here. pywal is never picked by itself: a cache left from
-    /// an old wallpaper would restyle hon unasked.
-    pub fn resolve(&self, places: &Places) -> Source {
+    fn resolve(&self, places: &Places) -> Source {
         if *self != Source::System {
             return self.clone();
         }
@@ -203,8 +196,7 @@ impl Source {
         Source::Desktop
     }
 
-    /// A line about hon's own looks, which have no file to name.
-    pub fn blurb(&self) -> Option<&'static str> {
+    fn blurb(&self) -> Option<&'static str> {
         match self {
             Source::Dark => Some("Near-black, one yellow"),
             Source::Graphite => Some("Finder's grey"),
@@ -213,7 +205,7 @@ impl Source {
         }
     }
 
-    pub fn name(&self) -> String {
+    fn name(&self) -> String {
         match self {
             Source::Dark => "hon".into(),
             Source::Graphite => "Graphite".into(),
@@ -231,9 +223,7 @@ impl Source {
         }
     }
 
-    /// The palette, read now. `Desktop` comes from the desktop's settings instead (see
-    /// [`Source::read`]), so here it reads as hon's own.
-    pub fn load(&self, places: &Places) -> anyhow::Result<Loaded> {
+    fn load(&self, places: &Places) -> anyhow::Result<Loaded> {
         let own = |palette, label: &str| {
             Ok(Loaded {
                 palette,
@@ -259,8 +249,7 @@ impl Source {
         }
     }
 
-    /// The palette, with the desktop's settings for `Desktop`.
-    pub fn read(&self, places: &Places, desktop: &Desktop) -> Result<Loaded, String> {
+    fn read(&self, places: &Places, desktop: &Desktop) -> Result<Loaded, String> {
         if self.resolve(places) == Source::Desktop {
             let mode = match desktop.light {
                 Some(true) => "light",
@@ -275,8 +264,7 @@ impl Source {
         self.load(places).map_err(|e| format!("{e:#}"))
     }
 
-    /// What to watch so a change to the theme shows at once.
-    pub fn watches(&self, places: &Places) -> Vec<Watch> {
+    fn watches(&self, places: &Places) -> Vec<Watch> {
         match self.resolve(places) {
             Source::Omarchy => omarchy::watches(places),
             Source::Pywal => vec![Watch::new(places.cache.join("wal"), &["colors.json"])],
@@ -359,17 +347,5 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let e = Source::Omarchy.load(&places(dir.path())).unwrap_err();
         assert!(format!("{e:#}").contains("colors.toml"), "{e:#}");
-    }
-
-    #[test]
-    fn the_choice_saves_as_a_word_or_a_path() {
-        assert_eq!(
-            serde_json::to_string(&Source::Omarchy).unwrap(),
-            "\"omarchy\""
-        );
-        let base16 = Source::Base16("/s/gruvbox.yaml".into());
-        let json = serde_json::to_string(&base16).unwrap();
-        assert_eq!(json, r#"{"base16":"/s/gruvbox.yaml"}"#);
-        assert_eq!(serde_json::from_str::<Source>(&json).unwrap(), base16);
     }
 }

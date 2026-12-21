@@ -185,5 +185,32 @@ Write a repo folder\*(Aqs index.json from its sources/*.lua and lib/*.lua
 .TP
 <\fIREPO\-DIR\fR>
 The repo folder, holding sources/ and lib/
+.SS "hon backup"
+\fBhon backup\fR [\fIFILE\fR] 
+.PP
+Save the library, reading progress, settings and list of sources to a file
+.PP
+The AniList login and downloaded chapters aren\*(Aqt in it. Unzip it to read what is.
+.TP
+[\fIFILE\fR]
+The file to write, or a folder to put it in (default: hon\-backup\-<date>.zip here)
+.SS "hon restore"
+\fBhon restore\fR [\fB\-\-replace\fR] [\fB\-\-settings\fR] [\fB\-\-yes\fR] <\fIFILE\fR> 
+.PP
+Restore a backup made with `hon backup` or in hon\-gui
+.PP
+What\*(Aqs in the backup is added to what\*(Aqs here, and nothing is removed: a chapter read on either side is read. hon first backs up what\*(Aqs here, and says where. Other hons have to be closed.
+.TP
+\fB\-\-replace\fR
+Make the library, progress, bookmarks, AniList links and settings what the backup has, instead of adding to them
+.TP
+\fB\-\-settings\fR
+Take the backup\*(Aqs settings even when this hon has its own
+.TP
+\fB\-\-yes\fR
+Don\*(Aqt ask before replacing. New repos and a `viewer` command are still asked about, and left out when there\*(Aqs no terminal to ask on
+.TP
+<\fIFILE\fR>
+The backup
 .SH VERSION
 v0.2.2

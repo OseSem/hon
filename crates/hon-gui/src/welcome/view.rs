@@ -6,6 +6,7 @@ use gpui::{AnyElement, Div, IntoElement, ParentElement, SharedString, Styled, di
 
 use super::{Msg, Step, Welcome};
 use crate::settings::Mode;
+use crate::theme::source::Theme as _;
 use crate::theme::{self, Color, alpha, colors, icon};
 use crate::ui;
 use crate::views::common::{column, row, setting, switch};

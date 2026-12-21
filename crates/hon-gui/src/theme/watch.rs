@@ -5,12 +5,11 @@ use std::path::Path;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
+use super::source::{Loaded, Places, Source, Theme as _, Watch};
 use crate::theme::color::Color;
 use futures::channel::mpsc;
 use futures::stream::{Stream, StreamExt};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-
-use super::source::{Loaded, Places, Source, Watch};
 
 /// Themes are written as a few files in a row; read once they've settled.
 const QUIET: Duration = Duration::from_millis(250);

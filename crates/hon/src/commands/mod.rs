@@ -20,6 +20,7 @@ use hon_core::search::{
 };
 use hon_core::sources::Source;
 
+pub mod backup;
 pub mod plugins;
 pub mod track;
 

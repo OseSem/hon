@@ -18,6 +18,7 @@ pub enum Reader {
     Viewer,
 }
 
+#[derive(Clone)]
 pub struct Paths {
     pub config_file: PathBuf,
     pub db_file: PathBuf,
@@ -95,15 +96,15 @@ pub struct Config {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ConfigFile {
+pub(crate) struct ConfigFile {
     #[serde(default)]
     format: Format,
-    viewer: Option<String>,
+    pub(crate) viewer: Option<String>,
     #[serde(default)]
     reader: Reader,
-    download_dir: Option<String>,
+    pub(crate) download_dir: Option<String>,
     #[serde(default)]
-    library: Vec<String>,
+    pub(crate) library: Vec<String>,
     #[serde(default = "yes")]
     suggestions: bool,
 }
@@ -177,6 +178,16 @@ pub enum Setting {
 }
 
 impl Setting {
+    /// Sets or removes the key in `doc`, keeping its comments and the other keys.
+    pub(crate) fn put(&self, doc: &mut toml_edit::DocumentMut) {
+        match self.value() {
+            Some(value) => doc[self.key()] = toml_edit::value(value),
+            None => {
+                doc.remove(self.key());
+            }
+        }
+    }
+
     fn key(&self) -> &'static str {
         match self {
             Setting::Format(_) => "format",
@@ -216,12 +227,7 @@ pub fn save(paths: &Paths, setting: &Setting) -> anyhow::Result<()> {
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .with_context(|| format!("parsing {}", path.display()))?;
-    match setting.value() {
-        Some(value) => doc[setting.key()] = toml_edit::value(value),
-        None => {
-            doc.remove(setting.key());
-        }
-    }
+    setting.put(&mut doc);
     let text = doc.to_string();
     toml::from_str::<ConfigFile>(&text)
         .with_context(|| format!("{} would no longer load", path.display()))?;
@@ -244,7 +250,7 @@ pub fn collapse_home(path: &Path) -> String {
     path.display().to_string()
 }
 
-fn expand_home(path: &str) -> anyhow::Result<PathBuf> {
+pub(crate) fn expand_home(path: &str) -> anyhow::Result<PathBuf> {
     let rest = match path {
         "~" => "",
         _ => match path.strip_prefix("~/") {

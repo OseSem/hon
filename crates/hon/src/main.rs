@@ -1,8 +1,10 @@
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use clap::Parser;
 
+use hon::backup::InUse;
 use hon::cli::{Cli, Command, man_page};
 use hon::commands::{self, Ctx, track};
 use hon::config::{Config, Paths};
@@ -80,6 +82,24 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             ctx.finish_tracking().await;
             result
         }
+        Some(Command::Backup { file }) => {
+            commands::backup::backup(&Paths::detect()?, file.as_deref(), &mut std::io::stdout())
+        }
+        Some(Command::Restore {
+            file,
+            replace,
+            settings,
+            yes,
+        }) => {
+            let options = commands::backup::Options {
+                replace,
+                settings,
+                yes,
+            };
+            let out = &mut std::io::stdout();
+            let ask = &mut commands::backup::ask_on_terminal;
+            commands::backup::restore(&Paths::detect()?, &file, options, ask, out).await
+        }
         Some(Command::Repo { command }) => {
             commands::plugins::repo(&Paths::detect()?, command, &mut std::io::stdout()).await
         }
@@ -101,9 +121,13 @@ fn abort_on_panic() {
     }));
 }
 
+/// Tells a restore in another hon that this one has the library open, until it exits.
+static IN_USE: OnceLock<InUse> = OnceLock::new();
+
 /// Must run inside the tokio runtime: installed plugins load here.
 fn context() -> anyhow::Result<Ctx> {
     let paths = Paths::detect()?;
+    IN_USE.get_or_init(|| InUse::mark_or_warn(&paths));
     let config = Config::load(&paths)?;
     let db = Db::open(&paths.db_file)?;
     let sources = commands::with_local(

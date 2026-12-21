@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `hon backup` saves your library, reading progress, bookmarks, settings, AniList links and
+  list of sources to a zip. `hon restore` brings it back, here or on another computer. It
+  adds to what you have, or takes its place with `--replace`, and backs up what was there
+  first. The [README](https://github.com/OseSem/hon/tree/main/crates/hon#backup) has the
+  details.
+- hon-gui does the same under Settings → Backup.
+
 ## 0.2.2
 
 ### hon-gui

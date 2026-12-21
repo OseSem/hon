@@ -158,6 +158,11 @@ impl Page {
         &self.plugins_dir
     }
 
+    /// Whether a repo or source is being fetched.
+    pub fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
     /// Reads the repos and sources again, as of their last sync.
     pub fn refresh(&mut self, db: &Db) {
         let store = Store::new(db, &self.plugins_dir);
