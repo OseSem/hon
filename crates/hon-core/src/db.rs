@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -112,6 +112,21 @@ pub struct SourceEntry {
     pub id: String,
     pub title: String,
     pub url: String,
+}
+
+/// The database novels are kept in, beside the manga one: the same tables in a file of their
+/// own. A novel and the manga made from it share a title, which is what a series is found by,
+/// and an older hon can't read a chapter with a volume.
+pub fn novels_file(manga: &Path) -> PathBuf {
+    manga.with_file_name("novels.db")
+}
+
+/// SQL that sorts the chapter column `col` as `ChapterNo` does, last chapter first.
+fn last_first(col: &str) -> String {
+    format!(
+        "CASE WHEN instr({col}, ':') THEN CAST({col} AS REAL) ELSE 9e999 END DESC,
+         CAST(substr({col}, instr({col}, ':') + 1) AS REAL) DESC"
+    )
 }
 
 pub struct Db {
@@ -390,16 +405,17 @@ impl Db {
     }
 
     fn read_library(&self) -> anyhow::Result<Vec<LibraryEntry>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT s.id, s.title, c.chapter, c.read, c.last_page, c.page_count, c.source,
                     c.updated_at,
                     (SELECT COUNT(*) FROM chapter_progress r WHERE r.series_id = s.id AND r.read)
              FROM series s JOIN chapter_progress c ON c.series_id = s.id
              WHERE c.rowid = (SELECT m.rowid FROM chapter_progress m WHERE m.series_id = s.id
-                              ORDER BY m.updated_at DESC, CAST(m.chapter AS REAL) DESC
+                              ORDER BY m.updated_at DESC, {}
                               LIMIT 1)
              ORDER BY c.updated_at DESC, s.id DESC",
-        )?;
+            last_first("m.chapter")
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 Series {
@@ -420,7 +436,7 @@ impl Db {
         let mut out = Vec::new();
         for row in rows {
             let (series, chapter, progress, read) = row?;
-            let chapter = ChapterNo::parse(&chapter)
+            let chapter = ChapterNo::parse_key(&chapter)
                 .ok_or_else(|| anyhow!("invalid chapter number in database: {chapter:?}"))?;
             out.push(LibraryEntry {
                 series,
@@ -443,7 +459,7 @@ impl Db {
             let known = stmt.query_map([series], |r| r.get::<_, String>(0))?;
             let mut latest = None;
             for chapter in known {
-                latest = latest.max(ChapterNo::parse(&chapter?));
+                latest = latest.max(ChapterNo::parse_key(&chapter?));
             }
             latest
         };
@@ -512,7 +528,7 @@ impl Db {
     /// The newest `limit` chapters found after their library series was first listed,
     /// most recently found first.
     pub fn new_chapters(&self, limit: usize) -> anyhow::Result<Vec<NewChapter>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT s.id, s.title, c.chapter, c.title, c.found_at, COALESCE(p.read, 0),
                     c.source, c.source_chapter
              FROM series_chapter c
@@ -520,9 +536,10 @@ impl Db {
              JOIN series s ON s.id = c.series_id
              LEFT JOIN chapter_progress p ON p.series_id = c.series_id AND p.chapter = c.chapter
              WHERE c.found_at IS NOT NULL
-             ORDER BY c.found_at DESC, s.id DESC, CAST(c.chapter AS REAL) DESC
+             ORDER BY c.found_at DESC, s.id DESC, {}
              LIMIT ?1",
-        )?;
+            last_first("c.chapter")
+        ))?;
         let rows = stmt.query_map([limit as i64], |r| {
             Ok((
                 Series {
@@ -540,7 +557,7 @@ impl Db {
         let mut out = Vec::new();
         for row in rows {
             let (series, chapter, title, found_at, read, source, source_chapter) = row?;
-            let chapter = ChapterNo::parse(&chapter)
+            let chapter = ChapterNo::parse_key(&chapter)
                 .ok_or_else(|| anyhow!("invalid chapter number in database: {chapter:?}"))?;
             out.push(NewChapter {
                 series,
@@ -573,7 +590,7 @@ impl Db {
         let mut out = HashMap::new();
         for row in rows {
             let (chapter, read, last_page, page_count, source, updated_at) = row?;
-            let ch = ChapterNo::parse(&chapter)
+            let ch = ChapterNo::parse_key(&chapter)
                 .ok_or_else(|| anyhow!("invalid chapter number in database: {chapter:?}"))?;
             out.insert(
                 ch,
@@ -982,6 +999,61 @@ mod tests {
             "replaced, not dropped"
         );
         assert_eq!(found[0].url, "https://x/9");
+    }
+
+    #[test]
+    fn chapters_with_volumes_keep_their_order() {
+        let db = Db::open_in_memory().unwrap();
+        let id = sid(&db, "overlord");
+        db.add_to_library(id).unwrap();
+        let key = |s: &str| ChapterNo::parse_key(s).unwrap();
+        let listed = |keys: &[&str]| -> Vec<ChapterRef> {
+            keys.iter()
+                .map(|k| ChapterRef {
+                    source: alpha(),
+                    id: k.to_string(),
+                    number: key(k),
+                    title: None,
+                    published: None,
+                })
+                .collect()
+        };
+        db.record_chapters(id, &listed(&["2:1", "2:12"])).unwrap();
+        let new = db
+            .record_chapters(id, &listed(&["1:30", "3:1", "3:2", "10:1", "1"]))
+            .unwrap();
+        assert_eq!(new, 4, "a volume before the last one isn't new");
+        let found: Vec<String> = db
+            .new_chapters(9)
+            .unwrap()
+            .iter()
+            .map(|c| c.chapter.to_string())
+            .collect();
+        assert_eq!(found, ["1", "10:1", "3:2", "3:1"]);
+
+        // Marked in one go, so the time can't tell which came last.
+        db.set_all_read(id, &[key("3:2"), key("10:1"), key("2:12")])
+            .unwrap();
+        assert_eq!(db.library().unwrap()[0].chapter, key("10:1"));
+        let progress = db.progress(id).unwrap();
+        assert!(progress[&key("2:12")].read);
+        assert!(!progress.contains_key(&key("12")));
+    }
+
+    #[test]
+    fn novels_and_manga_of_one_title_stay_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hon.db");
+        let manga = Db::open(&file).unwrap();
+        let novels = Db::open(&novels_file(&file)).unwrap();
+        assert_eq!(novels_file(&file), dir.path().join("novels.db"));
+        let (m, n) = (sid(&manga, "overlord"), sid(&novels, "overlord"));
+        novels
+            .set_read(n, ChapterNo::parse_key("3:7").unwrap(), true)
+            .unwrap();
+        assert!(manga.progress(m).unwrap().is_empty());
+        assert!(manga.library().unwrap().is_empty());
+        assert_eq!(novels.library().unwrap().len(), 1);
     }
 
     #[test]
