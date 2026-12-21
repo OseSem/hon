@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use image::DynamicImage;
 
 use super::Start;
+use super::page::Page;
 use crate::commands::track::Choice;
 use crate::commands::{FOLLOW_AHEAD, NO_SOURCES, ahead, all_chapters, distinct_failures};
 use crate::config::Reader as ReaderMode;
@@ -34,7 +34,9 @@ pub enum AppEvent {
     Suggested(String, anyhow::Result<Vec<Suggestion>>),
     Progress(HashMap<ChapterNo, Progress>),
     PagesListed(ChapterNo, anyhow::Result<Vec<PageRef>>),
-    PageLoaded(usize, anyhow::Result<Arc<DynamicImage>>),
+    PageLoaded(usize, anyhow::Result<Arc<Page>>),
+    /// A loaded page's image turned out broken when it was to be drawn.
+    PageBroken(ChapterNo, usize, String),
     Downloaded(ChapterNo, anyhow::Result<PathBuf>),
     /// Follows `Downloaded` when the chapter was to be opened in the viewer.
     Opened(ChapterNo, anyhow::Result<()>),
@@ -120,17 +122,10 @@ pub enum Fit {
     Width,
 }
 
-/// Pages at least this many times taller than wide are long strips (webtoons).
-const STRIP_RATIO: u32 = 2;
-
-pub fn is_strip(image: &DynamicImage) -> bool {
-    image.height() >= image.width().saturating_mul(STRIP_RATIO).max(1)
-}
-
 #[derive(Debug)]
 pub enum PageImage {
     Loading,
-    Ready(Arc<DynamicImage>),
+    Ready(Arc<Page>),
     Failed(String),
 }
 
@@ -161,7 +156,7 @@ impl Reader {
             return fit;
         }
         match self.images.get(&self.page) {
-            Some(PageImage::Ready(image)) if is_strip(image) => Fit::Width,
+            Some(PageImage::Ready(page)) if page.is_strip() => Fit::Width,
             _ => Fit::Height,
         }
     }
@@ -239,7 +234,8 @@ const PAGE_STEP: usize = 10;
 const SUGGEST_FROM: usize = 3;
 /// Pages fetched ahead of the one shown.
 const PREFETCH: usize = 3;
-const MAX_DECODED: usize = 8;
+/// Pages kept, compressed.
+const MAX_KEPT: usize = 8;
 const SCROLL_STEP: u16 = 4;
 
 impl App {
@@ -336,6 +332,7 @@ impl App {
             }
             AppEvent::PagesListed(n, pages) => return self.pages_listed(n, pages),
             AppEvent::PageLoaded(i, image) => self.page_loaded(i, image),
+            AppEvent::PageBroken(ch, i, error) => self.page_broken(ch, i, error),
             AppEvent::Downloaded(n, Ok(path)) => {
                 self.downloaded.insert(n);
                 if self.downloading.remove(&n) == Some(false) {
@@ -895,7 +892,7 @@ impl App {
         effects
     }
 
-    fn page_loaded(&mut self, i: usize, image: anyhow::Result<Arc<DynamicImage>>) {
+    fn page_loaded(&mut self, i: usize, image: anyhow::Result<Arc<Page>>) {
         let Some(reader) = &mut self.reader else {
             return;
         };
@@ -909,19 +906,28 @@ impl App {
             Ok(image) => PageImage::Ready(image),
             Err(e) => PageImage::Failed(format!("{e:#}")),
         };
-        // Drop the decoded pages farthest from the current one.
+        // Drop the pages farthest from the current one.
         loop {
             let ready = reader
                 .images
                 .iter()
                 .filter(|(_, image)| matches!(image, PageImage::Ready(_)))
                 .map(|(i, _)| *i);
-            if ready.clone().count() <= MAX_DECODED {
+            if ready.clone().count() <= MAX_KEPT {
                 break;
             }
             if let Some(far) = ready.max_by_key(|i| i.abs_diff(reader.page)) {
                 reader.images.remove(&far);
             }
+        }
+    }
+
+    fn page_broken(&mut self, ch: ChapterNo, i: usize, error: String) {
+        let Some(reader) = self.reader.as_mut().filter(|r| r.ch.number == ch) else {
+            return;
+        };
+        if let Some(slot @ PageImage::Ready(_)) = reader.images.get_mut(&i) {
+            *slot = PageImage::Failed(error);
         }
     }
 
@@ -1397,8 +1403,14 @@ pub(crate) mod test_data {
             .collect()
     }
 
-    pub fn page_image() -> Arc<DynamicImage> {
-        Arc::new(DynamicImage::new_rgb8(40, 60))
+    pub fn page_image() -> Arc<Page> {
+        page(image::DynamicImage::new_rgb8(40, 60))
+    }
+
+    pub fn page(image: image::DynamicImage) -> Arc<Page> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        Arc::new(Page::new(png.into_inner()).unwrap())
     }
 
     /// Touched after the chapters `read` marks.
@@ -2097,7 +2109,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_at_most_8_decoded_pages() {
+    fn keeps_at_most_8_pages() {
         let mut app = chapters(read([]));
         reading(&mut app, 1, 30);
         for i in 0..20 {
@@ -2248,7 +2260,7 @@ mod tests {
         assert!(app.update(key(KeyCode::Char('r'))).is_empty(), "listing");
         let effects = app.update(AppEvent::PagesListed(n(1), Ok(pages(5))));
         assert_eq!(reader(&app).page, 2, "stays on the page");
-        assert_eq!(fetched(&effects), [2, 4], "page 3 is still decoded");
+        assert_eq!(fetched(&effects), [2, 4], "page 3 is still there");
         assert!(app.update(key(KeyCode::Char('r'))).is_empty(), "loading");
 
         app.update(key(KeyCode::Char('q')));
@@ -2287,8 +2299,8 @@ mod tests {
         assert_eq!(app.fit, Some(Fit::Height));
     }
 
-    fn sized_page(width: u32, height: u32) -> Arc<DynamicImage> {
-        Arc::new(DynamicImage::new_rgb8(width, height))
+    fn sized_page(width: u32, height: u32) -> Arc<Page> {
+        page(image::DynamicImage::new_luma8(width, height))
     }
 
     #[test]
