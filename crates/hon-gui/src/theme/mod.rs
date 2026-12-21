@@ -146,6 +146,12 @@ pub mod icon {
     pub const MINUS: char = '\u{e11f}';
     pub const MAXIMIZE: char = '\u{e16a}';
     pub const RESTORE: char = '\u{e0a2}';
+    pub const TAG: char = '\u{e182}';
+    pub const GRIP: char = '\u{e0ee}';
+    pub const PENCIL: char = '\u{e1f8}';
+    pub const CHECK: char = '\u{e070}';
+    pub const SQUARE: char = '\u{e16a}';
+    pub const SQUARE_CHECK: char = '\u{e55d}';
 }
 
 /// A series' color for marks on the background: its cover's hue, saturated, and bright on a

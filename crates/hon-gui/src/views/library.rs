@@ -1,6 +1,6 @@
 //! The library: saved series, reading, local folders; as a grid of covers or a list.
 //!
-//! The header (title, search, shelves, sort and view) stays put; the covers or rows under
+//! The header (title, search, shelves, categories, sort and view) stays put; the covers or rows under
 //! it are a virtual list (`ui::rows`, a row of cards per list row) inside a cached entity,
 //! [`Body`]. The body draws only from [`BodyProps`], the few values it shows, so it can be
 //! drawn again without the app. [`Slot`] keeps the body in the page's element state and
@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, RenderOnce, SharedString, Stateful, StyleRefinement, Styled, Window, div, px,
+    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, RenderOnce, SharedString, Stateful, StyleRefinement, Styled, Window,
+    div, px,
 };
 
 use super::common::{
@@ -22,6 +23,7 @@ use super::common::{
     entry_status, fill, meter, relative, row, scroll_page, seg_icon, seg_text, segmented,
 };
 use super::{CARD_W, CONTENT_MAX, COVER_RATIO};
+use crate::categories::Msg;
 use crate::settings::{Sort, View};
 use crate::theme::{self, Color, Palette, alpha, colors, icon};
 use crate::ui::{self, Picture};
@@ -125,6 +127,8 @@ enum Extra {
 struct Shown {
     title: String,
     open: Open,
+    /// Its id when it's in the library, for its categories.
+    file: Option<i64>,
     art: Art,
     /// The line under the title.
     note: String,
@@ -134,7 +138,9 @@ struct Shown {
 }
 
 impl Shown {
-    fn of(app: &App, item: &Item<'_>) -> Shown {
+    fn of(app: &App, shelf: Shelf, item: &Item<'_>) -> Shown {
+        // Only Downloaded shows series that may not be in the library.
+        let file = |id: i64| (shelf != Shelf::Local || app.in_library(id)).then_some(id);
         match item {
             Item::Entry(e) => {
                 let id = e.series.id;
@@ -145,6 +151,7 @@ impl Shown {
                 Shown {
                     title: e.series.title.clone(),
                     open: Open::Entry(id),
+                    file: file(id),
                     art: Art::of(app, &e.series.title),
                     note: entry_status(e),
                     progress: entry_progress(e),
@@ -159,6 +166,7 @@ impl Shown {
             Item::Saved(s) => Shown {
                 title: s.title.clone(),
                 open: Open::Entry(s.id),
+                file: file(s.id),
                 art: Art::of(app, &s.title),
                 note: "Not started".into(),
                 progress: None,
@@ -168,6 +176,7 @@ impl Shown {
             Item::Local(l) => Shown {
                 title: l.series.title.clone(),
                 open: Open::Local(l.series.path.clone()),
+                file: l.id.and_then(file),
                 art: Art::of(app, &l.series.title),
                 note: chapter_count(l.series.chapters.len()),
                 progress: None,
@@ -180,10 +189,13 @@ impl Shown {
 
 pub fn library(app: &App, shelf: Shelf) -> AnyElement {
     let (items, counts) = shelves(app, shelf);
-    let head = header(app, shelf, counts);
+    let head = header(app, shelf, &counts);
     if items.is_empty() {
         let empty = match shelf {
             _ if !app.library_search().trim().is_empty() => "Nothing here matches the search.",
+            Shelf::Category(_) => {
+                "Nothing here yet. Right-click a series in All to put it in this category."
+            }
             Shelf::All => "Add a series with Add to library on its page to keep it here.",
             Shelf::Reading => "Nothing half read. Every chapter you opened, you finished.",
             Shelf::Local => {
@@ -228,7 +240,17 @@ pub fn library(app: &App, shelf: Shelf) -> AnyElement {
 }
 
 /// What the library shows of the app, worked out again only when the app changed.
-type Shelves = (Rc<[Shown]>, [usize; 3]);
+type Shelves = (Rc<[Shown]>, Rc<Counts>);
+
+/// How many series each shelf has.
+#[derive(Debug, PartialEq)]
+struct Counts {
+    all: usize,
+    reading: usize,
+    local: usize,
+    /// The user's categories, in order.
+    categories: Vec<usize>,
+}
 
 thread_local! {
     static SHELVES: std::cell::RefCell<Option<(u64, Shelf, Shelves)>> =
@@ -251,7 +273,7 @@ fn shelves(app: &App, shelf: Shelf) -> Shelves {
     let items: Rc<[Shown]> = app
         .shelf(shelf)
         .iter()
-        .map(|item| Shown::of(app, item))
+        .map(|item| Shown::of(app, shelf, item))
         .collect();
     let count = |s: Shelf| {
         if s == shelf {
@@ -260,24 +282,20 @@ fn shelves(app: &App, shelf: Shelf) -> Shelves {
             app.shelf(s).len()
         }
     };
-    let counts = [
-        count(Shelf::All),
-        count(Shelf::Reading),
-        count(Shelf::Local),
-    ];
+    let counts = Rc::new(Counts {
+        all: count(Shelf::All),
+        reading: count(Shelf::Reading),
+        local: count(Shelf::Local),
+        categories: app.category_counts(),
+    });
     let shown = (items, counts);
     SHELVES.set(Some((revision, shelf, shown.clone())));
     shown
 }
 
-/// The title and search, then the shelves, sort and view; `counts` are the shelves' sizes.
-fn header(app: &App, shelf: Shelf, counts: [usize; 3]) -> Div {
-    let tab = |label: &'static str, to: Shelf| {
-        let n = match to {
-            Shelf::All => counts[0],
-            Shelf::Reading => counts[1],
-            Shelf::Local => counts[2],
-        };
+/// The title and search, then the shelves, sort and view, then the user's categories.
+fn header(app: &App, shelf: Shelf, counts: &Counts) -> Div {
+    let tab = |label: &'static str, to: Shelf, n: usize| {
         ui::button(
             SharedString::from(format!("shelf-{label}")),
             theme::tab(shelf == to),
@@ -312,9 +330,9 @@ fn header(app: &App, shelf: Shelf, counts: [usize; 3]) -> Div {
         ),
     ]);
     let toolbar = row(8.)
-        .child(tab("All", Shelf::All))
-        .child(tab("Reading", Shelf::Reading))
-        .child(tab("Downloaded", Shelf::Local))
+        .child(tab("All", Shelf::All, counts.all))
+        .child(tab("Reading", Shelf::Reading, counts.reading))
+        .child(tab("Downloaded", Shelf::Local, counts.local))
         .child(fill())
         .map(|bar| {
             if shelf == Shelf::Local {
@@ -338,9 +356,77 @@ fn header(app: &App, shelf: Shelf, counts: [usize; 3]) -> Div {
         .child(
             row(0.)
                 .child(ui::text("Library", 38., theme::BLACK).flex_1().min_w_0())
+                .children(app.categories.all.is_empty().then(|| {
+                    let new = edit_button(icon::PLUS, "New category");
+                    div().flex_none().mr(px(12.)).child(new)
+                }))
                 .child(search(app.library_search())),
         )
-        .child(toolbar)
+        .child(
+            column(12.)
+                .child(toolbar)
+                .children(categories(app, shelf, counts)),
+        )
+}
+
+/// The user's categories in a row that scrolls sideways, or nothing without any. It keeps
+/// its place as shelves change, so it isn't a `page:`.
+fn categories(app: &App, shelf: Shelf, counts: &Counts) -> Option<Div> {
+    if app.categories.all.is_empty() {
+        return None;
+    }
+    let chips = app.categories.all.iter().zip(&counts.categories);
+    let chips = chips.map(|(category, n)| {
+        let to = Shelf::Category(category.id);
+        let name = SharedString::from(category.name.clone());
+        let chip = ui::button(
+            ("category", category.id as u64),
+            theme::tab(shelf == to),
+            Some(send(Message::Nav(Screen::Library(to)))),
+        )
+        .max_w(px(220.))
+        .px(px(16.))
+        .py(px(8.))
+        .gap(px(7.))
+        .child(
+            ui::text(name.clone(), 13., theme::SEMI)
+                .min_w_0()
+                .truncate(),
+        )
+        .child(ui::text(n.to_string(), 13., theme::SEMI).flex_none());
+        // Only a name long enough to be cut needs saying in full.
+        if category.name.chars().count() > 12 {
+            ui::tip(chip, name)
+        } else {
+            chip
+        }
+    });
+    let rail = ui::scrollable("library-categories", row(8.).children(chips))
+        .horizontal()
+        .any_wheel()
+        .flex_1()
+        .min_w_0()
+        .h(px(33.));
+    Some(
+        row(8.)
+            .w_full()
+            .child(rail)
+            .child(edit_button(icon::PENCIL, "Edit")),
+    )
+}
+
+/// Opens the popup that makes and changes categories.
+fn edit_button(glyph: char, label: &'static str) -> Stateful<Div> {
+    ui::button(
+        "edit-categories",
+        theme::ghost,
+        Some(send(Message::Categories(Msg::Edit))),
+    )
+    .px(px(12.))
+    .py(px(8.))
+    .gap(px(7.))
+    .child(ui::icon(glyph, 14.))
+    .child(ui::text(label, 13., theme::SEMI).whitespace_nowrap())
 }
 
 /// The library's search field, with a × to empty it, as the top bar's.
@@ -484,8 +570,15 @@ fn centered(width: f32, h: f32, content: impl IntoElement) -> Div {
         .child(div().w(px(width)).flex_none().child(content))
 }
 
+/// Asks for a series' categories on a right click, when it's in the library.
+fn right_click<E: InteractiveElement>(e: E, series: Option<i64>) -> E {
+    let Some(id) = series else { return e };
+    let ask = send(Message::Categories(Msg::File(id)));
+    e.on_mouse_down(MouseButton::Right, move |_, window, cx| ask(window, cx))
+}
+
 fn card(s: &Shown, i: usize) -> AnyElement {
-    cover_card(
+    let card = cover_card(
         ("shelf-card", i),
         &s.title,
         &s.note,
@@ -493,7 +586,11 @@ fn card(s: &Shown, i: usize) -> AnyElement {
         s.unread,
         &s.art,
         send(s.open.message()),
-    )
+    );
+    right_click(div(), s.file)
+        .size_full()
+        .child(card)
+        .into_any_element()
 }
 
 /// A cover with the series' name and a line about it, and a meter under the cover when a
@@ -604,7 +701,8 @@ fn list_row(s: &Shown, i: usize) -> Stateful<Div> {
             Extra::Nothing => line,
             Extra::Folder(path) => line.child(small(path, c.faint)),
         });
-    ui::button(("shelf-row", i), theme::row, Some(send(s.open.message())))
+    let button = ui::button(("shelf-row", i), theme::row, Some(send(s.open.message())));
+    right_click(button, s.file)
         .w_full()
         .px(px(12.))
         .py(px(8.))
@@ -614,9 +712,270 @@ fn list_row(s: &Shown, i: usize) -> Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use gpui::{
+        AppContext, HeadlessAppContext, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+        MouseUpEvent, PlatformInput, WindowHandle, point, px,
+    };
+
+    use super::shelves;
+    use crate::categories::{Kind, Msg};
+    use crate::root::Root;
     use crate::settings::View;
     use crate::snapshots::Harness;
+    use crate::task::Step;
     use crate::{Launch, Message, Pref, Screen, Shelf};
+
+    fn say(cx: &mut HeadlessAppContext, window: WindowHandle<Root>, message: Message) {
+        window
+            .update(cx, |root, window, cx| {
+                root.steps(vec![Step::Message(message)], window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Presses at the first point, moves through the rest, and lets go at the last.
+    fn drag(
+        cx: &mut HeadlessAppContext,
+        window: WindowHandle<Root>,
+        button: MouseButton,
+        path: &[(f32, f32)],
+    ) {
+        let mut send = |input: PlatformInput| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(input, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let at = |(x, y): (f32, f32)| point(px(x), px(y));
+        let moved = |to, pressed_button| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: at(to),
+                pressed_button,
+                modifiers: Modifiers::default(),
+            })
+        };
+        send(moved(path[0], None));
+        send(PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: at(path[0]),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }));
+        for &to in &path[1..] {
+            send(moved(to, Some(button)));
+        }
+        send(PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: at(path[path.len() - 1]),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }));
+    }
+
+    /// The shelves are kept between messages; every change to the categories shows in them.
+    /// And with the pointer: a right click on a cover asks for its categories, and dragging
+    /// a category's row moves it.
+    #[test]
+    fn category_changes_reach_the_shelves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, ids) = Harness::with_series(dir.path(), &["One", "Two", "Three"]);
+        for &id in &ids {
+            h.send(Message::ToggleLibrary(id));
+        }
+        // Without a source or a series on disk, hon asks for a source instead.
+        h.app.shelf_local.push(crate::LocalItem {
+            series: hon_core::local::LocalSeries {
+                title: "On disk".into(),
+                path: dir.path().join("On disk"),
+                chapters: Vec::new(),
+                cover: None,
+            },
+            id: None,
+        });
+        let text = Arc::new(gpui::NoopTextSystem::new());
+        let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+        let rt = h.app.rt.clone();
+        let app = std::mem::replace(&mut h.app, crate::App::empty(rt));
+        let window = cx
+            .open_window(gpui::size(px(1180.), px(900.)), |_, cx| {
+                cx.new(|cx| Root::still(app, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let category = |msg| Message::Categories(msg);
+        // The titles on a shelf, and how many each category says it has.
+        let shown = |cx: &mut HeadlessAppContext, shelf: Shelf| {
+            window
+                .update(cx, |root, _, _| {
+                    let (items, counts) = shelves(&root.app, shelf);
+                    let titles: Vec<String> = items.iter().map(|s| s.title.clone()).collect();
+                    (titles, counts.categories.clone())
+                })
+                .unwrap()
+        };
+        let all = |cx: &mut HeadlessAppContext| {
+            window
+                .update(cx, |root, _, _| root.app.categories.all.clone())
+                .unwrap()
+        };
+        say(&mut cx, window, Message::Nav(Screen::Library(Shelf::All)));
+        assert_eq!(shown(&mut cx, Shelf::All).1, [0usize; 0]);
+
+        say(&mut cx, window, category(Msg::Edit));
+        for name in ["A", "B", "C"] {
+            say(&mut cx, window, category(Msg::Draft(name.into())));
+            say(&mut cx, window, category(Msg::Create));
+        }
+        assert_eq!(shown(&mut cx, Shelf::All).1, [0, 0, 0]);
+        // The popup is in the middle, its rows 48 points tall: C goes above A.
+        drag(
+            &mut cx,
+            window,
+            MouseButton::Left,
+            &[(590., 477.), (590., 460.), (590., 430.), (590., 381.)],
+        );
+        let made = all(&mut cx);
+        let names: Vec<&str> = made.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["C", "A", "B"]);
+        say(&mut cx, window, category(Msg::Save));
+
+        let wheel = |cx: &mut HeadlessAppContext, at: (f32, f32), y: f32| {
+            cx.update_window(window.into(), |_, window, cx| {
+                let event = gpui::ScrollEvent {
+                    position: point(px(at.0), px(at.1)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(y))),
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::Scroll(event), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        // With more than fit, a plain wheel scrolls the row, and the popup's list.
+        let offset = crate::ui::scroll::offset;
+        for i in 0..40 {
+            let name = format!("More {i}");
+            say(&mut cx, window, category(Msg::Edit));
+            say(&mut cx, window, category(Msg::Draft(name)));
+            say(&mut cx, window, category(Msg::Save));
+        }
+        wheel(&mut cx, (500., 200.), -120.);
+        assert_eq!(offset("library-categories").0, 120.);
+        say(&mut cx, window, category(Msg::Edit));
+        wheel(&mut cx, (590., 450.), -96.);
+        assert_eq!(offset(crate::categories::LIST).1, 96.);
+        // The wheel turns while a row is held, so it can go further than fits.
+        let input = |cx: &mut HeadlessAppContext, input: PlatformInput| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(input, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let before = all(&mut cx);
+        let hold = |y: f32| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(590.), px(y)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            })
+        };
+        input(
+            &mut cx,
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: point(px(590.), px(450.)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+        );
+        input(&mut cx, hold(470.));
+        wheel(&mut cx, (590., 470.), -960.);
+        assert_eq!(offset(crate::categories::LIST).1, 1056.);
+        input(&mut cx, hold(451.));
+        input(
+            &mut cx,
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: point(px(590.), px(451.)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+        );
+        let after = all(&mut cx);
+        let from = (0..before.len()).find(|&i| before[i] != after[i]).unwrap();
+        assert_eq!(after[from + 20], before[from], "20 rows of 48 points down");
+        say(&mut cx, window, category(Msg::Close));
+        for c in all(&mut cx).iter().filter(|c| c.name.starts_with("More")) {
+            say(&mut cx, window, category(Msg::Edit));
+            say(&mut cx, window, category(Msg::Delete(c.id)));
+            say(&mut cx, window, category(Msg::Confirm));
+        }
+        say(&mut cx, window, category(Msg::Close));
+
+        let shelf = Shelf::Category(made[0].id);
+        say(&mut cx, window, Message::Nav(Screen::Library(shelf)));
+        assert!(shown(&mut cx, shelf).0.is_empty());
+        say(&mut cx, window, Message::Nav(Screen::Library(Shelf::All)));
+        let right_click = |cx: &mut HeadlessAppContext| {
+            drag(cx, window, MouseButton::Right, &[(340., 400.)]);
+            window
+                .update(cx, |root, _, _| {
+                    match root.app.categories.popup.as_ref().map(|p| &p.kind) {
+                        Some(Kind::File { series, adding, .. }) => {
+                            assert!(!adding);
+                            Some(series.title.clone())
+                        }
+                        _ => None,
+                    }
+                })
+                .unwrap()
+        };
+        let view = |cx: &mut HeadlessAppContext, view| {
+            window
+                .update(cx, |root, _, _| root.app.prefs.view = view)
+                .unwrap();
+            say(cx, window, category(Msg::Close));
+        };
+        view(&mut cx, View::List);
+        right_click(&mut cx).expect("a right click asks for the row's categories");
+        view(&mut cx, View::Covers);
+        let asked = right_click(&mut cx).expect("a right click asks for the cover's categories");
+        say(&mut cx, window, category(Msg::Tick(made[0].id)));
+        say(&mut cx, window, category(Msg::Save));
+        assert_eq!(
+            shown(&mut cx, shelf),
+            (vec![asked.clone()], vec![1, 0, 0]),
+            "the category has it"
+        );
+
+        let id = |title: &str| {
+            ids[["One", "Two", "Three"]
+                .iter()
+                .position(|t| *t == title)
+                .unwrap()]
+        };
+        say(&mut cx, window, Message::ToggleLibrary(id(&asked)));
+        assert_eq!(shown(&mut cx, shelf), (Vec::new(), vec![0, 0, 0]));
+        say(&mut cx, window, Message::ToggleLibrary(id(&asked)));
+        say(&mut cx, window, category(Msg::Save));
+        assert_eq!(shown(&mut cx, shelf).1, [1, 0, 0], "back where it was");
+        say(&mut cx, window, Message::LibrarySearch("nothing".into()));
+        assert_eq!(shown(&mut cx, shelf), (Vec::new(), vec![0, 0, 0]));
+        say(&mut cx, window, Message::LibrarySearch(String::new()));
+
+        say(&mut cx, window, category(Msg::Edit));
+        say(&mut cx, window, category(Msg::Delete(made[0].id)));
+        say(&mut cx, window, category(Msg::Confirm));
+        assert_eq!(shown(&mut cx, Shelf::All).0.len(), 3);
+        assert_eq!(shown(&mut cx, Shelf::All).1, [0, 0]);
+    }
 
     /// The library as a list, and Discover's trending covers: no shot in the tour has them.
     #[test]

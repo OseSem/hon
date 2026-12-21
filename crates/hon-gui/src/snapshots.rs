@@ -142,6 +142,48 @@ impl Harness {
         harness
     }
 
+    /// The app over a new database in `dir` that knows these series, none in the library;
+    /// and their ids.
+    pub fn with_series(dir: &Path, titles: &[&str]) -> (Harness, Vec<i64>) {
+        use hon::commands::Ctx;
+        use hon::config::{Config, Paths};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let paths = Paths::under(dir);
+        std::fs::write(dir.join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let config = Config::load(&paths).unwrap();
+        let db = hon_core::db::Db::open(&paths.db_file).unwrap();
+        let ids = titles
+            .iter()
+            .map(|t| db.series(&[t.to_lowercase()], t).unwrap().id)
+            .collect();
+        let ctx = Rc::new(Ctx {
+            sources: Vec::new(),
+            db,
+            config: config.clone(),
+            tracking: None,
+        });
+        let started = crate::Started {
+            latest: Rc::new(RefCell::new(ctx.clone())),
+            ctx,
+            sources: Vec::new(),
+            sources_page: crate::sources::Page::new(
+                paths.db_file.clone(),
+                paths.plugins_dir.clone(),
+            ),
+            covers: crate::covers::Covers::new(dir.join("covers")),
+            settings: crate::settings::Store::new(dir),
+            local: Arc::new(hon_core::local::LocalSource::new(config.local_roots())),
+            paths,
+            config,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut h = Harness::from(started, rt);
+        h.app.welcome = None;
+        (h, ids)
+    }
+
     /// Runs `task` and every task its messages lead to, until all are done.
     pub fn run(&mut self, task: Task<Message>) {
         self.run_watching(task, |_| {});
@@ -1324,6 +1366,113 @@ fn library() {
     h.send(Message::LibrarySearch(String::new()));
     h.send(Message::ToggleLibrary(ids[0]));
     assert!(!h.app.in_library(ids[0]), "the same button takes it out");
+}
+
+/// Categories with none, a few, and many with long names; the popups; and a series' page. At
+/// the usual window and at the narrowest. Changes the copy's database.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn categories() {
+    use crate::categories::Msg;
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    h.app.welcome = None;
+    let both = |h: &mut Harness, name: &str| {
+        h.shot(name);
+        h.size = crate::MIN_WINDOW;
+        h.shot(&format!("{name}-narrow"));
+        h.size = crate::WINDOW;
+        h.send(Message::Resized(h.size));
+    };
+    let say = |h: &mut Harness, msg: Msg| h.send(Message::Categories(msg));
+    let make = |h: &mut Harness, name: &str| {
+        say(h, Msg::Draft(name.into()));
+        say(h, Msg::Create);
+        h.app.categories.all.last().unwrap().id
+    };
+    let paths: Vec<PathBuf> = (h.app.local_series().iter())
+        .map(|l| l.series.path.clone())
+        .collect();
+    let mut ids = Vec::new();
+    for path in paths {
+        h.send(Message::OpenLocal(path));
+        let id = h.app.tab().unwrap().series.series.id;
+        if !h.app.in_library(id) {
+            h.send(Message::ToggleLibrary(id));
+        }
+        ids.push(id);
+    }
+    assert!(ids.len() > 3, "HON_HOME needs a library folder of 4 series");
+    let all = Message::Nav(Screen::Library(Shelf::All));
+    h.send(all.clone());
+    both(&mut h, "categories-none");
+    say(&mut h, Msg::Edit);
+    h.shot("categories-edit-none");
+
+    let mut made = Vec::new();
+    for name in ["Favourites", "Weekly", "To read", "Finished"] {
+        made.push(make(&mut h, name));
+    }
+    say(&mut h, Msg::Close);
+    for (i, &id) in ids.iter().enumerate() {
+        say(&mut h, Msg::File(id));
+        say(&mut h, Msg::Tick(made[i % 3]));
+        if i % 4 == 0 {
+            say(&mut h, Msg::Tick(made[3]));
+        }
+        if i == 1 {
+            both(&mut h, "categories-file");
+        }
+        say(&mut h, Msg::Save);
+    }
+    h.send(all.clone());
+    both(&mut h, "categories-all");
+    h.send(Message::Nav(Screen::Library(Shelf::Category(made[0]))));
+    both(&mut h, "categories-shelf");
+    say(&mut h, Msg::Edit);
+    both(&mut h, "categories-edit");
+    say(&mut h, Msg::Rename(made[1]));
+    h.shot("categories-rename");
+    say(&mut h, Msg::Delete(made[1]));
+    h.shot("categories-delete");
+    say(&mut h, Msg::Keep);
+    say(&mut h, Msg::Draft("weekly".into()));
+    say(&mut h, Msg::Create);
+    h.shot("categories-taken");
+    say(&mut h, Msg::Close);
+    h.send(Message::OpenEntry {
+        id: ids[0],
+        read: false,
+    });
+    both(&mut h, "categories-series");
+
+    h.send(Message::ToggleLibrary(ids[0]));
+    h.send(Message::ToggleLibrary(ids[0]));
+    both(&mut h, "categories-add");
+    say(&mut h, Msg::Save);
+
+    // Many, and long ones.
+    say(&mut h, Msg::Edit);
+    make(
+        &mut h,
+        "Everything my sister told me to read before the summer is over and I still haven't",
+    );
+    make(
+        &mut h,
+        "いつか読むかもしれないけれど多分読まない長い長い名前の分類",
+    );
+    for i in 1..=18 {
+        make(&mut h, &format!("Shelf number {i}"));
+    }
+    both(&mut h, "categories-many-edit");
+    say(&mut h, Msg::Close);
+    h.send(all);
+    both(&mut h, "categories-many");
+    say(&mut h, Msg::File(ids[0]));
+    both(&mut h, "categories-many-file");
+    say(&mut h, Msg::Close);
 }
 
 /// A series two sources title differently, found as one result once AniList's names for it
