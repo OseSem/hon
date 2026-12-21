@@ -68,8 +68,9 @@ impl InUse {
     /// The library to this hon alone while the guard lives. Fails when another has it open.
     pub fn alone(&mut self) -> anyhow::Result<Alone<'_>> {
         if let Some(file) = &self.file {
-            // Not every system can turn a shared lock into an exclusive one.
-            file.unlock().context("unlocking hon.lock")?;
+            // Not every system can turn a shared lock into an exclusive one. Windows fails to
+            // unlock a file that isn't locked; one still locked is caught by `try_lock`.
+            let _ = file.unlock();
             match file.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
