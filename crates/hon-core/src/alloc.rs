@@ -237,6 +237,11 @@ pub fn purge(bytes: &[u8]) {
 mod tests {
     use super::*;
 
+    /// What hon and hon-gui do; without it no block here would be purgeable.
+    #[cfg(target_os = "macos")]
+    #[global_allocator]
+    static ALLOC: Alloc = Alloc;
+
     #[test]
     fn volatile_bytes_come_back_intact() {
         let bytes: Vec<u8> = (0..BIG * 4).map(|i| i as u8).collect();
