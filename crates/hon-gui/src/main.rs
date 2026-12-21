@@ -7,6 +7,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod alloc;
+mod browse;
 mod chrome;
 mod covers;
 mod downloads;
@@ -53,7 +54,7 @@ use hon_core::local::{LocalSeries, LocalSource};
 use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
 use hon_core::plugins::store::Store;
 use hon_core::search::{
-    SearchOutcome, SourceSummary, TitleGroup, known, search_all, search_progress,
+    SearchOutcome, SourceSummary, TitleGroup, known, search_all, search_progress, title_keys,
 };
 use hon_core::sources::Source;
 use hon_core::track::library::{first_status, missing_from_list, take_in_list};
@@ -537,6 +538,8 @@ pub enum Message {
     /// The art behind a series' header, by cover key.
     HeaderLoaded(String, covers::Header),
     Trending(Vec<Trend>),
+    /// Discover's source tabs.
+    Browse(browse::Msg),
     /// Searches the sources for a title picked on Discover.
     SearchFor(String),
     /// Shows a series' whole description, or folds it again.
@@ -630,6 +633,7 @@ impl Message {
                 | Message::OpenPath(..)
                 | Message::Launched(_)
                 | Message::SearchFor(_)
+                | Message::Browse(browse::Msg::Open(_))
                 | Message::Read(..)
                 | Message::Continue
                 | Message::SelectTab(_)
@@ -708,6 +712,7 @@ pub struct App {
     scale: f32,
     notes: Vec<String>,
     trending: Vec<Trend>,
+    browse: browse::Browse,
     /// Keys whose header art was asked for.
     banners: HashSet<String>,
     /// Open the first result of the next search and resume reading it.
@@ -784,6 +789,8 @@ pub struct SeriesView {
     pub group: Option<TitleGroup>,
     pub failed: Option<String>,
     pub source: Option<SourceId>,
+    /// The source it was opened on from its list, chosen over the one last read on.
+    opened_on: Option<SourceId>,
     pub progress: HashMap<ChapterNo, Progress>,
     /// Downloaded chapters and their files.
     pub downloads: Vec<(ChapterNo, PathBuf)>,
@@ -807,6 +814,7 @@ impl SeriesView {
             group: None,
             failed: None,
             source: None,
+            opened_on: None,
             progress,
             downloads,
             chapters: Vec::new(),
@@ -823,10 +831,24 @@ impl SeriesView {
     }
 
     fn set_group(&mut self, group: TitleGroup) {
-        self.source = Some(starting_source(&group, &self.progress));
+        let opened_on = self.opened_on.clone().filter(|s| group.source(s).is_some());
+        let source = opened_on.unwrap_or_else(|| starting_source(&group, &self.progress));
+        self.source = Some(source);
         self.group = Some(group);
         self.failed = None;
         self.rebuild();
+    }
+
+    /// Shows the series on `source`, now or once it answers.
+    fn open_on(&mut self, source: SourceId) {
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|g| g.source(&source).is_some())
+        {
+            self.set_source(source.clone());
+        }
+        self.opened_on = Some(source);
     }
 
     fn set_source(&mut self, source: SourceId) {
@@ -1022,6 +1044,7 @@ impl App {
         {
             page.refresh(&ctx.db);
         }
+        app.show_source_settings();
         app.desktop = theme::watch::desktop_now();
         let mut tasks = vec![
             app.apply_theme(),
@@ -1133,6 +1156,7 @@ impl App {
             scale: 2.0,
             notes: Vec::new(),
             trending: Vec::new(),
+            browse: browse::Browse::default(),
             banners: HashSet::new(),
             read_first: false,
             read_at: None,
@@ -1547,7 +1571,50 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
-        Task::batch([task, self.reader_shown()])
+        Task::batch([task, self.reader_shown(), self.browse_shown()])
+    }
+
+    /// Reads the list picked on Discover once it's on screen, if it wasn't read yet.
+    fn browse_shown(&mut self) -> Task<Message> {
+        let searched = self.searching || self.outcome.is_some();
+        let on_screen = self.ctx.is_ok()
+            && self.welcome.is_none()
+            && self.active.is_none()
+            && self.screen == Screen::Discover
+            && !searched;
+        if !on_screen {
+            return Task::none();
+        }
+        self.browse
+            .start(&self.sources, &self.rt)
+            .map(Message::Browse)
+    }
+
+    /// Opens a series from a source's list, on that source: its other sources known from
+    /// before stay to pick from.
+    fn open_listed(&mut self, ctx: &Ctx, manga: MangaRef) -> Task<Message> {
+        let mut keys: Vec<String> = title_keys(&manga).collect();
+        // A title with no letters or digits has no key of its own.
+        if keys.is_empty() {
+            keys.push(manga.title.clone());
+        }
+        let remembered = ctx.db.series(&keys, &manga.title).and_then(|series| {
+            ctx.db
+                .set_series_sources(series.id, std::slice::from_ref(&manga))?;
+            Ok(series.id)
+        });
+        let id = match remembered {
+            Ok(id) => id,
+            Err(e) => {
+                self.notes.push(format!("{e:#}"));
+                return Task::none();
+            }
+        };
+        let task = self.open_by_id(ctx, id, false, None);
+        if let Some(i) = self.tab_of(id) {
+            self.tabs[i].series.open_on(manga.source);
+        }
+        task
     }
 
     /// The reader on screen and how it's wrapped: its widgets, and the strip's scroll
@@ -1903,6 +1970,29 @@ impl App {
                 Task::none()
             }
             Message::OpenEntry { id, read } => self.open_by_id(&ctx, id, read, None),
+            Message::Browse(browse::Msg::Open(manga)) => self.open_listed(&ctx, *manga),
+            Message::Browse(msg) => {
+                let top = match &msg {
+                    browse::Msg::Reload => self.browse.shown(&self.sources).map(|(_, at)| {
+                        let start = task::widget::AbsoluteOffset { x: 0., y: 0. };
+                        task::widget::scroll_to(at.rows_id(), start)
+                    }),
+                    _ => None,
+                };
+                let (task, wanted) = self.browse.update(msg, &self.sources, &self.rt);
+                let titles = wanted
+                    .into_iter()
+                    .filter(|m| !self.cover_cache.contains_key(&cover_key(&m.title)))
+                    .map(|m| {
+                        let keys: Vec<String> = title_keys(&m).collect();
+                        let series = ctx.db.find_series(&keys).ok().flatten();
+                        (m.title, series)
+                    })
+                    .collect();
+                let covers = self.want_covers(titles);
+                let task = task.map(Message::Browse);
+                Task::batch(top.into_iter().chain([task, covers]))
+            }
             Message::OpenPath(path, page) => self.open_path(&ctx, &path, page),
             Message::Launched(launch) => {
                 let focus = window::gain_focus();
@@ -2224,8 +2314,10 @@ impl App {
                     return Task::none();
                 };
                 let (task, changed) = page.update(msg, &ctx.db, &self.rt);
-                if changed {
-                    self.reload_sources(&ctx);
+                match changed {
+                    sources::Changed::Nothing => {}
+                    sources::Changed::Installed => self.reload_sources(&ctx),
+                    sources::Changed::Setting(id) => self.reload_source(&ctx, &id),
                 }
                 task.map(Message::Sources)
             }
@@ -2993,6 +3085,33 @@ impl App {
                 self.sources = sources;
             }
             Err(e) => self.notes.push(format!("{e:#}")),
+        }
+        self.browse.forget(None);
+        self.show_source_settings();
+    }
+
+    /// Loads one installed plugin again, to run with the settings saved for it now.
+    fn reload_source(&mut self, ctx: &Ctx, id: &str) {
+        let Some(page) = &self.sources_page else {
+            return;
+        };
+        let _inside = self.rt.enter();
+        match Store::new(&ctx.db, page.plugins_dir()).load_source(id) {
+            Ok(source) => {
+                if let Some(old) = self.sources.iter_mut().find(|s| s.id().slug() == id) {
+                    *old = source;
+                }
+            }
+            Err(e) => self.notes.push(format!("{e:#}")),
+        }
+        self.browse.forget(Some(id));
+        self.show_source_settings();
+    }
+
+    /// Hands the Sources screen what each source can be set to, and is.
+    fn show_source_settings(&mut self) {
+        if let Some(page) = &mut self.sources_page {
+            page.take_settings(&self.sources);
         }
     }
 

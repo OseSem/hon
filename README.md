@@ -36,6 +36,8 @@ desktop app is a Homebrew cask and on the releases page.
 
 - Searches all your sources at the same time, and a chapter you've read counts as read on
   every one of them.
+- Browses a source's own lists on the desktop, such as popular and latest, when the source
+  has them.
 - Reads in the terminal, with sharp pages in Kitty, Ghostty, WezTerm, iTerm2 and Sixel
   terminals.
 - Reads on the desktop as a long strip or page by page, two pages side by side, right to

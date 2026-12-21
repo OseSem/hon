@@ -127,14 +127,14 @@ pub fn segmented(segments: Vec<AnyElement>) -> Div {
 
 pub fn seg_text(
     id: impl Into<gpui::ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     on: bool,
     msg: Message,
 ) -> AnyElement {
     ui::button(id, theme::segment(on), Some(send(msg)))
         .px(px(12.))
         .py(px(6.))
-        .child(ui::text(label, 12., theme::SEMI))
+        .child(ui::text(label.into(), 12., theme::SEMI).whitespace_nowrap())
         .into_any_element()
 }
 
@@ -584,6 +584,15 @@ pub fn synopsis(description: &str) -> (String, bool) {
     )
 }
 
+/// `name` cut to `most` characters, for names a source gives where there's one line.
+pub fn short(name: &str, most: usize) -> SharedString {
+    if name.chars().count() <= most {
+        return name.to_string().into();
+    }
+    let cut: String = name.chars().take(most.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end()).into()
+}
+
 pub fn chapter_count(n: usize) -> String {
     match n {
         1 => "1 chapter".into(),
@@ -613,6 +622,13 @@ mod tests {
         assert!(is_new(at(3)));
         assert!(!is_new(at(30)));
         assert!(!is_new(None));
+    }
+
+    #[test]
+    fn long_names_are_cut_to_fit() {
+        assert_eq!(short("Popular", 7), "Popular");
+        assert_eq!(short("Popular now", 9), "Popular…");
+        assert_eq!(short("人気の作品一覧", 4), "人気の…");
     }
 
     #[test]

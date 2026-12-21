@@ -52,6 +52,14 @@ impl Art {
         }
     }
 
+    /// `picture`, and `title`'s own color.
+    pub fn with(app: &App, title: &str, picture: Picture) -> Art {
+        Art {
+            image: Some(picture),
+            ..Art::of(app, title)
+        }
+    }
+
     /// As `common::cover`, from the art alone. Size it as a div.
     pub fn cover(&self, title: &str, initial: f32, radius: f32) -> Div {
         let frame = div()
@@ -451,27 +459,53 @@ impl Render for Body {
             })
             .size_full();
         }
-        // As common::fluid_grid: cells at most a card wide, as many as fit.
-        let max_cell = CARD_W + 16.0;
-        let per_row = (((width + GRID_GAP) / (max_cell + GRID_GAP)).ceil() as usize).max(1);
-        let cell_w = (width - GRID_GAP * (per_row - 1) as f32) / per_row as f32;
-        let cell_h = cell_w * card_height() / max_cell;
-        let lines = items.len().div_ceil(per_row);
-        ui::rows("page:library", lines, move |line, _, _| {
+        let count = items.len();
+        cover_rows("page:library", width, count, None, move |i, _| {
+            card(&items[i], i)
+        })
+        .size_full()
+    }
+}
+
+/// How many cover cards go in a row `width` wide, as `common::fluid_grid` has it: cells at
+/// most a card wide, as many as fit.
+pub fn covers_per_row(width: f32) -> usize {
+    (((width + GRID_GAP) / (CARD_W + 16.0 + GRID_GAP)).ceil() as usize).max(1)
+}
+
+/// `count` cover cards in rows that are only built near the screen, and `foot` in a row of
+/// its own after them.
+pub fn cover_rows(
+    id: impl Into<SharedString>,
+    width: f32,
+    count: usize,
+    foot: Option<Box<dyn Fn() -> AnyElement>>,
+    card: impl Fn(usize, &gpui::App) -> AnyElement + 'static,
+) -> ui::list::Rows {
+    let per_row = covers_per_row(width);
+    let cell_w = (width - GRID_GAP * (per_row - 1) as f32) / per_row as f32;
+    let cell_h = cell_w * card_height() / (CARD_W + 16.0);
+    let lines = count.div_ceil(per_row);
+    ui::rows(
+        id,
+        lines + usize::from(foot.is_some()),
+        move |line, _, cx| {
+            if let Some(foot) = foot.as_ref().filter(|_| line == lines) {
+                return centered(width, cell_h + GRID_GAP, foot()).into_any_element();
+            }
             let start = line * per_row;
-            let end = (start + per_row).min(items.len());
+            let end = (start + per_row).min(count);
             let cells = (start..end).map(|i| {
                 div()
                     .w(px(cell_w))
                     .h(px(cell_h))
                     .flex_none()
-                    .child(card(&items[i], i))
+                    .child(card(i, cx))
             });
             let cells = div().flex().flex_row().gap(px(GRID_GAP)).children(cells);
             centered(width, cell_h + GRID_GAP, cells).into_any_element()
-        })
-        .size_full()
-    }
+        },
+    )
 }
 
 /// A list line `h` tall holding `content`, `width` wide, in the middle of the page.

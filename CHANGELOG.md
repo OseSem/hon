@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Sources can have settings, such as which image server to use. Change them in hon-gui under
+  Sources, or with `hon source settings <id> <setting> <value>`. They stay when a source
+  updates.
+- Source plugins can offer lists to browse and settings, with `api = 2`. Plugins with
+  `api = 1` work as before. [Writing source plugins](https://github.com/OseSem/hon/blob/main/docs/plugins.md)
+  describes both, and `hon source test` has `--browse`, `--from` and `--set` to try them.
+
+### hon-gui
+
+- Discover has a tab for each source with lists of its own, such as popular and latest. A
+  list loads more as you scroll, and picking a series opens it on that source.
+
 ## 0.2.2
 
 ### hon-gui

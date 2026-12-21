@@ -10,7 +10,8 @@ hon source install <id>
 ```
 
 This page is the reference for writing those plugins and publishing a repo of them. It
-covers interface version `api = 1`.
+covers interface versions `api = 1` and `api = 2`, which adds [lists to browse](#lists-to-browse)
+and [settings](#settings). Both are optional, and an `api = 1` plugin keeps working as it is.
 
 Plugins run in [Luau](https://luau.org), the Lua 5.1 dialect, in a sandbox. A plugin can't
 touch files or run commands, and it reaches the network only through `http`. hon parses the
@@ -116,6 +117,8 @@ hon source test sources/example.lua --chapters solo-leveling
 hon source test sources/example.lua --pages 101
 ```
 
+[Lists to browse](#lists-to-browse) and [Settings](#settings) add to this example.
+
 ## The manifest
 
 A plugin file returns one table: the manifest fields below plus the functions.
@@ -125,7 +128,7 @@ A plugin file returns one table: the manifest fields below plus the functions.
 | `id` | string | yes | Matches `^[a-z0-9][a-z0-9_-]{0,63}$`. It names the installed file, what `--source` takes, and the source in reading history. It must equal the `id` the repo's index lists for the file. |
 | `name` | string | yes | Shown to the user and put in front of every error message. Control characters become spaces; it can't be empty. |
 | `lang` | string | yes | The language of the chapters. Only `"en"` sources install in this version of hon; others show "language not supported yet". |
-| `api` | whole number | yes | The plugin interface version: `1`. A plugin with a higher `api` shows "needs a newer hon" and can't be installed. |
+| `api` | whole number | yes | The plugin interface version: `1`, or `2` for a plugin with `lists`, `browse` or `settings`. A plugin with a higher `api` than hon knows shows "needs a newer hon" and can't be installed. |
 | `version` | whole number | no, default `1` | Raise it on every change, so `hon source list` shows the update. |
 | `nsfw` | boolean | no, default `false` | `hon source list` hides NSFW sources unless given `--nsfw`. |
 | `requests_per_second` | number | no, default `4` | This plugin's rate limit, from `0.1` to `50`. Every `http` request and every default page download waits its turn. |
@@ -134,6 +137,11 @@ A plugin file returns one table: the manifest fields below plus the functions.
 | `chapters` | function | yes | |
 | `pages` | function | yes | |
 | `fetch_page` | function | no | |
+| `lists` | list | no, `api = 2` | The lists people can browse. See [Lists to browse](#lists-to-browse). |
+| `browse` | function | with `lists`, `api = 2` | |
+| `settings` | list | no, `api = 2` | What people can set. See [Settings](#settings). |
+
+Under `api = 1`, hon ignores the last three.
 
 ## The functions
 
@@ -210,6 +218,119 @@ fetch_page = function(page)
 end,
 ```
 
+### Lists to browse
+
+A site's own lists, such as its most popular or latest series, show on hon-gui's Discover
+screen, under a tab with the source's name. Set `api = 2`, name the lists, and define
+`browse`:
+
+```lua
+lists = {
+  { id = "popular", name = "Popular" },
+  { id = "latest", name = "Latest" },
+},
+
+browse = function(list, from)
+  local page = from or 1
+  local doc = util.get_html(BASE .. "/" .. list, { query = { page = page } })
+  local results = {}
+  for _, card in ipairs(doc:select(".result")) do
+    local link = card:select_one("a.title")
+    local slug = link:attr("href"):match("^/manga/([%w-]+)$")
+    table.insert(results, {
+      id = slug,
+      title = link:text(),
+      url = BASE .. "/manga/" .. slug,
+      cover = BASE .. "/covers/" .. slug .. ".jpg",
+    })
+  end
+  return { results = results, next = doc:select_one("a.next") and page + 1 }
+end,
+```
+
+`lists` holds 1 to 16 lists, in the order to show them. Each `id` matches
+`^[a-z0-9][a-z0-9_-]{0,63}$` and each `name` is at most 80 characters. `lists` and `browse`
+go together: one without the other is an error.
+
+`browse(list, from)` gets the `id` of a list. `from` is `nil` for the first page, and after
+that whatever `next` was on the page before. Return a table with:
+
+- `results`: required, a list as `search` returns it. An entry may also have a `cover`, the
+  `http` or `https` URL of its cover image. hon downloads covers with a GET that sends your
+  manifest `headers` under your rate limit, and only for entries near the screen. Without a
+  `cover`, or with one that doesn't load, AniList's cover shows.
+- `next`: where the next page starts, a string or a whole number, such as a page number or
+  a cursor the site gave you. No `next`, or the same one as `from`, ends the list.
+
+hon asks for the next page as the reader nears the end of the list. It leaves out a series
+it already listed, so a list that moves on while it's read shows nothing twice. Once a page
+has nothing new, hon only reads on when asked to. A list ends at 10,000 series. hon waits
+20 s for a page, and a slow or broken source holds up only its own tab.
+
+Opening a series from a list opens it on that source: `chapters` gets its `id`, `title` and
+`url`, as after a search.
+
+### Settings
+
+A plugin can have options people change in hon, such as which image server to use. Set
+`api = 2` and declare them:
+
+```lua
+settings = {
+  {
+    id = "server",
+    type = "choice",
+    name = "Image server",
+    help = "Try another one when pages load slowly.",
+    options = { { id = "main", name = "Main" }, { id = "backup", name = "Backup" } },
+    default = "main",
+  },
+  { id = "small", type = "switch", name = "Smaller images", default = false },
+},
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Matches `^[a-z][a-z0-9_]{0,63}$`. What the plugin reads the value by. |
+| `type` | `"choice"`, one of a list of options, or `"switch"`, on or off. |
+| `name` | Shown to the user, at most 80 characters. |
+| `help` | Optional: a line under the name, at most 300 characters. |
+| `options` | For a choice: 1 to 64 options, each with an `id` as a list's and a `name`. |
+| `default` | For a choice, the `id` of an option; for a switch, `true` or `false`. |
+
+Read the values inside your functions, from `hon.settings`:
+
+```lua
+pages = function(chapter)
+  local host = hon.settings.server == "backup" and "https://b.example.com" or BASE
+  local size = hon.settings.small and "small" or "full"
+  return json.decode(util.get(host .. "/pages/" .. chapter.id, { query = { size = size } }))
+end,
+```
+
+- A choice reads as the option's `id`, and a switch as `true` or `false`.
+- `hon.settings` is read-only, and a name you didn't declare is an error. At a file's top
+  level, where hon doesn't know the settings yet, reading it is an error too.
+- A plugin only sees its own settings.
+- hon keeps what people set when the source updates, and forgets it when the source is
+  removed. When an update drops the option someone picked, or changes a setting's type, the
+  setting reads as its default.
+- Changing a setting loads the plugin again, so globals and cookies start fresh. A reader
+  that's already open goes on with the old value.
+- Up to 32 settings. They're for plain options: hon stores them as readable text, so don't
+  ask for passwords or tokens.
+
+People change them in hon-gui under Sources, or with `hon source settings`:
+
+```sh
+hon source settings example                  # every setting, its value and what it can be
+hon source settings example server backup
+hon source settings example server --reset   # back to the default
+```
+
+A mistake in `lists` or `settings` stops the plugin from loading, with an error that names
+the field.
+
 ### Errors
 
 Raise an error with `error("message")` when a page doesn't look as expected. hon shows the
@@ -236,7 +357,11 @@ hon checks everything a plugin returns, and fixes or refuses what it can't use:
   the first one in the order you returned them. Return them in any order, but put the
   version you want kept first when a site lists a number twice.
 - **`alt_titles`.** Only the first 32 are read; empty ones are dropped.
-- **Counts.** Search results past 2,000 are dropped. More than 20,000 chapters or 2,000 pages
+- **`browse`.** `results` follows the rules for search results. A `cover` that isn't an
+  `http` or `https` URL is ignored. A `next` that's empty, a fraction or longer than 4 KiB
+  is an error.
+- **Counts.** Search results past 2,000 are dropped, and so are those past 500 on one
+  `browse` page. More than 20,000 chapters or 2,000 pages
   is an error.
 - **Text budget.** hon copies at most 64 MiB of string data out of one call's result. Past
   that, the call fails.
@@ -446,6 +571,7 @@ date.parse("yesterday", "%Y-%m-%d")                  -- nil
 ```lua
 hon.version      -- this hon's version, such as "0.1.0"
 hon.browser_ua   -- a desktop browser's User-Agent, for sites that refuse other clients
+hon.settings     -- the plugin's settings, under api = 2; see Settings
 ```
 
 Requests send hon's own User-Agent (`hon/<version>`) unless the manifest or the request sets
@@ -472,6 +598,12 @@ log.debug("found " .. #results .. " results")   -- example: found 2 results
 | Strings returned to hon | 64 KiB each; `fetch_page` bytes up to 32 MiB |
 | String data copied out of one call | 64 MiB |
 | Search results | 2,000; the rest are dropped |
+| `lists` | 16 |
+| Results per `browse` page | 500; the rest are dropped |
+| `next` | 4 KiB |
+| Series per list | 10,000 |
+| A cover image | 8 MiB |
+| `settings` | 32, each choice with up to 64 options |
 | Chapters per series | 20,000 |
 | Pages per chapter | 2,000 |
 | `alt_titles` per result | 32 read |
@@ -489,7 +621,7 @@ log.debug("found " .. #results .. " results")   -- example: found 2 results
 A plugin that runs past a limit gets an error for that call. The next call gets its own
 60 s.
 
-Searching is shorter. When the user searches, hon waits 20 s for each source's `search`,
+Browsing and searching are shorter. hon-gui waits 20 s for a page of a list. When the user searches, hon waits 20 s for each source's `search`,
 then 20 s for the `chapters` of the results it shows, not 60 s for each. A source still
 working when that time is up is listed as failed for that search.
 
@@ -504,6 +636,13 @@ key.pub              the minisign public key
 sources/example.lua  one file per source
 lib/util.lua         modules the sources require
 ```
+
+### `api` and older versions of hon
+
+An older hon can't run a plugin whose `api` it doesn't know. It lists that source as "needs a
+newer hon", and someone who already installed an earlier version keeps that one working. The
+repo's other sources are unaffected. So move a plugin to `api = 2` when it gets lists or
+settings, and leave the rest at `1`.
 
 ### `index.json`
 
@@ -540,7 +679,7 @@ lib/util.lua         modules the sources require
 | Field | Meaning |
 | --- | --- |
 | `name` | The repo's name in `hon repo list` and `hon source list`. `hon source index` keeps the name an existing `index.json` has, and otherwise uses the folder's name. |
-| `api` | The interface version the index was written for. |
+| `api` | The interface version the index was written for: the highest `api` of its sources. |
 | `sources[].id`, `name`, `version`, `lang`, `nsfw`, `api` | Copied from the plugin's manifest. hon decides what to list and install from these, before it runs the file. |
 | `sources[].file` | The plugin's path, `sources/<name>.lua`. |
 | `sources[].sha256` | The file's SHA-256, in lowercase hex. |
@@ -595,12 +734,25 @@ release, publish the old code under a higher `version`.
 hon source test <file.lua> --search <query>
 hon source test <file.lua> --chapters <manga-id>
 hon source test <file.lua> --pages <chapter-id>
+hon source test <file.lua> --browse <list-id> [--from <next>]
 ```
 
 It loads a plugin file without installing it, runs one function, and prints the result as
 hon reads it: after the output rules, so chapters come out sorted, de-duplicated, and
 without the ones whose number didn't parse. Search prints `id  title  url`, chapters
-`number  id  title`, and pages one URL per line. `log.debug` lines go to stderr.
+`number  id  title`, and pages one URL per line. Browse prints `id  title  url  cover`, then
+`next: ` with where the next page starts, or `end of the list`. `log.debug` lines go to
+stderr.
+
+Pass that `next` to `--from` to read on. A whole number reaches the plugin as a number,
+anything else as a string.
+
+Settings have their defaults. `--set <setting>=<value>` changes one, and can be repeated: a
+value is an option's `id`, or `on` or `off`.
+
+```sh
+hon source test sources/example.lua --pages 101 --set server=backup --set small=on
+```
 
 `require` looks in `../lib` next to the file, which is the repo's `lib/` for a file in
 `sources/`. Point it elsewhere with `--lib-dir <dir>`. The files aren't hash-checked here.

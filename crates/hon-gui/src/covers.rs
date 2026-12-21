@@ -420,6 +420,32 @@ fn clean(description: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The most memory decoding a cover from a source may take.
+const DECODE_CAP: u64 = 256 << 20;
+
+/// Writes an image a source gave to `file`, at the size covers are drawn. `None` when it's
+/// no image hon draws, or one too big to be a cover.
+pub async fn keep_small(bytes: Vec<u8>, file: PathBuf) -> Option<Picture> {
+    let made = tokio::task::spawn_blocking(move || {
+        let mut reader = ::image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = ::image::Limits::default();
+        limits.max_alloc = Some(DECODE_CAP);
+        reader.limits(limits);
+        let img = reader.decode().ok()?;
+        let fits = img.width() <= COVER_SIZE.0 && img.height() <= COVER_SIZE.1;
+        let small = if fits {
+            img
+        } else {
+            img.thumbnail(COVER_SIZE.0, COVER_SIZE.1)
+        };
+        write_jpeg(&file, &small)?;
+        Some(Picture::from_path(&file))
+    });
+    made.await.ok()?
+}
+
 fn write_jpeg(path: &Path, img: &::image::DynamicImage) -> Option<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).ok()?;
