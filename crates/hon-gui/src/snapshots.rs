@@ -180,6 +180,33 @@ impl Harness {
         self.run(task);
     }
 
+    /// Lays the screen out without a GPU or fonts, for what depends on it: how far text
+    /// scrolls, how pages are cut. Runs what that led to.
+    pub fn draw(&mut self) {
+        if self.app.window != self.size {
+            self.send(Message::Resized(self.size));
+        }
+        let app = std::mem::replace(&mut self.app, App::empty(self.rt.handle().clone()));
+        let cx = self.gpui.get_or_insert_with(|| {
+            let text = Arc::new(gpui::NoopTextSystem::new());
+            HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None))
+        });
+        let size = gpui::size(px(self.size.width), px(self.size.height));
+        let window = cx
+            .open_window(size, |_, cx| cx.new(|cx| Root::still(app, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        let (app, held) = window
+            .update(cx, |root, window, _| {
+                window.remove_window();
+                (root.take_app(), root.take_held())
+            })
+            .unwrap();
+        cx.run_until_parked();
+        self.app = app;
+        self.run(Task::batch(held.into_iter().map(Task::stream)));
+    }
+
     /// Writes the screen as `<name>.png`.
     pub fn shot(&mut self, name: &str) {
         if self.app.window != self.size {
@@ -187,8 +214,14 @@ impl Harness {
         }
         let app = std::mem::replace(&mut self.app, App::empty(self.rt.handle().clone()));
         let cx = self.gpui.get_or_insert_with(headless);
-        let (image, app) = capture(cx, self.size, |_, cx| Root::still(app, cx), Root::take_app);
+        let (image, (app, held)) = capture(
+            cx,
+            self.size,
+            |_, cx| Root::still(app, cx),
+            |root| (root.take_app(), root.take_held()),
+        );
         self.app = app;
+        self.run(Task::batch(held.into_iter().map(Task::stream)));
         let path = self.out.join(format!("{name}.png"));
         // `<name>-<renderer>.png` from iced's days: `home` mustn't take `home-light.png` with it.
         for old in std::fs::read_dir(&self.out).into_iter().flatten().flatten() {
@@ -221,6 +254,98 @@ impl Harness {
     pub fn shot_reader(&mut self, name: &str) {
         self.shot(name);
     }
+}
+
+/// Novels, from the library folders of `HON_HOME`, whose first one has a few volumes.
+#[test]
+#[ignore = "needs HON_HOME with EPUBs and HON_SNAPSHOTS"]
+fn novels() {
+    use crate::novel::{Msg as N, Side};
+    use crate::settings::{Mode, Paper, TextSettings};
+    let out = out_dir().expect("set HON_SNAPSHOTS to the folder the PNGs go to");
+    let mut h = Harness::boot(&out, Launch::default());
+    h.send(Message::Nav(Screen::Library(Shelf::Local)));
+    h.shot("novel-library");
+    let path = h.app.local_series().iter().find_map(|l| match &l.series {
+        crate::on_disk::OnDisk::Novel(s) if s.volumes.len() > 1 => {
+            Some(l.series.path().to_path_buf())
+        }
+        _ => None,
+    });
+    h.send(Message::OpenLocal(path.expect("a novel of a few volumes")));
+    h.shot("novel-series");
+    h.send(Message::Read(2, 0));
+    let id = h.app.tab().unwrap().id;
+    let text = move |h: &mut Harness, msg: N| h.send(Message::Text(id, msg));
+    let set = move |h: &mut Harness, change: &dyn Fn(&mut TextSettings)| {
+        let mut new = h.app.text_reader().unwrap().settings().clone();
+        change(&mut new);
+        h.send(Message::Text(id, N::Set(Box::new(new))));
+    };
+    set(&mut h, &|s| *s = TextSettings::default());
+    h.shot("novel-strip-top");
+    for _ in 0..3 {
+        text(&mut h, N::Screen(true));
+        h.shot("novel-strip");
+    }
+    let pose = |h: &mut Harness| {
+        let tab = h.app.active.expect("reading");
+        let reader = h.app.tabs[tab].reader.as_mut();
+        let reader = reader.and_then(crate::reading::Reading::text_mut);
+        reader.expect("a novel").pose_speaking();
+    };
+    pose(&mut h);
+    h.shot("novel-speaking");
+    text(&mut h, N::ToggleSpeech);
+    h.send(Message::Help);
+    h.shot("novel-keys");
+    h.send(Message::Help);
+    text(&mut h, N::ToggleBookmark);
+    text(&mut h, N::Side(Some(Side::Contents)));
+    h.shot("novel-contents");
+    text(&mut h, N::Side(Some(Side::Bookmarks)));
+    text(&mut h, N::OpenFind);
+    text(&mut h, N::Find("Mira".into()));
+    h.shot("novel-find");
+    text(&mut h, N::CloseFind);
+    text(&mut h, N::Side(None));
+    set(&mut h, &|s| {
+        s.mode = Mode::Pages;
+        s.paper = Paper::Sepia;
+    });
+    h.shot("novel-pages");
+    text(&mut h, N::Seek(0.0));
+    h.shot("novel-pages-first");
+    text(&mut h, N::Turn(1));
+    h.shot("novel-pages-second");
+    h.send(Message::Text(id, N::TogglePanel));
+    h.shot("novel-panel");
+    h.size = Size::new(390.0, 844.0);
+    text(&mut h, N::TogglePanel);
+    h.shot("novel-pages-narrow");
+    set(&mut h, &|s| {
+        s.mode = Mode::Strip;
+        s.paper = Paper::App;
+    });
+    h.shot("novel-strip-narrow");
+    h.size = crate::WINDOW;
+    text(&mut h, N::Seek(1.0));
+    for _ in 0..3 {
+        text(&mut h, N::Screen(true));
+        h.shot("novel-strip-next");
+    }
+    text(&mut h, N::Seek(0.4));
+    text(&mut h, N::Close);
+    let two = "Volume 2".to_string();
+    h.send(Message::FoldVolume(two));
+    h.shot("novel-series-after");
+    h.size = Size::new(940.0, 700.0);
+    h.shot("novel-series-small");
+    h.size = crate::WINDOW;
+    h.send(Message::Nav(Screen::Home));
+    h.shot("novel-home");
+    h.send(Message::Nav(Screen::Settings));
+    h.shot("novel-settings");
 }
 
 fn out_dir() -> Option<PathBuf> {
@@ -1435,7 +1560,7 @@ fn mode_per_series() {
         h.app
             .tab()
             .and_then(|t| t.reader.as_ref())
-            .map(|r| r.mode())
+            .map(|r| r.pages().unwrap().mode())
     };
 
     h.send(Message::OpenEntry {
@@ -1686,7 +1811,16 @@ fn continuous() {
     // Up past its first page, chapter 1 loads above.
     h.scroll_reader(60.0);
     h.shot_reader("continuous-previous");
-    let up = h.app.tab().unwrap().reader.as_ref().unwrap().offset();
+    let up = h
+        .app
+        .tab()
+        .unwrap()
+        .reader
+        .as_ref()
+        .unwrap()
+        .pages()
+        .unwrap()
+        .offset();
     assert!(up > 60.0, "chapter 1's pages went in above: {up}");
 
     // Pages turn straight into the next chapter.

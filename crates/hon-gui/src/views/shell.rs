@@ -14,7 +14,7 @@ use gpui::AppContext;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Render, SharedString, StyleRefinement, Styled, Window, div, px,
+    Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div, px,
 };
 
 use super::common::{column, count_badge, row};
@@ -121,7 +121,7 @@ impl TabStripProps {
             .map(|(i, t)| {
                 let title = t.series.series.title.clone();
                 let label = match &t.reader {
-                    Some(reader) => format!("{title} · Ch {}", reader.chapter().number),
+                    Some(reader) => format!("{title} · {:#}", reader.chapter().number),
                     None => title.clone(),
                 };
                 let art = app.cover(t.series.series.kind(), &title);
@@ -367,7 +367,7 @@ fn sidebar(p: &SidebarProps) -> impl IntoElement {
 fn topbar(p: &TopbarProps) -> impl IntoElement {
     let c = colors();
     let filled = !p.query.is_empty();
-    let input = ui::text_input(SEARCH_INPUT, &p.query, "Search manga")
+    let input = ui::text_input(SEARCH_INPUT, &p.query, "Search manga and novels")
         .on_input(crate::send_with(Message::Query))
         .on_submit(send(Message::Search))
         .look(theme::search)
@@ -564,13 +564,15 @@ pub fn with_notes(screen: AnyElement, notes: &[String]) -> AnyElement {
         .into_any_element()
 }
 
-/// The keyboard shortcuts over the screen.
-pub fn help(screen: AnyElement) -> AnyElement {
+/// The keyboard shortcuts over the screen: a novel's reader has its own.
+pub fn help(screen: AnyElement, novel: bool) -> AnyElement {
     let card = theme::floating()
         .on(div())
         .id("help")
         .occlude()
         .max_w(px(560.))
+        .max_h_full()
+        .overflow_y_scroll()
         .w_full()
         .p(px(28.))
         .flex()
@@ -590,7 +592,7 @@ pub fn help(screen: AnyElement) -> AnyElement {
                     .child(ui::icon(icon::CLOSE, 16.)),
                 ),
         )
-        .child(shortcut_table());
+        .child(shortcut_table(if novel { NOVEL_KEYS } else { MANGA_KEYS }));
     let close = send(Message::Help);
     div()
         .relative()
@@ -614,10 +616,10 @@ pub fn help(screen: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn shortcut_table() -> impl IntoElement {
+fn shortcut_table(reader: &'static [(&str, &str)]) -> impl IntoElement {
     let c = colors();
     let mut rows = column(10.);
-    for (keys, what) in SHORTCUTS {
+    for (keys, what) in reader.iter().chain(APP_KEYS) {
         rows = rows.child(
             div()
                 .flex()
@@ -641,7 +643,7 @@ const TAB_PICK: &str = if cfg!(target_os = "macos") {
     "Ctrl+1 … Ctrl+9"
 };
 /// Keys and what they do in the reader.
-pub const SHORTCUTS: &[(&str, &str)] = &[
+pub const MANGA_KEYS: &[(&str, &str)] = &[
     ("Space, Page Down", "Next screen or page"),
     ("Shift+Space, Page Up", "Previous screen or page"),
     ("↓ ↑, j k", "Scroll, or turn a page"),
@@ -662,6 +664,29 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Tab", "Hide or show the bars"),
     ("+ −", "Wider or narrower strip"),
     ("/", "Search"),
+];
+/// Keys and what they do while reading a novel.
+pub const NOVEL_KEYS: &[(&str, &str)] = &[
+    ("Space, Page Down", "Next screen or page"),
+    ("Shift+Space, Page Up", "Previous screen or page"),
+    ("↓ ↑, j k", "Scroll, or turn a page"),
+    ("← →", "Turn a page, or change chapter when scrolling"),
+    ("n, p", "Next or previous chapter"),
+    ("Home, End", "Start or end of the chapter"),
+    ("m", "Scroll or pages"),
+    ("d", "Two pages side by side"),
+    ("+ −", "Bigger or smaller text"),
+    ("/", "Find in the chapter; Enter goes to the next"),
+    ("r", "Read aloud, pause, go on"),
+    ("b", "Bookmark the paragraph"),
+    ("a", "Scroll by itself; [ and ] change its speed"),
+    ("t", "Contents and bookmarks"),
+    ("o", "Text settings"),
+    ("f, F11", "Full screen"),
+    ("Tab", "Hide or show the bars"),
+];
+/// Keys that do the same everywhere.
+pub const APP_KEYS: &[(&str, &str)] = &[
     (TAB_CLOSE, "Close the tab"),
     (TAB_PICK, "Show the library, or a tab"),
     ("Ctrl+Tab", "Next tab"),

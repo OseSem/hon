@@ -7,6 +7,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod alloc;
+mod books;
 mod chrome;
 mod covers;
 mod downloads;
@@ -18,14 +19,17 @@ mod instance;
 mod local;
 mod look;
 mod menus;
+mod novel;
 mod on_disk;
 mod reader;
+mod reading;
 mod root;
 mod saved_chapters;
 mod settings;
 #[cfg(test)]
 mod snapshots;
 mod sources;
+mod speech;
 mod strip;
 mod task;
 mod theme;
@@ -52,7 +56,7 @@ use hon_core::db::{
 use hon_core::download::{delete_chapter, downloaded, existing_download};
 use hon_core::local::LocalSource;
 use hon_core::model::{ChapterNo, ChapterRef, Kind, MangaRef, SourceId, normalize_title};
-use hon_core::novels::LocalNovels;
+use hon_core::novels::{LocalNovels, NovelSeries};
 use hon_core::plugins::store::Store;
 use hon_core::search::{SearchOutcome, TitleGroup, known, search_all, search_progress};
 use hon_core::sources::{Source, of_kind};
@@ -61,8 +65,10 @@ use hon_core::track::{ANILIST, Listed, Match, Unit, local_number};
 use tokio::runtime::Handle;
 
 use crate::covers::{Cover, Covers, Trend};
+use crate::novel::TextReader;
 use crate::on_disk::OnDisk;
 use crate::reader::{Opening, Reader};
+use crate::reading::Reading;
 pub use crate::root::{read_app, send, send_with};
 use crate::settings::{Backdrop, Fit, Magnifier, Mode, OpenTab, Prefs, Shows, Sort, View};
 use crate::task::{Task, window};
@@ -190,7 +196,13 @@ fn main() {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         // On a Mac gpui's quit ends the process, so `run` never returns: a quit hook is the
         // last that runs, on every platform.
-        cx.on_app_quit(on_quit(latest, listening, handle)).detach();
+        cx.on_app_quit(on_quit(latest, listening, handle.clone()))
+            .detach();
+        cx.on_app_quit(move |_| {
+            speech::quit(&handle);
+            std::future::ready(())
+        })
+        .detach();
         cx.activate(true);
     });
 }
@@ -469,6 +481,8 @@ pub enum Folder {
 #[derive(Debug, Clone, Copy)]
 pub enum Pref {
     Mode(Mode),
+    /// How novels are shown, which is the same for all of them.
+    NovelMode(Mode),
     RightToLeft(bool),
     TwoPages(bool),
     Fit(Fit),
@@ -558,6 +572,18 @@ pub enum Message {
     Continue,
     ToggleRead(ChapterNo),
     SortChapters,
+    /// Folds a volume's chapters away on the series page, or shows them.
+    FoldVolume(String),
+    /// Something the EPUBs of the series with this id say.
+    InBooks(i64, books::Found),
+    /// An EPUB hon was asked to open, and the series it's in.
+    OpenEpub(PathBuf, Result<Option<Box<NovelSeries>>, String>),
+    /// Asks where to write the novel shown as one EPUB: all of it, or the chapters
+    /// downloaded.
+    Export(views::Batch),
+    ExportTo(i64, views::Batch, Option<PathBuf>),
+    Exported(ExportStep),
+    StopExport,
     Back,
     /// The mouse's back button: what Esc does.
     MouseBack,
@@ -565,6 +591,8 @@ pub enum Message {
     Forward,
     /// A message for the reader in the tab with this id.
     Reader(u64, reader::Msg),
+    /// The same, for a novel's.
+    Text(u64, novel::Msg),
     /// Shows a tab by its index; `None` shows the library screens.
     SelectTab(Option<usize>),
     CloseTab(usize),
@@ -726,6 +754,11 @@ pub struct App {
     /// The chapter `read_first` opens, instead of where reading left off.
     read_at: Option<ChapterNo>,
     newest_first: bool,
+    /// The same for novels, whose volumes read from the first.
+    novels_newest_first: bool,
+    /// What novels' files say, by series id.
+    facts: HashMap<i64, books::Facts>,
+    pub exporting: Option<Exporting>,
     pub downloads: downloads::Queue,
     /// Unread chapters of each series the sources have listed, by series id.
     pub unread: HashMap<i64, u32>,
@@ -735,6 +768,23 @@ pub struct App {
     pub checking: Option<Checking>,
     /// New chapters found since the Updates screen was last shown.
     pub unseen: usize,
+}
+
+/// A novel being written as one EPUB.
+pub struct Exporting {
+    pub series: i64,
+    pub done: usize,
+    pub total: usize,
+    dest: PathBuf,
+    /// Stops it when dropped.
+    _task: task::AbortOnDrop,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExportStep {
+    /// This many chapters are in it.
+    At(usize),
+    Done(Result<(), String>),
 }
 
 /// What looking a library series up for new chapters found.
@@ -769,7 +819,7 @@ pub struct Tab {
     /// Stays the same while the tab is open, so a reader's late messages find their tab.
     pub id: u64,
     pub series: SeriesView,
-    pub reader: Option<Reader>,
+    pub reader: Option<Reading>,
     /// The description is unfolded.
     pub more: bool,
     /// Was reading when hon last closed; the reader opens again when the tab is shown.
@@ -805,6 +855,8 @@ pub struct SeriesView {
     pub linking: Option<tracking::Picking>,
     /// Its AniList entry, or that it isn't tracked; `None` while not picked, or logged out.
     pub link: Option<Link>,
+    /// Volumes folded or shown by hand; else the one being read is shown.
+    pub folds: HashMap<String, bool>,
 }
 
 impl SeriesView {
@@ -823,6 +875,7 @@ impl SeriesView {
             chapters: Vec::new(),
             linking: None,
             link: None,
+            folds: HashMap::new(),
         };
         view.rebuild();
         view
@@ -877,12 +930,29 @@ impl SeriesView {
         let n = resume_chapter(&numbers, &self.progress)?;
         let index = self.chapters.iter().position(|c| c.number == n)?;
         let progress = self.progress.get(&n);
+        let novel = self.series.kind() == Kind::Novel;
         let page = match progress {
+            // The reader fits a place in the text to how this source splits it.
+            Some(p) if !p.read && novel => p.last_page.unwrap_or(0),
             // A downloaded chapter is the same file whichever source saved the page.
             Some(p) if !p.read && self.downloaded(n) => p.last_page.unwrap_or(0),
             _ => resume_page(progress, &self.progress_source()),
         };
         Some((index, page))
+    }
+
+    /// Whether the volume called `name` shows its chapters: the one reading is in does,
+    /// and an only one.
+    pub fn unfolded(&self, name: &str) -> bool {
+        if let Some(&shown) = self.folds.get(name) {
+            return shown;
+        }
+        let numbers: Vec<ChapterNo> = self.chapters.iter().map(|c| c.number).collect();
+        let volume = |n: &ChapterNo| books::volume_name(*n);
+        let one = numbers.first().map(volume) == numbers.last().map(volume);
+        one || resume_chapter(&numbers, &self.progress)
+            .or(numbers.first().copied())
+            .is_some_and(|n| volume(&n) == name)
     }
 
     /// The page chapter `n` opens at: where it was left, unless it was read to the end.
@@ -907,6 +977,14 @@ impl SeriesView {
         Some((index, p.last_page.unwrap_or(0)))
     }
 
+    /// The chapters an export has: the downloaded ones, or all.
+    pub fn to_export(&self, which: views::Batch) -> impl Iterator<Item = &ChapterRef> {
+        let all = which != views::Batch::Downloaded;
+        self.chapters
+            .iter()
+            .filter(move |c| all || self.downloaded(c.number))
+    }
+
     /// The chapters `batch` downloads: those not downloaded yet, from a source.
     pub fn to_download(&self, batch: views::Batch) -> Vec<ChapterRef> {
         let unread = |c: &&ChapterRef| !self.progress.get(&c.number).is_some_and(|p| p.read);
@@ -927,6 +1005,8 @@ impl SeriesView {
             }
             views::Batch::Unread => pick(&self.chapters, true, usize::MAX),
             views::Batch::All => pick(&self.chapters, false, usize::MAX),
+            // Only for exports.
+            views::Batch::Downloaded => Vec::new(),
         }
     }
 
@@ -1173,6 +1253,9 @@ impl App {
             read_first: false,
             read_at: None,
             newest_first: true,
+            novels_newest_first: false,
+            facts: HashMap::new(),
+            exporting: None,
             downloads: downloads::Queue::default(),
             unread: HashMap::new(),
             updates: Vec::new(),
@@ -1237,8 +1320,14 @@ impl App {
         let tab = self.tab()?;
         tab.reader
             .as_ref()
-            .is_some_and(Reader::autoscrolling)
+            .is_some_and(Reading::autoscrolling)
             .then_some(tab.id)
+    }
+
+    /// The tick for the reader that scrolls by itself, if there's one.
+    fn frame(&self, now: std::time::Instant) -> Option<Message> {
+        let id = self.autoscrolling()?;
+        Some(self.tab()?.reader.as_ref()?.frame(id, now))
     }
 
     fn window_size(&self) -> (f32, f32) {
@@ -1454,12 +1543,18 @@ impl App {
 
     /// Takes in the reader's settings and bookmarks, which change as you read.
     fn save_settings(&mut self, tab: usize) {
-        let Some(reader) = self.tabs.get(tab).and_then(|t| t.reader.as_ref()) else {
+        let Some(tab) = self.tabs.get(tab) else {
             return;
         };
-        let mut settings = reader.settings();
-        let id = reader.series.id;
-        let marks = reader.bookmarks();
+        let id = tab.series.series.id;
+        let (settings, marks) = match &tab.reader {
+            Some(Reading::Pages(r)) => (Some(r.settings()), r.bookmarks()),
+            Some(Reading::Text(r)) => {
+                self.prefs.text = r.settings().clone();
+                (None, r.bookmarks())
+            }
+            None => return,
+        };
         let saved = self
             .prefs
             .bookmarks
@@ -1467,16 +1562,18 @@ impl App {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         // Strip or pages is the series' own; the rest is how every series reads.
-        let mode = settings.mode;
-        settings.mode = self.prefs.reader.mode;
-        if settings == self.prefs.reader
-            && marks == saved
-            && self.prefs.series_modes.get(&id) == Some(&mode)
-        {
-            return;
+        if let Some(mut settings) = settings {
+            let mode = settings.mode;
+            settings.mode = self.prefs.reader.mode;
+            if settings == self.prefs.reader
+                && marks == saved
+                && self.prefs.series_modes.get(&id) == Some(&mode)
+            {
+                return;
+            }
+            self.prefs.reader = settings;
+            self.prefs.series_modes.insert(id, mode);
         }
-        self.prefs.reader = settings;
-        self.prefs.series_modes.insert(id, mode);
         if marks.is_empty() {
             self.prefs.bookmarks.remove(&id);
         } else {
@@ -1617,7 +1714,33 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
-        Task::batch([task, self.reader_shown()])
+        Task::batch([task, self.reader_shown(), self.look_in_books()])
+    }
+
+    /// Reads what the files of the novel shown say, those not read yet.
+    fn look_in_books(&mut self) -> Task<Message> {
+        let Some(tab) = self.active.and_then(|i| self.tabs.get(i)) else {
+            return Task::none();
+        };
+        let view = &tab.series;
+        if tab.reading() || view.series.kind() != Kind::Novel {
+            return Task::none();
+        }
+        let Some(covers) = self.covers.clone() else {
+            return Task::none();
+        };
+        let id = view.series.id;
+        let facts = self.facts.entry(id).or_default();
+        let files = facts.unread_files(view.chapters(), &view.downloads);
+        if files.is_empty() {
+            return Task::none();
+        }
+        let found = books::read(covers, &view.series.title, files, &self.rt);
+        Task::run(found, move |f| Message::InBooks(id, f))
+    }
+
+    pub fn facts(&self, series: i64) -> Option<&books::Facts> {
+        self.facts.get(&series)
     }
 
     /// The reader on screen and how it's wrapped: its widgets, and the strip's scroll
@@ -1651,10 +1774,10 @@ impl App {
             return Task::none();
         };
         let id = tab.id;
-        match &mut tab.reader {
-            Some(reader) => reader.shown_again(&rt).map(move |m| Message::Reader(id, m)),
-            None => Task::none(),
-        }
+        let reader = tab.reader.as_mut();
+        reader
+            .and_then(|r| r.shown_again(id, &rt))
+            .unwrap_or_else(Task::none)
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
@@ -1688,6 +1811,7 @@ impl App {
                 let reader = &mut self.prefs.reader;
                 match change {
                     Pref::Mode(m) => reader.mode = m,
+                    Pref::NovelMode(m) => self.prefs.text.mode = m,
                     Pref::RightToLeft(on) => reader.right_to_left = on,
                     Pref::TwoPages(on) => reader.two_pages = on,
                     Pref::Fit(f) => reader.fit = f,
@@ -1726,6 +1850,9 @@ impl App {
                 if matches!(change, Pref::Covers(true)) {
                     return Task::batch([self.refresh_library(), self.load_trending()]);
                 }
+                if matches!(change, Pref::NovelMode(_)) {
+                    return self.restyle(&ctx, None);
+                }
                 // Open readers read the new way too. Strip or pages stays each series' own.
                 let setting = match change {
                     Pref::RightToLeft(on) => Some(reader::Setting::RightToLeft(on)),
@@ -1741,7 +1868,7 @@ impl App {
                 let mut tasks = Vec::new();
                 for tab in &mut self.tabs {
                     let id = tab.id;
-                    if let Some(reader) = &mut tab.reader {
+                    if let Some(reader) = tab.reader.as_mut().and_then(Reading::pages_mut) {
                         let (task, _) = reader.update(reader::Msg::Set(setting), &ctx, &self.rt);
                         tasks.push(task.map(move |m| Message::Reader(id, m)));
                     }
@@ -1817,8 +1944,7 @@ impl App {
             Message::Purged => {
                 let tasks = self.tabs.iter_mut().filter_map(|tab| {
                     let id = tab.id;
-                    let reader = tab.reader.as_mut()?;
-                    Some(reader.purged(&self.rt).map(move |m| Message::Reader(id, m)))
+                    tab.reader.as_mut()?.purged(id, &self.rt)
                 });
                 Task::batch(tasks.collect::<Vec<_>>())
             }
@@ -2258,14 +2384,53 @@ impl App {
                 self.refresh_library()
             }
             Message::SortChapters => {
-                self.newest_first = !self.newest_first;
+                let order = match self.series().map(|v| v.series.kind()) {
+                    Some(Kind::Novel) => &mut self.novels_newest_first,
+                    _ => &mut self.newest_first,
+                };
+                *order = !*order;
+                Task::none()
+            }
+            Message::FoldVolume(name) => {
+                if let Some(view) = self.tab_mut().map(|t| &mut t.series) {
+                    let shown = view.unfolded(&name);
+                    view.folds.insert(name, !shown);
+                }
+                Task::none()
+            }
+            Message::InBooks(id, found) => {
+                self.facts.entry(id).or_default().take(found);
+                Task::none()
+            }
+            Message::OpenEpub(path, found) => self.open_epub(&ctx, &path, found),
+            Message::Export(which) => self.ask_export(which),
+            Message::ExportTo(_, _, None) => Task::none(),
+            Message::ExportTo(id, which, Some(dest)) => self.export(id, which, dest),
+            Message::Exported(ExportStep::At(done)) => {
+                if let Some(e) = &mut self.exporting {
+                    e.done = done;
+                }
+                Task::none()
+            }
+            Message::Exported(ExportStep::Done(result)) => {
+                let Some(e) = self.exporting.take() else {
+                    return Task::none();
+                };
+                self.notes.push(match result {
+                    Ok(()) => format!("Exported to {}", e.dest.display()),
+                    Err(e) => format!("The export failed: {e}"),
+                });
+                Task::none()
+            }
+            Message::StopExport => {
+                self.exporting = None;
                 Task::none()
             }
             Message::Back => self.back(),
             Message::MouseBack => self.mouse_back(),
             Message::Forward => self.forward(&ctx),
             // The reader's back arrow closes it, full screen or not.
-            Message::Reader(_, reader::Msg::Close) => {
+            Message::Reader(_, reader::Msg::Close) | Message::Text(_, novel::Msg::Close) => {
                 let full = self
                     .tab()
                     .and_then(|t| t.reader.as_ref())
@@ -2281,7 +2446,8 @@ impl App {
                 let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
                     return Task::none();
                 };
-                let Some(reader) = &mut self.tabs[i].reader else {
+                let reader = self.tabs[i].reader.as_mut();
+                let Some(reader) = reader.and_then(Reading::pages_mut) else {
                     return Task::none();
                 };
                 let before = (reader.settings(), reader.bookmarks().to_vec());
@@ -2295,6 +2461,7 @@ impl App {
                 }
                 task.map(move |m| Message::Reader(id, m))
             }
+            Message::Text(id, msg) => self.read_text(&ctx, id, msg),
             Message::SelectTab(to) => self.select_tab(to),
             Message::CloseTab(i) => self.close_tab(i),
             Message::Sources(msg) => {
@@ -2313,12 +2480,7 @@ impl App {
                 let viewport = self.window_size();
                 let tasks = self.tabs.iter_mut().filter_map(|tab| {
                     let id = tab.id;
-                    let reader = tab.reader.as_mut()?;
-                    Some(
-                        reader
-                            .set_window(viewport)
-                            .map(move |m| Message::Reader(id, m)),
-                    )
+                    Some(tab.reader.as_mut()?.set_window(id, viewport))
                 });
                 let mode = window::mode().map(Message::WindowMode);
                 Task::batch(tasks.chain([mode]).collect::<Vec<_>>())
@@ -2327,12 +2489,7 @@ impl App {
                 self.scale = scale;
                 let tasks = self.tabs.iter_mut().filter_map(|tab| {
                     let id = tab.id;
-                    let reader = tab.reader.as_mut()?;
-                    Some(
-                        reader
-                            .set_scale(scale, &self.rt)
-                            .map(move |m| Message::Reader(id, m)),
-                    )
+                    tab.reader.as_mut()?.set_scale(id, scale, &self.rt)
                 });
                 Task::batch(tasks.collect::<Vec<_>>())
             }
@@ -3115,7 +3272,8 @@ impl App {
             Some(n) => match t.series.chapters().iter().position(|c| c.number == n) {
                 Some(index) => Some((index, t.series.page_in(n))),
                 None => {
-                    let note = format!("{} has no chapter {n} here.", t.series.series.title);
+                    let chapter = views::common::place_mid(n);
+                    let note = format!("{} has no {chapter} here.", t.series.series.title);
                     self.notes.push(note);
                     return Task::none();
                 }
@@ -3163,6 +3321,27 @@ impl App {
     /// Opens a comic file or folder: as part of its series when it's in a library folder,
     /// else with the files next to it as the other chapters.
     fn open_path(&mut self, ctx: &Ctx, path: &Path, page: Option<u32>) -> Task<Message> {
+        let epub = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
+        if epub && path.is_file() {
+            let novels = match &self.novels {
+                Some(novels) => novels.clone(),
+                None => Arc::new(LocalNovels::new(Vec::new())),
+            };
+            let file = path.to_path_buf();
+            let job = {
+                let file = file.clone();
+                self.rt.spawn(async move { novels.holding(&file).await })
+            };
+            return Task::perform(job, move |found| {
+                let found = match found {
+                    Ok(found) => found.map_err(|e| format!("{e:#}")),
+                    Err(e) => Err(e.to_string()),
+                };
+                Message::OpenEpub(file, found.map(|s| s.map(Box::new)))
+            });
+        }
         let roots = self.local.as_ref().map(|l| l.roots()).unwrap_or_default();
         match hon_core::local::locate(path, &roots) {
             Some((series, at)) => {
@@ -3177,6 +3356,108 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    /// Reads the EPUB at `path`, a volume of `found`: on from where reading it was left.
+    fn open_epub(
+        &mut self,
+        ctx: &Ctx,
+        path: &Path,
+        found: Result<Option<Box<NovelSeries>>, String>,
+    ) -> Task<Message> {
+        let nothing = || format!("There's nothing hon can read at {}.", path.display());
+        let series = match found {
+            Ok(Some(series)) => OnDisk::Novel(*series),
+            Ok(None) => {
+                self.notes.push(nothing());
+                return Task::none();
+            }
+            Err(e) => {
+                self.notes.push(e);
+                return Task::none();
+            }
+        };
+        let file = std::path::absolute(path).unwrap_or(path.to_path_buf());
+        let group = series.group();
+        let mut numbers = Vec::new();
+        for ch in group.sources.iter().flat_map(|s| &s.chapters) {
+            if hon_core::novels::chapter_file(ch).is_some_and(|p| p == file) {
+                numbers.push(ch.number);
+            }
+        }
+        let id = found_id(ctx, &series);
+        let mut progress = id
+            .and_then(|id| ctx.db.progress(id).ok())
+            .unwrap_or_default();
+        progress.retain(|n, _| numbers.contains(n));
+        let Some(at) = resume_chapter(&numbers, &progress).or(numbers.first().copied()) else {
+            self.notes.push(nothing());
+            return Task::none();
+        };
+        self.open_local(ctx, series, Some((at, None)))
+    }
+
+    /// Asks where the novel shown goes, exported as one EPUB.
+    fn ask_export(&mut self, which: views::Batch) -> Task<Message> {
+        let Some(view) = self.series() else {
+            return Task::none();
+        };
+        let id = view.series.id;
+        let numbers: Vec<ChapterNo> = view.to_export(which).map(|c| c.number).collect();
+        let title = hon_core::download::book_title(&view.series.title, &numbers);
+        let name = format!("{}.epub", hon_core::download::sanitize(&title));
+        let pick = rfd::AsyncFileDialog::new()
+            .set_title("Export as EPUB")
+            .set_file_name(name)
+            .add_filter("EPUB", &["epub"])
+            .save_file();
+        Task::perform(pick, move |picked| {
+            Message::ExportTo(id, which, picked.map(|f| f.path().to_path_buf()))
+        })
+    }
+
+    fn export(&mut self, id: i64, which: views::Batch, dest: PathBuf) -> Task<Message> {
+        use futures::StreamExt;
+        let Some(tab) = self.tab_of(id) else {
+            return Task::none();
+        };
+        let view = &self.tabs[tab].series;
+        let (source, _) = self.source_of(view);
+        let chapters: Vec<(Arc<dyn Source>, ChapterRef)> = view
+            .to_export(which)
+            .map(|c| (source.clone(), c.clone()))
+            .collect();
+        let title = view.series.title.clone();
+        let cover = self.cover(Kind::Novel, &title).and_then(|c| c.file.clone());
+        let total = chapters.len();
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let to = dest.clone();
+        let work = async move {
+            let cover = match cover {
+                Some(file) => tokio::fs::read(file).await.ok(),
+                None => None,
+            };
+            let written = hon_core::download::export(
+                &title,
+                &chapters,
+                cover.as_deref(),
+                &to,
+                move |done, _| {
+                    let _ = tx.unbounded_send(ExportStep::At(done));
+                },
+            );
+            ExportStep::Done(written.await.map_err(|e| format!("{e:#}")))
+        };
+        let steps = futures::stream::select(rx, futures::stream::once(work));
+        let (task, handle) = Task::run(steps.boxed(), Message::Exported).abortable();
+        self.exporting = Some(Exporting {
+            series: id,
+            done: 0,
+            total,
+            dest,
+            _task: handle.abort_on_drop(),
+        });
+        task
     }
 
     /// Opens series `id` in a tab; with `read`, reads it at chapter `at`, or where reading
@@ -3245,11 +3526,9 @@ impl App {
         self.active == Some(tab) && self.tabs.get(tab).is_some_and(|t| t.resume)
     }
 
-    fn open_reader_in(&mut self, tab: usize, index: usize, page: u32) -> Task<Message> {
-        let Some(t) = self.tabs.get(tab) else {
-            return Task::none();
-        };
-        let (id, view) = (t.id, &t.series);
+    /// Where a series' chapters are read from: downloaded ones from disk, the rest from its
+    /// source. Says so when that isn't installed anymore.
+    fn source_of(&self, view: &SeriesView) -> (Arc<dyn Source>, Option<String>) {
         let online = view
             .source
             .as_ref()
@@ -3258,8 +3537,45 @@ impl App {
             (Some(id), None) => Some(format!("{} isn't installed anymore.", id.name())),
             _ => None,
         };
-        // Downloaded chapters read from disk; the rest from the source.
-        let source: Arc<dyn Source> = Arc::new(local::Downloads::new(&view.downloads, online));
+        (
+            Arc::new(local::Downloads::new(&view.downloads, online)),
+            gone,
+        )
+    }
+
+    fn open_reader_in(&mut self, tab: usize, index: usize, page: u32) -> Task<Message> {
+        let Some(t) = self.tabs.get(tab) else {
+            return Task::none();
+        };
+        let (id, view) = (t.id, &t.series);
+        let (source, gone) = self.source_of(view);
+        if view.series.kind() == Kind::Novel {
+            let number = view.chapters()[index].number;
+            let read = view.progress.iter().filter(|(_, p)| p.read);
+            let (reader, task) = TextReader::open(
+                &self.rt,
+                novel::Opening {
+                    tab: id,
+                    series: view.series.clone(),
+                    source,
+                    chapters: view.chapters().to_vec(),
+                    index,
+                    block: page,
+                    progress: view.progress.get(&number).cloned(),
+                    window: self.window_size(),
+                    settings: self.prefs.text.clone(),
+                    cover_color: self
+                        .cover(Kind::Novel, &view.series.title)
+                        .and_then(|c| c.color),
+                    bookmarks: self.bookmarks(view.series.id).to_vec(),
+                    read: read.map(|(n, _)| *n).collect(),
+                },
+            );
+            self.tabs[tab].reader = Some(Reading::Text(Box::new(reader)));
+            self.notes.extend(gone);
+            self.save_tabs();
+            return task.map(move |m| Message::Text(id, m));
+        }
         let (reader, task) = Reader::open(
             &self.rt,
             Opening {
@@ -3282,7 +3598,7 @@ impl App {
                 .join(hon_core::download::SAVED_PAGES),
             },
         );
-        self.tabs[tab].reader = Some(reader);
+        self.tabs[tab].reader = Some(Reading::Pages(Box::new(reader)));
         self.notes.extend(gone);
         self.save_tabs();
         task.map(move |m| Message::Reader(id, m))
@@ -3309,8 +3625,53 @@ impl App {
         self.tab().map(|t| &t.series)
     }
 
+    /// The reader shown, when it's one of pictures.
     fn reader(&self) -> Option<&Reader> {
-        self.tab().and_then(|t| t.reader.as_ref())
+        self.tab()?.reader.as_ref()?.pages()
+    }
+
+    /// The reader shown, when it's one of text.
+    pub fn text_reader(&self) -> Option<&TextReader> {
+        self.tab()?.reader.as_ref()?.text()
+    }
+
+    /// Hands a novel's reader a message. How text looks is the same for every novel, so
+    /// what's changed in one reaches the others open.
+    fn read_text(&mut self, ctx: &Ctx, id: u64, msg: novel::Msg) -> Task<Message> {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+            return Task::none();
+        };
+        let reader = self.tabs[i].reader.as_mut();
+        let Some(reader) = reader.and_then(Reading::text_mut) else {
+            return Task::none();
+        };
+        let before = (reader.settings().clone(), reader.bookmarks().to_vec());
+        let (task, note) = reader.update(msg, ctx, &self.rt);
+        let restyled = *reader.settings() != before.0;
+        let changed = restyled || reader.bookmarks() != before.1;
+        self.notes.extend(note);
+        if changed {
+            self.save_settings(i);
+        }
+        let task = task.map(move |m| Message::Text(id, m));
+        if !restyled {
+            return task;
+        }
+        Task::batch([task, self.restyle(ctx, Some(id))])
+    }
+
+    /// Shows the novels open in every tab but `except` as the preferences say.
+    fn restyle(&mut self, ctx: &Ctx, except: Option<u64>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for tab in self.tabs.iter_mut().filter(|t| Some(t.id) != except) {
+            let id = tab.id;
+            if let Some(reader) = tab.reader.as_mut().and_then(Reading::text_mut) {
+                let set = novel::Msg::Set(Box::new(self.prefs.text.clone()));
+                let (task, _) = reader.update(set, ctx, &self.rt);
+                tasks.push(task.map(move |m| Message::Text(id, m)));
+            }
+        }
+        Task::batch(tasks)
     }
 
     /// The tab series `id` is open in.
@@ -3548,8 +3909,8 @@ impl App {
                 tab.resume = false;
                 return Task::none();
             }
-            if let Some(task) = tab.reader.as_mut().and_then(Reader::escape) {
-                return task.map(move |m| Message::Reader(id, m));
+            if let Some(task) = tab.reader.as_mut().and_then(|r| r.escape(id)) {
+                return task;
             }
             if tab.reader.is_some() {
                 // Full screen however it was entered (F, the window's button, the window
@@ -3683,6 +4044,12 @@ impl App {
             return task;
         }
         let id = self.tab().map_or(0, |t| t.id);
+        if let Some(reader) = self.text_reader() {
+            return match reader.key(&key, modifiers) {
+                Some(msg) => self.update(Message::Text(id, msg)),
+                None => Task::none(),
+            };
+        }
         let Some(reader) = self.reader() else {
             if key.as_ref() == Key::Character("/") {
                 return self.update(Message::Nav(Screen::Discover));
@@ -3869,7 +4236,11 @@ impl App {
             Some((picking, view)) => views::link_popup(screen, picking, view),
             None => screen,
         };
-        let screen = if self.help { help(screen) } else { screen };
+        let screen = if self.help {
+            help(screen, self.text_reader().is_some())
+        } else {
+            screen
+        };
         with_notes(screen, &self.notes)
     }
 
@@ -3877,7 +4248,10 @@ impl App {
     pub fn tab_strip_shown(&self) -> bool {
         self.prefs.tabs
             && self.tabs.iter().any(Tab::reading)
-            && !self.reader().is_some_and(Reader::immersive)
+            && !self
+                .tab()
+                .and_then(|t| t.reader.as_ref())
+                .is_some_and(Reading::immersive)
     }
 
     /// The open series' description is unfolded.
@@ -3894,9 +4268,12 @@ impl App {
         &self.saved
     }
 
-    #[cfg(test)]
+    /// How the chapters of the series shown are sorted.
     pub fn newest_first(&self) -> bool {
-        self.newest_first
+        match self.series().map(|v| v.series.kind()) {
+            Some(Kind::Novel) => self.novels_newest_first,
+            _ => self.newest_first,
+        }
     }
 
     pub fn data_dir(&self) -> Option<&std::path::Path> {

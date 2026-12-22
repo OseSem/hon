@@ -639,13 +639,6 @@ pub fn synopsis(description: &str) -> (String, bool) {
     )
 }
 
-pub fn chapter_count(n: usize) -> String {
-    match n {
-        1 => "1 chapter".into(),
-        n => format!("{n} chapters"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

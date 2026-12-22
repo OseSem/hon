@@ -33,12 +33,14 @@ const TRENDING_FOR: i64 = 12 * 3600;
 const FIELDS: &str = "fragment m on Media { id title { english romaji } description(asHtml: false) \
                       genres averageScore status startDate { year } bannerImage \
                       coverImage { extraLarge color } }";
-const BY_ID: &str = "query ($id: Int) { Media(id: $id, type: MANGA) { ...m } }";
+const BY_ID: &str = "query ($id: Int) { Media(id: $id, type: MANGA) { ...m \
+                     staff(sort: RELEVANCE, perPage: 6) { edges { role node { name { full } } } } } }";
 /// AniList keeps novels among the manga, by their format.
 const MANGA_BY_TITLE: &str = "query ($q: String) { Media(search: $q, type: MANGA, isAdult: false, \
                               format_not_in: [NOVEL], sort: SEARCH_MATCH) { ...m } }";
 const NOVEL_BY_TITLE: &str = "query ($q: String) { Media(search: $q, type: MANGA, isAdult: false, \
-                              format_in: [NOVEL], sort: SEARCH_MATCH) { ...m } }";
+                              format_in: [NOVEL], sort: SEARCH_MATCH) { ...m \
+                              staff(sort: RELEVANCE, perPage: 6) { edges { role node { name { full } } } } } }";
 const TRENDING: &str = "query { Page(perPage: 24) { media(type: MANGA, sort: TRENDING_DESC, \
                         isAdult: false, format_in: [MANGA], countryOfOrigin: \"JP\") { ...m } } }";
 const TRENDING_NOVELS: &str = "query { Page(perPage: 24) { media(type: MANGA, sort: TRENDING_DESC, \
@@ -54,6 +56,10 @@ pub struct Info {
     pub score: Option<u32>,
     pub status: Option<String>,
     pub year: Option<i32>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub illustrator: Option<String>,
     color: Option<String>,
     banner_url: Option<String>,
 }
@@ -82,7 +88,7 @@ pub struct Cover {
     /// The art is the series folder's own cover file, which AniList's never replaces.
     pub own: bool,
     /// The file `image` names.
-    file: Option<PathBuf>,
+    pub file: Option<PathBuf>,
 }
 
 impl Cover {
@@ -411,11 +417,24 @@ impl Covers {
                 .and_then(status)
                 .map(str::to_string),
             year: media["startDate"]["year"].as_i64().map(|y| y as i32),
+            author: staff(media, &["Story", "Original"]),
+            illustrator: staff(media, &["Illustration", "Art"]),
             color: cover["color"].as_str().map(str::to_string),
             banner_url: media["bannerImage"].as_str().map(str::to_string),
         };
         let _ = save(base, &info, Some(&bytes));
     }
+}
+
+/// Who has the first of these roles on a media, as "Story & Art" or "Illustration (vol 1-4)".
+fn staff(media: &Value, roles: &[&str]) -> Option<String> {
+    let edges = media["staff"]["edges"].as_array()?;
+    let has = |role: &str, e: &Value| e["role"].as_str().is_some_and(|r| r.contains(role));
+    let edge = roles
+        .iter()
+        .find_map(|r| edges.iter().find(|e| has(r, e)))?;
+    let name = edge["node"]["name"]["full"].as_str()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 fn by_title(kind: Kind) -> &'static str {
@@ -680,6 +699,27 @@ mod tests {
     }
 
     #[test]
+    fn staff_are_found_by_their_role() {
+        let edge =
+            |role: &str, name: &str| json!({ "role": role, "node": { "name": { "full": name } } });
+        let media = json!({ "staff": { "edges": [
+            edge("Illustration", "Touko Shino"), edge("Story", "Natsu Hyuuga"),
+            edge("Translator (English)", "Someone"),
+        ] } });
+        let found = |roles: &[&str]| staff(&media, roles);
+        assert_eq!(
+            found(&["Story", "Original"]).as_deref(),
+            Some("Natsu Hyuuga")
+        );
+        assert_eq!(
+            found(&["Illustration", "Art"]).as_deref(),
+            Some("Touko Shino")
+        );
+        assert_eq!(found(&["Editing"]), None);
+        assert_eq!(staff(&json!({}), &["Story"]), None);
+    }
+
+    #[test]
     fn descriptions_lose_their_markup_and_source_credit() {
         let raw =
             "A boy meets a girl.<br><br>\n<i>They</i> talk &amp; laugh.\n\n(Source: Kodansha)";
@@ -704,6 +744,8 @@ mod tests {
             score: Some(84),
             status: Some("Ongoing".into()),
             year: Some(2021),
+            author: Some("A. Writer".into()),
+            illustrator: None,
             color: Some("#102030".into()),
             banner_url: Some("https://example.invalid/b.jpg".into()),
         };

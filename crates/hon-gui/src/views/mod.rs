@@ -51,6 +51,8 @@ pub enum Batch {
     Next(usize),
     Unread,
     All,
+    /// Those on disk already, which only an export wants.
+    Downloaded,
 }
 
 impl Batch {
@@ -70,6 +72,7 @@ impl std::fmt::Display for Batch {
             Batch::Next(n) => write!(f, "Next {n} chapters"),
             Batch::Unread => write!(f, "Unread chapters"),
             Batch::All => write!(f, "All chapters"),
+            Batch::Downloaded => write!(f, "Downloaded chapters"),
         }
     }
 }

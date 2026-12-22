@@ -11,7 +11,7 @@
 //! opens the one before at its last page.
 
 pub mod kept;
-mod view;
+pub(crate) mod view;
 mod zones;
 
 use std::io::Cursor;
@@ -46,7 +46,7 @@ pub const BAR_H: f32 = 54.0;
 /// Height of the page slider bar under the pages.
 pub const BOTTOM_H: f32 = 50.0;
 /// The progress line under the top bar.
-const LINE_H: f32 = 2.0;
+pub const LINE_H: f32 = 2.0;
 const THUMB_W: f32 = 96.0;
 const THUMBS_W: f32 = THUMB_W + 40.0;
 const PANEL_W: f32 = 340.0;
@@ -1630,7 +1630,7 @@ async fn fetch_page(
 }
 
 /// Writes `file` so that reading it never gets half a page: under another name first.
-async fn write_whole(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub async fn write_whole(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let part = file.with_extension("part");
     tokio::fs::write(&part, bytes).await?;
     tokio::fs::rename(&part, file).await
@@ -1658,7 +1658,7 @@ fn decode(bytes: &[u8], max_width: u32, look: Look, turns: u8) -> anyhow::Result
 }
 
 /// A page's size from its header, without decoding it.
-fn page_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+pub fn page_size(bytes: &[u8]) -> Result<(u32, u32), String> {
     ::image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?

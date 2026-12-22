@@ -79,6 +79,13 @@ pub fn read_app<R>(cx: &gpui::App, f: impl FnOnce(&App) -> R) -> Option<R> {
     Some(f(&root.read(cx).app))
 }
 
+/// As [`read_app`], for drawing that needs `cx` besides the app.
+pub fn with_app<R>(cx: &mut gpui::App, f: impl FnOnce(&App, &mut gpui::App) -> R) -> Option<R> {
+    let root = ROOT.with_borrow(|r| r.as_ref().and_then(WeakEntity::upgrade))?;
+    // Leased while `f` runs, so it can have `cx` to itself.
+    Some(root.update(cx, |root, cx| f(&root.app, cx)))
+}
+
 /// A subscription running on tokio, and what it was started for.
 struct Running<K> {
     key: K,
@@ -112,6 +119,9 @@ pub struct Root {
     opaque: bool,
     /// The screen and tab last drawn, to start a new one at its top.
     shown: (crate::Screen, Option<u64>),
+    /// What a root that only draws would have run, for the test to.
+    #[cfg(test)]
+    held: std::cell::RefCell<Vec<BoxStream<'static, Step<Message>>>>,
 }
 
 impl Root {
@@ -131,6 +141,8 @@ impl Root {
             frame_asked: false,
             opaque: false,
             shown: (crate::Screen::Home, None),
+            #[cfg(test)]
+            held: Default::default(),
         };
         root.drain(rx, window, cx);
         root.watch_window(window, cx);
@@ -171,7 +183,15 @@ impl Root {
             frame_asked: false,
             opaque: true,
             shown: (crate::Screen::Home, None),
+            #[cfg(test)]
+            held: Default::default(),
         }
+    }
+
+    /// The work drawing led to, as a reader loading the next chapter.
+    #[cfg(test)]
+    pub fn take_held(&mut self) -> Vec<BoxStream<'static, Step<Message>>> {
+        self.held.take()
     }
 
     /// Hands back the app, leaving an empty one.
@@ -228,7 +248,11 @@ impl Root {
 
     /// Runs a stream on tokio, sending what it yields to the main thread.
     fn spawn(&self, streams: Vec<BoxStream<'static, Step<Message>>>) {
-        let Some(tx) = &self.tx else { return };
+        let Some(tx) = &self.tx else {
+            #[cfg(test)]
+            self.held.borrow_mut().extend(streams);
+            return;
+        };
         for mut stream in streams {
             let tx = tx.clone();
             self.rt.spawn(async move {
@@ -310,7 +334,9 @@ impl Root {
                     }
                 }
             };
-            if let Message::Reader(_, crate::reader::Msg::Frame(_)) = message {
+            if let Message::Reader(_, crate::reader::Msg::Frame(_))
+            | Message::Text(_, crate::novel::Msg::Frame(_)) = message
+            {
                 self.frame_asked = false;
             }
             let (now, later) = self.app.update(message).into_parts();
@@ -329,16 +355,18 @@ impl Root {
         }
         self.shell.sync(&self.app, cx);
         self.resubscribe();
-        if let Some(id) = self.app.autoscrolling()
-            && !self.frame_asked
-            && self.tx.is_some()
-        {
+        if self.app.autoscrolling().is_some() && !self.frame_asked && self.tx.is_some() {
             self.frame_asked = true;
             let tx = self.tx.clone();
-            window.on_next_frame(move |_, _| {
-                if let Some(tx) = tx {
-                    let frame = crate::reader::Msg::Frame(Instant::now());
-                    let _ = tx.unbounded_send(Step::Message(Message::Reader(id, frame)));
+            let root = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let frame = root.update(cx, |root, _| {
+                    // Asked for again when a reader is still at it.
+                    root.frame_asked = false;
+                    root.app.frame(Instant::now())
+                });
+                if let (Some(tx), Ok(Some(frame))) = (tx, frame) {
+                    let _ = tx.unbounded_send(Step::Message(frame));
                 }
             });
         }
