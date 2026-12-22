@@ -1838,4 +1838,8 @@ fn new_version() {
     h.size = Size::new(940.0, 620.0);
     h.app.new_version = State::Available(release(false));
     h.shot("new-version-narrow");
+    h.app.new_version = State::Installed(release(true), PathBuf::from("/nowhere"));
+    let restart = crate::new_version::Msg::Restart;
+    let _ = h.app.new_version.update(restart, 12, &mut h.app.notes);
+    h.shot("new-version-long-note");
 }

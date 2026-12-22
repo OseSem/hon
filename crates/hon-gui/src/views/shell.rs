@@ -581,7 +581,12 @@ pub fn with_notes(screen: AnyElement, notes: &[String]) -> AnyElement {
         .flex_row()
         .items_center()
         .gap(px(14.))
-        .child(ui::text(notes.join("\n"), 13., theme::BODY).flex_1())
+        // min_w_0, or a long note runs out of the toast instead of wrapping.
+        .child(
+            ui::text(notes.join("\n"), 13., theme::BODY)
+                .flex_1()
+                .min_w_0(),
+        )
         .child(
             ui::button("dismiss", theme::ghost, Some(send(Message::Dismiss)))
                 .px(px(12.))

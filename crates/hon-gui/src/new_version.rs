@@ -237,12 +237,28 @@ async fn newest(url: &str) -> anyhow::Result<Option<Release>> {
     let latest = http_client()
         .get(url)
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(unreachable)?
         .json()
-        .await?;
+        .await
+        .map_err(unreachable)?;
     let replaceable = installed().and_then(|t| staging(&t)).is_ok();
     Ok(newer(latest, VERSION, replaceable))
+}
+
+/// What went wrong in a few words: reqwest's own say the same thing three times over.
+fn unreachable(e: reqwest::Error) -> anyhow::Error {
+    if let Some(status) = e.status() {
+        return anyhow::anyhow!("GitHub answered {status}");
+    }
+    anyhow::anyhow!(if e.is_timeout() {
+        "GitHub took too long to answer"
+    } else if e.is_connect() {
+        "can't reach GitHub"
+    } else {
+        "the connection broke off"
+    })
 }
 
 fn newer(latest: Latest, current: &str, replaceable: bool) -> Option<Release> {
@@ -334,11 +350,16 @@ async fn fetch(download: &Download, progress: impl Fn(u8)) -> anyhow::Result<Vec
         .timeout(DOWNLOAD_TIMEOUT)
         .read_timeout(STALLED)
         .build()?;
-    let mut response = client.get(&download.url).send().await?.error_for_status()?;
+    let mut response = client
+        .get(&download.url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(unreachable)?;
     let mut bytes = Vec::new();
     let mut hash = Sha256::new();
     let mut last = 0;
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
         hash.update(&chunk);
         bytes.extend_from_slice(&chunk);
         let got = bytes.len() as u64;
@@ -541,6 +562,35 @@ mod tests {
         assert!(e.to_string().contains("checksum"), "{e}");
         let longer = Download { size: 2, ..good };
         assert!(fetch(&longer, |_| {}).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_download_that_stops_says_so_briefly() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/hon", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc");
+        });
+        let download = |url| Download {
+            url,
+            size: 6,
+            sha256: "abc".into(),
+        };
+        let e = fetch(&download(url), |_| {}).await.unwrap_err();
+        assert_eq!(format!("{e:#}"), "the connection broke off");
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/hon", closed.local_addr().unwrap());
+        drop(closed);
+        let e = fetch(&download(url), |_| {}).await.unwrap_err();
+        assert_eq!(format!("{e:#}"), "can't reach GitHub");
+
+        let server = MockServer::start().await;
+        let e = fetch(&download(server.uri()), |_| {}).await.unwrap_err();
+        assert_eq!(format!("{e:#}"), "GitHub answered 404 Not Found");
     }
 
     #[test]
