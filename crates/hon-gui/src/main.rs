@@ -6,7 +6,6 @@
 // the warnings.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod alloc;
 mod chrome;
 mod covers;
 mod downloads;
@@ -45,6 +44,7 @@ use hon::commands::Ctx;
 use hon::commands::all_chapters;
 use hon::commands::track::{Choice as LinkChoice, Tracking, note, record, take_in, with_timeout};
 use hon::config::{Config, Paths, Setting, collapse_home};
+use hon_core::alloc;
 use hon_core::db::{
     Db, LibraryEntry, Link, NewChapter, Progress, Series, resume_chapter, resume_page,
 };
@@ -110,31 +110,9 @@ const UPDATES_SHOWN: usize = 200;
 #[global_allocator]
 static ALLOC: alloc::Alloc = alloc::Alloc;
 
-/// Starts hon-gui again with macOS malloc in its space-efficient mode, which it reads only as a
-/// process starts. That mode keeps far less freed memory around: Home 83 → 71 MB, reader
-/// 79 → 64 MB. Exec keeps the process, so it's the same app to the Dock and LaunchServices.
-/// Set `MallocSpaceEfficient=0` to run without it.
-#[cfg(target_os = "macos")]
-fn space_efficient_malloc() {
-    use std::os::unix::process::CommandExt;
-
-    const VAR: &str = "MallocSpaceEfficient";
-    if std::env::var_os(VAR).is_some() {
-        return;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let err = std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .env(VAR, "1")
-        .exec();
-    eprintln!("warning: couldn't restart with space-efficient malloc: {err}");
-}
-
 fn main() {
     #[cfg(target_os = "macos")]
-    space_efficient_malloc();
+    alloc::space_efficient_malloc();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     alloc::map_big_blocks();
     abort_on_panic();

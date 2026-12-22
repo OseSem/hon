@@ -26,6 +26,7 @@ futures.workspace = true
 html5ever.workspace = true
 image.workspace = true
 jiff.workspace = true
+libc.workspace = true
 lopdf.workspace = true
 minisign-verify.workspace = true
 mlua.workspace = true

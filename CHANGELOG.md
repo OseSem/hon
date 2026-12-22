@@ -11,6 +11,13 @@
   to number in name order: when `ComicInfo.xml` numbers its files, those numbers are used
   now, and chapters you read there may need marking again.
 
+### Reading in the terminal
+
+- Reading takes far less memory. On a Mac, 18 pages into a chapter hon went from 294 MB to
+  6 MB, and 18 screens into a long strip from 480 MB to 9 MB. It no longer grows as you read.
+- In terminals with the Kitty graphics protocol (Kitty, Ghostty), hon has the terminal drop
+  each page once you leave it. The terminal used to keep them all, about 7 MB a page.
+
 ## 0.2.2
 
 ### hon-gui
