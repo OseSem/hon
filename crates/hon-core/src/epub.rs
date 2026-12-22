@@ -873,7 +873,14 @@ mod tests {
     #[test]
     fn images_styles_and_the_cover_come_from_the_book() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("b: c.epub");
+        // A colon in the path must survive the image's address. Windows allows none in a file
+        // name, but has one after the drive letter.
+        let name = if cfg!(windows) {
+            "b c.epub"
+        } else {
+            "b: c.epub"
+        };
+        let path = dir.path().join(name);
         old_book(
             &path,
             &[(
