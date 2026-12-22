@@ -2167,6 +2167,8 @@ impl App {
                         }
                         pull
                     }
+                    // It was opened from its file while this looked for it.
+                    Err(_) if view.group.is_some() => Task::none(),
                     Err(e) => {
                         view.failed = Some(e);
                         self.tabs[i].opening = false;
@@ -3231,6 +3233,12 @@ impl App {
             (Some(n), None) => view.page_in(n),
             (None, None) => 0,
         };
+        // `index` counts in this list, not in the one a tab open already has.
+        if index.is_some()
+            && let Some(i) = self.tab_of(id)
+        {
+            self.tabs[i].series.group = None;
+        }
         self.show(view);
         for item in &mut self.shelf_local {
             if item.series.path() == series.path() {
@@ -3617,9 +3625,12 @@ impl App {
             return Task::none();
         };
         let (id, view) = (t.id, &t.series);
+        // The list can change between a click and here.
+        let Some(number) = view.chapters().get(index).map(|c| c.number) else {
+            return Task::none();
+        };
         let (source, gone) = self.source_of(view);
         if view.series.kind() == Kind::Novel {
-            let number = view.chapters()[index].number;
             let read = view.progress.iter().filter(|(_, p)| p.read);
             let (reader, task) = TextReader::open(
                 &self.rt,
@@ -3748,12 +3759,21 @@ impl App {
         self.tabs.iter().position(|t| t.series.series.id == id)
     }
 
-    /// Shows `view`: in a new tab, or the tab its series is open in already. Without tabs it
-    /// takes the place of what was open.
+    /// Shows `view`: in a new tab, or the tab its series is open in already, which takes it
+    /// when it has no chapters from a source. Without tabs it takes the place of what was open.
     fn show(&mut self, view: SeriesView) -> usize {
         if self.prefs.tabs
             && let Some(i) = self.tab_of(view.series.id)
         {
+            let old = &mut self.tabs[i].series;
+            if old.group.is_none() && view.group.is_some() {
+                let (link, folds) = (old.link.take(), std::mem::take(&mut old.folds));
+                *old = SeriesView {
+                    link,
+                    folds,
+                    ..view
+                };
+            }
             self.active = Some(i);
             self.save_tabs();
             return i;

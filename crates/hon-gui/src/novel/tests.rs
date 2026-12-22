@@ -20,7 +20,7 @@ use super::{Msg, Side, TextReader};
 use crate::covers::Covers;
 use crate::settings::{self, Mode, TextSettings};
 use crate::snapshots::Harness;
-use crate::{Launch, Message, Pref, Started, sources, views};
+use crate::{Launch, Message, Pref, Screen, Started, sources, views};
 
 /// Chapters of 30 paragraphs; paragraph `n` says "paragraph n" and one in ten "lantern".
 struct Site;
@@ -140,7 +140,11 @@ fn book(books: &Path, volume: u32) -> PathBuf {
 impl Library {
     /// Opens a volume as a file manager would.
     fn open(&mut self, volume: u32) {
-        let file = book(&self.dir.path().join("library"), volume);
+        self.open_in("library", volume);
+    }
+
+    fn open_in(&mut self, folder: &str, volume: u32) {
+        let file = book(&self.dir.path().join(folder), volume);
         let args = [file.to_string_lossy().into_owned()];
         self.h
             .send(Message::Launched(Launch::parse(args.into_iter())));
@@ -215,6 +219,40 @@ fn scrolling_reads_on_into_the_next_chapter_and_resumes() {
     l.send(Msg::Close);
     l.open(2);
     assert_eq!((l.chapter().as_str(), l.reader().block()), ("2:1", 0));
+}
+
+/// An EPUB doesn't have to be in a library folder: many are read from Downloads.
+#[test]
+fn a_book_outside_the_library_folders_opens_again() {
+    let mut l = library();
+    let folder = |name: &str| l.dir.path().join(name);
+    let (first, second) = (folder("elsewhere"), folder("moved"));
+    std::fs::rename(folder("library"), &first).unwrap();
+    l.open_in("elsewhere", 1);
+    while l.chapter() == "1:1" {
+        l.send(Msg::Screen(true));
+    }
+    let id = l.h.app.tab().unwrap().series.series.id;
+    let from_library = |l: &mut Library| {
+        l.send(Msg::Close);
+        l.h.send(Message::Nav(Screen::Home));
+        l.h.send(Message::OpenEntry { id, read: false });
+        l.h.app.series().unwrap().chapters().len()
+    };
+    assert_eq!(from_library(&mut l), 6);
+    l.h.send(Message::Continue);
+    l.h.draw();
+    assert_eq!(l.chapter(), "1:2");
+
+    // Its page has no chapters while the file is gone, and gets them with the file.
+    std::fs::rename(&first, &second).unwrap();
+    assert_eq!(from_library(&mut l), 0);
+    l.h.send(Message::Read(1, 0));
+    assert!(l.h.app.text_reader().is_none(), "there's nothing to read");
+    l.open_in("moved", 1);
+    assert_eq!(l.chapter(), "1:2");
+    let page = l.h.app.series().unwrap();
+    assert_eq!((page.chapters().len(), page.failed.as_deref()), (6, None));
 }
 
 #[test]

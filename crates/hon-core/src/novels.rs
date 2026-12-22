@@ -240,10 +240,18 @@ impl Source for LocalNovels {
 
     async fn chapters(&self, manga: &MangaRef) -> anyhow::Result<Vec<ChapterRef>> {
         let series = self.series().await?;
-        let series = series.iter().find(|s| s.key() == manga.id);
-        let series = series
-            .ok_or_else(|| anyhow!("{} isn't in the library folders anymore", manga.title))?;
-        Ok(series.chapter_refs())
+        if let Some(series) = series.iter().find(|s| s.key() == manga.id) {
+            return Ok(series.chapter_refs());
+        }
+        // One opened from outside the library folders is still where it was.
+        let file = Path::new(&manga.url);
+        if file.is_file()
+            && let Some(series) = self.holding(file).await?
+            && series.key() == manga.id
+        {
+            return Ok(series.chapter_refs());
+        }
+        bail!("{} isn't in the library folders anymore", manga.title)
     }
 
     async fn pages(&self, _: &ChapterRef) -> anyhow::Result<Vec<PageRef>> {
@@ -598,6 +606,8 @@ mod tests {
 
         let elsewhere = LocalNovels::new(Vec::new());
         let found = elsewhere.holding(&inside).await.unwrap().unwrap();
+        let chapters = elsewhere.chapters(&found.manga()).await.unwrap();
+        assert_eq!(chapters, found.chapter_refs(), "it opens again from there");
         assert_eq!(found.volumes.len(), 1, "only its own folder");
         assert_eq!(found.volumes[0].path, inside);
         let gone = library.dir.path().join("a/none.epub");
@@ -730,6 +740,9 @@ mod tests {
         );
 
         source.set_roots(Vec::new());
+        assert!(source.search("alone").await.unwrap().is_empty());
+        assert_eq!(source.chapters(&alone[0]).await.unwrap(), chapters);
+        fs::remove_file(&alone[0].url).unwrap();
         assert!(source.chapters(&alone[0]).await.is_err());
     }
 
