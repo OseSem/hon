@@ -6,7 +6,6 @@
 // the warnings.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod alloc;
 mod categories;
 mod chrome;
 mod covers;
@@ -46,6 +45,7 @@ use hon::commands::Ctx;
 use hon::commands::all_chapters;
 use hon::commands::track::{Choice as LinkChoice, Tracking, note, record, take_in, with_timeout};
 use hon::config::{Config, Paths, Setting, collapse_home};
+use hon_core::alloc;
 use hon_core::db::{
     Db, LibraryEntry, Link, NewChapter, Progress, Series, resume_chapter, resume_page,
 };
@@ -111,31 +111,9 @@ const UPDATES_SHOWN: usize = 200;
 #[global_allocator]
 static ALLOC: alloc::Alloc = alloc::Alloc;
 
-/// Starts hon-gui again with macOS malloc in its space-efficient mode, which it reads only as a
-/// process starts. That mode keeps far less freed memory around: Home 83 → 71 MB, reader
-/// 79 → 64 MB. Exec keeps the process, so it's the same app to the Dock and LaunchServices.
-/// Set `MallocSpaceEfficient=0` to run without it.
-#[cfg(target_os = "macos")]
-fn space_efficient_malloc() {
-    use std::os::unix::process::CommandExt;
-
-    const VAR: &str = "MallocSpaceEfficient";
-    if std::env::var_os(VAR).is_some() {
-        return;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let err = std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .env(VAR, "1")
-        .exec();
-    eprintln!("warning: couldn't restart with space-efficient malloc: {err}");
-}
-
 fn main() {
     #[cfg(target_os = "macos")]
-    space_efficient_malloc();
+    alloc::space_efficient_malloc();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     alloc::map_big_blocks();
     abort_on_panic();
@@ -536,6 +514,8 @@ pub enum Message {
     /// The chapters a restored tab's series had when last looked up, read from disk while
     /// the look-up runs.
     Remembered(i64, Box<TitleGroup>),
+    /// Series `id` as opened from the library folders, with its files' own titles read.
+    Titled(i64, Box<LocalSeries>),
     CoverLoaded(String, Box<Cover>),
     /// AniList's names for a title, by cover key; `None` when AniList couldn't be asked.
     NamesLoaded(String, Option<covers::Names>),
@@ -832,6 +812,16 @@ impl SeriesView {
         self.source = Some(starting_source(&group, &self.progress));
         self.group = Some(group);
         self.failed = None;
+        self.rebuild();
+    }
+
+    /// Takes in the chapter titles read from `series`' files since it was opened.
+    fn take_titles(&mut self, series: &LocalSeries) {
+        let manga = series.manga();
+        let sources = self.group.iter_mut().flat_map(|g| &mut g.sources);
+        for source in sources.filter(|s| s.manga.source == manga.source && s.manga.id == manga.id) {
+            source.chapters = series.chapter_refs();
+        }
         self.rebuild();
     }
 
@@ -2020,6 +2010,12 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Titled(id, series) => {
+                if let Some(i) = self.tab_of(id) {
+                    self.tabs[i].series.take_titles(&series);
+                }
+                Task::none()
+            }
             Message::CoverLoaded(key, cover) => {
                 let found = cover.image.is_some();
                 let own = matches!(self.cover_cache.get(&key), Some(Some(c)) if c.own);
@@ -2978,6 +2974,16 @@ impl App {
         if let Some(index) = index {
             tasks.push(self.open_reader(index, page));
         }
+        // Reading them opens every file, so not here on the UI thread.
+        let titled = self.rt.spawn_blocking(move || {
+            let mut series = series;
+            series.read_titles();
+            series
+        });
+        tasks.push(Task::perform(titled, move |series| match series {
+            Ok(series) => Message::Titled(id, Box::new(series)),
+            Err(_) => Message::Ignore,
+        }));
         Task::batch(tasks)
     }
 
@@ -4059,7 +4065,13 @@ mod tests {
                 ChapterNo::parse(n).unwrap(),
                 Format::Cbz,
             );
-            write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, &path).unwrap();
+            write_chapter(
+                &[test_images::jpeg_rgb()],
+                Format::Cbz,
+                &path,
+                &hon_core::comicinfo::NOTHING,
+            )
+            .unwrap();
         }
         let seven = ChapterNo::parse("7").unwrap();
         db.save_page(series.id, seven, &beta(), 4, 20).unwrap();
@@ -4219,7 +4231,13 @@ mod tests {
                 ChapterNo::parse(n).unwrap(),
                 Format::Cbz,
             );
-            write_chapter(&vec![test_images::png(); 2], Format::Cbz, &path).unwrap();
+            write_chapter(
+                &vec![test_images::png(); 2],
+                Format::Cbz,
+                &path,
+                &hon_core::comicinfo::NOTHING,
+            )
+            .unwrap();
         }
         let series = downloads.join("Title");
         let config = Config::load(&paths).unwrap();
@@ -4270,6 +4288,52 @@ mod tests {
         assert_eq!(count(&h), Some(4));
     }
 
+    /// The shelf's scan doesn't open every file, so a series opened from it gets the titles
+    /// in its files' ComicInfo after.
+    #[test]
+    fn a_series_opened_from_the_shelf_gets_its_chapter_titles() {
+        use hon_core::comicinfo::ComicInfo;
+        use hon_core::download::{Format, chapter_path, test_images, write_chapter};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::write(dir.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let downloads = &paths.default_download_dir;
+        let one = ChapterNo::parse("1").unwrap();
+        let path = chapter_path(downloads, "Title", one, Format::Cbz);
+        let info = ComicInfo {
+            title: Some("The Fall".into()),
+            ..hon_core::comicinfo::NOTHING
+        };
+        write_chapter(&[test_images::png()], Format::Cbz, &path, &info).unwrap();
+        let series = downloads.join("Title");
+        let config = Config::load(&paths).unwrap();
+        let ctx = Rc::new(Ctx {
+            sources: Vec::new(),
+            db: Db::open(&paths.db_file).unwrap(),
+            config: config.clone(),
+            tracking: None,
+        });
+        let data = dir.path().to_path_buf();
+        let started = Started {
+            latest: Rc::new(RefCell::new(ctx.clone())),
+            ctx,
+            sources: Vec::new(),
+            sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
+            covers: Covers::new(data.join("covers")),
+            settings: settings::Store::new(&data),
+            local: Arc::new(LocalSource::new(config.local_roots())),
+            paths,
+            config,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut h = crate::snapshots::Harness::from(started, rt);
+        h.app.welcome = None;
+        h.send(Message::OpenLocal(series));
+        let chapters = h.app.tab().unwrap().series.chapters();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].title.as_deref(), Some("The Fall"));
+    }
+
     /// Showing a reading tab again keeps the chapter and the spot in it, though the strip it
     /// draws anew starts at the top, which lies in the chapter loaded above.
     #[test]
@@ -4286,7 +4350,13 @@ mod tests {
                 ChapterNo::parse(n).unwrap(),
                 Format::Cbz,
             );
-            write_chapter(&vec![test_images::png(); 4], Format::Cbz, &path).unwrap();
+            write_chapter(
+                &vec![test_images::png(); 4],
+                Format::Cbz,
+                &path,
+                &hon_core::comicinfo::NOTHING,
+            )
+            .unwrap();
         }
         let series = downloads.join("Title");
         let config = Config::load(&paths).unwrap();
