@@ -5,8 +5,9 @@ use std::collections::HashSet;
 
 use anyhow::{Context, anyhow, bail};
 use minisign_verify::{PublicKey, Signature};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::model::Kind;
 use crate::plugins::runtime::display_text;
 use crate::plugins::source::valid_id;
 
@@ -32,6 +33,29 @@ pub struct IndexSource {
     /// The `file` of each entry in [`Index::libs`] this source `require`s.
     #[serde(default)]
     pub libs: Vec<String>,
+    /// Left out for manga, so a repo without novels has the index it always had.
+    #[serde(
+        default,
+        deserialize_with = "read_kind",
+        serialize_with = "write_kind",
+        skip_serializing_if = "is_manga"
+    )]
+    pub kind: Kind,
+}
+
+/// A kind this hon doesn't know can't cost the user the rest of the repo; that source's `api`
+/// keeps it from being installed.
+fn read_kind<'de, D: Deserializer<'de>>(d: D) -> Result<Kind, D::Error> {
+    let kind = serde_json::Value::deserialize(d)?;
+    Ok(kind.as_str().and_then(Kind::parse).unwrap_or_default())
+}
+
+fn write_kind<S: Serializer>(kind: &Kind, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(kind.as_str())
+}
+
+fn is_manga(kind: &Kind) -> bool {
+    *kind == Kind::Manga
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -237,6 +261,23 @@ mod tests {
         assert_eq!(s.file, "sources/delta.lua");
         assert_eq!(s.libs, ["lib/madara.lua"]);
         assert_eq!(index.libs[0].file, "lib/madara.lua");
+    }
+
+    #[test]
+    fn a_source_may_name_its_kind() {
+        let mut index = sample();
+        let kind = |index: &Value| verify_signed(index).unwrap().sources[0].kind;
+        assert_eq!(kind(&index), Kind::Manga);
+        index["sources"][0]["kind"] = json!("novel");
+        assert_eq!(kind(&index), Kind::Novel);
+        let written = serde_json::to_value(verify_signed(&index).unwrap()).unwrap();
+        assert_eq!(written["sources"][0]["kind"], "novel");
+        for unknown in [json!("audiobook"), json!(7), json!(null)] {
+            index["sources"][0]["kind"] = unknown;
+            assert_eq!(kind(&index), Kind::Manga);
+        }
+        let written = serde_json::to_value(verify_signed(&index).unwrap()).unwrap();
+        assert_eq!(written["sources"][0].get("kind"), None);
     }
 
     #[test]

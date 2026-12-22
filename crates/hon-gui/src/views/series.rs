@@ -25,13 +25,16 @@ use gpui::{
 };
 use hon::commands::track::Choice as LinkChoice;
 use hon_core::db::{Link, Progress, resume_page};
-use hon_core::model::{ChapterNo, ChapterRef, SourceId};
+use hon_core::model::{ChapterNo, ChapterRef, Kind, SourceId};
+use hon_core::novels::{self, chapter_name};
+use hon_core::text::minutes;
 
 use super::common::{
     backdrop, column, cover, heading, is_new, library_button, meter, pill, row, seg_text,
     segmented, synopsis, tip,
 };
 use super::{Batch, CONTENT_MAX, COVER_RATIO, SourceChoice};
+use crate::books::{Facts, thousands, time_left, volume_name};
 use crate::downloads::{Msg as DownloadMsg, State as DownloadState};
 use crate::root::Root;
 use crate::settings::Bookmark;
@@ -48,6 +51,7 @@ pub static PAGE_RENDERS: AtomicUsize = AtomicUsize::new(0);
 /// A chapter row's height without a "New" pill: the list's guess for rows not measured yet.
 const ROW_H: f32 = 46.5;
 const POSTER_WIDTH: f32 = 150.0;
+const PIE: f32 = 17.0;
 
 pub fn series(_app: &App, view: &SeriesView) -> AnyElement {
     SeriesPage {
@@ -130,6 +134,10 @@ struct Stamp<'a> {
     more: bool,
     newest_first: bool,
     unread_only: bool,
+    facts: Option<Cow<'a, Facts>>,
+    folds: Cow<'a, HashMap<String, bool>>,
+    /// How far this novel's export is.
+    exporting: Option<(usize, usize)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -173,13 +181,15 @@ impl<'a> Stamp<'a> {
                     .map(|(j, _)| (j.chapter.number, j.id, DownloadState::Failed)),
             )
             .collect();
-        let art = app.cover(&view.series.title).map(|c| Art {
-            image: c.image.clone(),
-            banner: c.banner.clone(),
-            backdrop: c.backdrop.clone(),
-            color: c.color,
-            info: Cow::Borrowed(&c.info),
-        });
+        let art = app
+            .cover(view.series.kind(), &view.series.title)
+            .map(|c| Art {
+                image: c.image.clone(),
+                banner: c.banner.clone(),
+                backdrop: c.backdrop.clone(),
+                color: c.color,
+                info: Cow::Borrowed(&c.info),
+            });
         Some(Stamp {
             palette: colors(),
             glass: theme::glass(),
@@ -203,8 +213,11 @@ impl<'a> Stamp<'a> {
             logged_in: app.logged_in(),
             in_library: app.in_library(series),
             more: tab.more,
-            newest_first: app.newest_first,
+            newest_first: app.newest_first(),
             unread_only: app.unread_only,
+            facts: app.facts(series).map(Cow::Borrowed),
+            folds: Cow::Borrowed(&view.folds),
+            exporting: exporting(app, series),
         })
     }
 
@@ -240,11 +253,15 @@ impl<'a> Stamp<'a> {
             more: self.more,
             newest_first: self.newest_first,
             unread_only: self.unread_only,
+            facts: self.facts.map(own),
+            folds: own(self.folds),
+            exporting: self.exporting,
         }
     }
 
-    /// The chapters listed, by index, in the order they're listed.
-    fn order(&self) -> Vec<usize> {
+    /// The chapters listed, in the order they're listed, under their volumes when there are
+    /// any. `unfolded` says which volumes show theirs.
+    fn order(&self, unfolded: impl Fn(&str) -> bool) -> Vec<Row> {
         let read = |i: &usize| {
             self.progress
                 .get(&self.chapters[*i].number)
@@ -256,11 +273,38 @@ impl<'a> Stamp<'a> {
         } else {
             all.collect()
         };
-        order
-            .into_iter()
-            .filter(|i| !(self.unread_only && read(i)))
-            .collect()
+        let listed = order.into_iter().filter(|i| !(self.unread_only && read(i)));
+        if self.chapters.iter().all(|c| c.number.volume().is_none()) {
+            return listed.map(Row::Chapter).collect();
+        }
+        let mut rows = Vec::new();
+        let mut volume = String::new();
+        let mut shown = true;
+        for i in listed {
+            let name = volume_name(self.chapters[i].number);
+            if name != volume {
+                shown = unfolded(&name);
+                volume = name;
+                rows.push(Row::Volume(i));
+            }
+            if shown {
+                rows.push(Row::Chapter(i));
+            }
+        }
+        rows
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Row {
+    /// The volume chapter `i` is in.
+    Volume(usize),
+    Chapter(usize),
+}
+
+fn exporting(app: &App, series: i64) -> Option<(usize, usize)> {
+    let e = app.exporting.as_ref().filter(|e| e.series == series)?;
+    Some((e.done, e.total))
 }
 
 /// The series page: a list whose first item is the header, then one item per chapter shown,
@@ -269,8 +313,7 @@ pub struct Page {
     find: Finder,
     series: i64,
     stamp: Option<Stamp<'static>>,
-    /// The chapters shown, by index, in order.
-    order: Rc<[usize]>,
+    order: Rc<[Row]>,
     list: ListState,
     /// Keeps the covers and art drawn while gpui reuses the page's last paint.
     held: ui::image::Held,
@@ -284,8 +327,14 @@ impl Page {
         series: i64,
         cx: &mut Context<Page>,
     ) -> Page {
-        let stamp = find(cx).and_then(|app| Some(Stamp::of(app, series)?.owned()));
-        let order: Rc<[usize]> = stamp.as_ref().map(Stamp::order).unwrap_or_default().into();
+        let read = find(cx).and_then(|app| {
+            let view = &tab_of(app, series)?.series;
+            let stamp = Stamp::of(app, series)?;
+            let order = stamp.order(|v| view.unfolded(v));
+            Some((stamp.owned(), order))
+        });
+        let (stamp, order) = read.unzip();
+        let order: Rc<[Row]> = order.unwrap_or_default().into();
         let list = ListState::new(order.len() + 2, ListAlignment::Top, px(600.))
             .with_uniform_item_height(px(ROW_H));
         Page {
@@ -301,16 +350,21 @@ impl Page {
 
     /// Takes in what changed in the app, and draws again if anything the page shows did.
     fn sync(&mut self, cx: &mut Context<Page>) {
-        let fresh = {
-            let Some(live) = (self.find)(cx).and_then(|app| Stamp::of(app, self.series)) else {
+        let (fresh, order) = {
+            let Some(app) = (self.find)(cx) else {
+                return;
+            };
+            let Some((live, tab)) = Stamp::of(app, self.series).zip(tab_of(app, self.series))
+            else {
                 return;
             };
             if self.stamp.as_ref() == Some(&live) {
                 return;
             }
-            live.owned()
+            let order = live.order(|v| tab.series.unfolded(v));
+            (live.owned(), order)
         };
-        let order: Rc<[usize]> = fresh.order().into();
+        let order: Rc<[Row]> = order.into();
         let count = order.len() + 2;
         if count == self.list.item_count() {
             self.list.remeasure_items(0..count);
@@ -349,15 +403,33 @@ impl Render for Page {
 }
 
 /// The list's item `i`: the header, a chapter, or the bottom margin.
-fn item(app: &App, tab: &Tab, order: &[usize], i: usize) -> AnyElement {
+fn item(app: &App, tab: &Tab, order: &[Row], i: usize) -> AnyElement {
     let view = &tab.series;
-    let color = theme::vivid(super::common::cover_color(app, &view.series.title));
+    let color = theme::vivid(super::common::cover_color(
+        app,
+        view.series.kind(),
+        &view.series.title,
+    ));
     if i == 0 {
         return header(app, tab, color);
     }
-    if let Some(&index) = order.get(i - 1) {
-        CHAPTER_ROWS.fetch_add(1, Ordering::Relaxed);
-        return band(chapter_row(app, view, index, i == 1, color)).into_any_element();
+    if let Some(&row) = order.get(i - 1) {
+        let first = i == 1 || matches!(order[i - 2], Row::Volume(_));
+        let last = !matches!(order.get(i), Some(Row::Chapter(_)));
+        return band(match row {
+            Row::Volume(index) => volume_row(app, view, index),
+            Row::Chapter(index) => {
+                CHAPTER_ROWS.fetch_add(1, Ordering::Relaxed);
+                match view.series.kind() {
+                    Kind::Manga => chapter_row(app, view, index, first, color),
+                    // Room between a volume's last chapter and the next volume.
+                    Kind::Novel => {
+                        novel_row(app, view, index, first, color).when(last, |d| d.pb(px(14.)))
+                    }
+                }
+            }
+        })
+        .into_any_element();
     }
     let all_read = !view.chapters().is_empty() && order.is_empty();
     band(div().pb(px(72.)).when(all_read, |d| {
@@ -386,17 +458,32 @@ fn band(content: impl IntoElement) -> gpui::Div {
 /// bookmarks and the chapters' heading.
 fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
     let view = &tab.series;
-    let title = &view.series.title;
-    let art = app.cover(title);
+    let (kind, title) = (view.series.kind(), &view.series.title);
+    let art = app.cover(kind, title);
     let c = colors();
     let chapters = view.chapters();
 
+    let novel = kind == Kind::Novel;
     let mut facts = div()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap(px(8.));
+    if novel {
+        facts = facts.child(
+            theme::badge(c.text, false)
+                .on(div())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .px(px(9.))
+                .py(px(4.))
+                .child(ui::icon(icon::BOOK, 12.))
+                .child(ui::text("Light novel", 12., theme::SEMI)),
+        );
+    }
     if let Some(info) = art.map(|c| &c.info) {
         if let Some(score) = info.score {
             facts = facts.child(
@@ -429,14 +516,13 @@ fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
         };
         facts = facts.child(pill(count, c.text, false));
     }
-    let mut info = column(14.)
-        .w_full()
-        .max_w(px(820.))
-        .child(
-            ui::text(SharedString::from(title.clone()), 48., theme::BLACK)
-                .line_height(relative(1.02)),
-        )
-        .child(facts);
+    let name =
+        ui::text(SharedString::from(title.clone()), 48., theme::BLACK).line_height(relative(1.02));
+    let mut info = column(14.).w_full().max_w(px(820.));
+    info = match novel {
+        true => info.child(facts).child(name).children(credits(app, view)),
+        false => info.child(name).child(facts),
+    };
 
     let mut actions = div()
         .flex()
@@ -447,9 +533,10 @@ fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
     if let Some((i, page)) = view.resume() {
         let ch = &chapters[i];
         let label = match (page, view.progress.get(&ch.number)) {
-            (0, Some(p)) if p.read => format!("Read chapter {} again", ch.number),
+            (0, Some(p)) if p.read => format!("Read {} again", called(ch)),
             (0, _) if i == 0 && view.progress.is_empty() => "Start reading".to_string(),
-            (0, _) => format!("Read chapter {}", ch.number),
+            (0, _) => format!("Read {}", called(ch)),
+            _ if novel => format!("Continue {}", called(ch)),
             (p, _) => format!("Continue chapter {}, page {}", ch.number, p + 1),
         };
         actions = actions.child(
@@ -465,7 +552,11 @@ fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
     if let Some(anilist) = anilist_button(app, view) {
         actions = actions.child(anilist);
     }
-    if view.group.is_some() {
+    let on_disk = view
+        .source
+        .as_ref()
+        .is_none_or(|s| s.slug() == novels::SLUG);
+    if view.group.is_some() && !(novel && on_disk) {
         let names = Batch::MENU.iter().map(|b| b.to_string().into()).collect();
         actions = actions.child(
             ui::dropdown(
@@ -480,13 +571,20 @@ fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
             .width(198.),
         );
     }
+    if novel {
+        actions = actions.children(export_button(app, view));
+    }
     if let (Some(group), Some(source)) = (&view.group, &view.source) {
         let ids: Vec<SourceId> = group
             .sources
             .iter()
             .map(|s| s.manga.source.clone())
             .collect();
-        let names = ids.iter().map(|id| id.name().to_string().into()).collect();
+        let names = ids.iter().map(|id| match id.slug() {
+            novels::SLUG => "On disk".into(),
+            _ => id.name().to_string().into(),
+        });
+        let names = names.collect();
         let selected = ids.iter().position(|id| id == source);
         let picker = ui::dropdown(
             "source",
@@ -531,7 +629,7 @@ fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
                 .items_end()
                 .child(
                     theme::shadow(10.).on(div()).flex_none().child(
-                        cover(app, title, 64., 10.)
+                        cover(app, kind, title, 64., 10.)
                             .w(px(196.))
                             .h(px(196. * COVER_RATIO)),
                     ),
@@ -586,7 +684,13 @@ fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
             .gap(px(8.))
             .child(ui::icon(icon::BOOKMARKED, 14.).text_color(color))
             .child(ui::text(
-                format!("Chapter {}, page {}", mark.chapter, mark.page + 1),
+                match index {
+                    Some(i) if novel => {
+                        let chapter = crate::novel::label(&chapters[i]);
+                        format!("{chapter}, paragraph {}", mark.page + 1)
+                    }
+                    _ => format!("Chapter {}, page {}", mark.chapter, mark.page + 1),
+                },
                 13.,
                 theme::SEMI,
             ))
@@ -609,7 +713,7 @@ fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
         .flex()
         .flex_col()
         .w_full()
-        .child(backdrop(app, title, top))
+        .child(backdrop(app, kind, title, top))
         .child(band(body))
         .into_any_element()
 }
@@ -624,7 +728,7 @@ fn chapters_heading(app: &App, view: &SeriesView, color: Color) -> gpui::Div {
         .gap(px(7.))
         .child(ui::icon(icon::SORT, 14.))
         .child(ui::text(
-            if app.newest_first {
+            if app.newest_first() {
                 "Newest first"
             } else {
                 "Oldest first"
@@ -640,17 +744,24 @@ fn chapters_heading(app: &App, view: &SeriesView, color: Color) -> gpui::Div {
                 .min_w_0()
                 .child(heading(None, "Chapters"))
                 .child(
-                    ui::text(format!("{read} of {total} read"), 13., theme::BODY)
-                        .text_color(colors().muted),
+                    ui::text(
+                        format!("{read} of {total} read{}", left(app, view)),
+                        13.,
+                        theme::BODY,
+                    )
+                    .text_color(colors().muted),
                 ),
         )
-        .child(
-            div()
-                .w(px(180.))
-                .flex_none()
-                .child(meter(read as u32, total as u32, color, 5.)),
-        )
-        .child(div().w(px(14.)).flex_none())
+        // A novel's volumes each say how much of them is read.
+        .when(view.series.kind() == Kind::Manga, |r| {
+            r.child(div().w(px(180.)).flex_none().child(meter(
+                read as u32,
+                total as u32,
+                color,
+                5.,
+            )))
+            .child(div().w(px(14.)).flex_none())
+        })
         .child(segmented(vec![
             seg_text("all", "All", !app.unread_only, Message::UnreadOnly(false)),
             seg_text(
@@ -661,6 +772,338 @@ fn chapters_heading(app: &App, view: &SeriesView, color: Color) -> gpui::Div {
             ),
         ]))
         .child(order)
+}
+
+/// " · about 8 hours left" for a novel whose chapters left to read were all counted.
+fn left(app: &App, view: &SeriesView) -> String {
+    let percent = |n: &ChapterNo| view.progress.get(n).map_or(0, Progress::percent);
+    let chapters = view
+        .chapters()
+        .iter()
+        .map(|c| (c.number, percent(&c.number)));
+    match app
+        .facts(view.series.id)
+        .and_then(|f| f.words_left(chapters))
+    {
+        Some(words) if words > 0 => format!(" · {}", time_left(words)),
+        _ => String::new(),
+    }
+}
+
+/// Who wrote the novel, and who drew for it.
+fn credits(app: &App, view: &SeriesView) -> Option<gpui::Div> {
+    let info = app.cover(Kind::Novel, &view.series.title).map(|c| &c.info);
+    let author = info.and_then(|i| i.author.clone()).or_else(|| {
+        let authors = &app.facts(view.series.id)?.authors;
+        (!authors.is_empty()).then(|| authors.join(", "))
+    })?;
+    let c = colors();
+    let artist = info
+        .and_then(|i| i.illustrator.as_ref())
+        .filter(|name| **name != author)
+        .map(|name| {
+            ui::text(format!("· illustrated by {name}"), 14., theme::BODY).text_color(c.muted)
+        });
+    Some(
+        row(5.)
+            .flex_wrap()
+            .child(ui::text(author, 14., theme::SEMI).text_color(mix(c.text, c.muted, 0.3)))
+            .children(artist),
+    )
+}
+
+/// The chapter inside a button's label: "chapter 7". In a book only its title says which
+/// one it is: "“Prologue”".
+fn called(ch: &ChapterRef) -> String {
+    let in_book = ch.source.slug() == novels::SLUG || ch.number.volume().is_some();
+    if !in_book {
+        return format!("chapter {}", ch.number);
+    }
+    let name = chapter_name(ch.number, ch.title.as_deref(), ch.source.slug());
+    if name
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("chapter "))
+    {
+        let short = name.split(':').next().unwrap_or(&name);
+        return format!("chapter {}", &short[8..]);
+    }
+    match name.char_indices().nth(32) {
+        Some((cut, _)) => format!("“{}…”", name[..cut].trim_end()),
+        None => format!("“{name}”"),
+    }
+}
+
+/// Writes the novel as one EPUB, or says how far that is. Not for one that's on disk as
+/// whole books.
+fn export_button(app: &App, view: &SeriesView) -> Option<AnyElement> {
+    let look = |id: &'static str, glyph: char, label: String, msg: Message| {
+        ui::button(id, theme::secondary, Some(send(msg)))
+            .px(px(22.))
+            .py(px(12.))
+            .gap(px(9.))
+            .child(ui::icon(glyph, 15.))
+            .child(ui::text(label, 15., theme::BOLD))
+    };
+    if let Some((done, total)) = exporting(app, view.series.id) {
+        let label = format!("Exporting {done} of {total}");
+        let button = look("export-stop", icon::CLOSE, label, Message::StopExport);
+        return Some(tip(button, "Stop").into_any_element());
+    }
+    let online = view
+        .source
+        .as_ref()
+        .is_some_and(|s| s.slug() != novels::SLUG);
+    let some = !view.downloads.is_empty() || in_parts(view.chapters());
+    if app.exporting.is_some() || !(online || some) {
+        return None;
+    }
+    if !online || view.downloads.is_empty() {
+        let label = "Export as EPUB".to_string();
+        let button = look("export", icon::EXPORT, label, Message::Export(Batch::All));
+        return Some(button.into_any_element());
+    }
+    const WHICH: [Batch; 2] = [Batch::Downloaded, Batch::All];
+    Some(
+        ui::dropdown(
+            "export-which",
+            WHICH.iter().map(|b| b.to_string().into()).collect(),
+            None,
+            "Export as EPUB",
+            send_with(|i: usize| Message::Export(WHICH[i])),
+        )
+        .action(true)
+        .text_size(15.)
+        .width(210.)
+        .into_any_element(),
+    )
+}
+
+/// Whether chapters are in files of their own, as hon downloads them. A book that isn't a
+/// numbered volume has all its chapters in one file.
+fn in_parts(chapters: &[ChapterRef]) -> bool {
+    let loose = chapters.iter().filter(|c| c.number.volume().is_none());
+    let mut files = loose.filter_map(novels::chapter_file);
+    let first = files.next();
+    files.any(|f| Some(&f) != first.as_ref())
+}
+
+/// The volume chapter `i` is in: its cover, and how much of it is read. Folds its chapters.
+fn volume_row(app: &App, view: &SeriesView, i: usize) -> gpui::Div {
+    let c = colors();
+    let Some(ch) = view.chapters().get(i) else {
+        return div();
+    };
+    let name = volume_name(ch.number);
+    let volume = ch.number.volume();
+    let inside = || {
+        view.chapters()
+            .iter()
+            .filter(|c| c.number.volume() == volume)
+    };
+    let read = |c: &&ChapterRef| view.progress.get(&c.number).is_some_and(|p| p.read);
+    let count = format!(
+        "{} of {} read",
+        inside().filter(read).count(),
+        inside().count()
+    );
+    let shown = view.unfolded(&name);
+    let picture = app
+        .facts(view.series.id)
+        .and_then(|f| f.covers.get(&name))
+        .map(|p| ui::picture(p).size_full());
+    let look = |status: ui::Status| {
+        let c = colors();
+        let lift = match status {
+            ui::Status::Hovered | ui::Status::Pressed => 0.05,
+            _ => 0.0,
+        };
+        ui::Look::fill(mix(c.surface, c.text, lift), 8.0).text(c.text)
+    };
+    div().w_full().pb(px(4.)).child(
+        ui::button(
+            ("volume", i),
+            look,
+            Some(send(Message::FoldVolume(name.clone()))),
+        )
+        .w_full()
+        .h(px(54.))
+        .px(px(15.))
+        .gap(px(14.))
+        .child(
+            div()
+                .w(px(17.))
+                .flex_none()
+                .child(ui::icon(if shown { icon::DOWN } else { icon::RIGHT }, 17.)),
+        )
+        .when(volume.is_some(), |r| {
+            r.child(
+                div()
+                    .w(px(27.))
+                    .h(px(39.))
+                    .flex_none()
+                    .rounded(px(3.))
+                    .overflow_hidden()
+                    .bg(alpha(c.text, 0.08))
+                    .children(picture),
+            )
+        })
+        .child(ui::text(name, 15., theme::BOLD).flex_1().min_w_0())
+        .child(ui::text(count, 13., theme::BODY).text_color(c.muted)),
+    )
+}
+
+/// How much of a chapter is read, as a pie.
+fn pie(share: f32, ink: Color) -> gpui::Div {
+    let turn = share.clamp(0.04, 0.96) * std::f32::consts::TAU;
+    div()
+        .size(px(PIE))
+        .rounded(px(PIE / 2.0))
+        .bg(alpha(colors().text, 0.22))
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |b, (), window, _| {
+                    let r = b.size.width / 2.0;
+                    let to =
+                        |angle: f32| b.center() + gpui::point(r * angle.sin(), -r * angle.cos());
+                    let mut path = gpui::PathBuilder::fill();
+                    path.move_to(b.center());
+                    path.line_to(to(0.0));
+                    path.arc_to(
+                        gpui::point(r, r),
+                        px(0.),
+                        turn > std::f32::consts::PI,
+                        true,
+                        to(turn),
+                    );
+                    path.close();
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, ink);
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// A novel's chapter `i`: how much of it is read, its name, and how long it is, or when it
+/// came out when its text isn't here to count.
+fn novel_row(app: &App, view: &SeriesView, i: usize, first: bool, color: Color) -> gpui::Div {
+    let c = colors();
+    let Some(ch) = view.chapters().get(i) else {
+        return div();
+    };
+    let n = ch.number;
+    let progress = view.progress.get(&n);
+    let read = progress.is_some_and(|p| p.read);
+    let percent = progress.map_or(0, Progress::percent);
+    let here = view.downloaded(n);
+    let in_book = ch.source.slug() == novels::SLUG;
+    let words = app.facts(view.series.id).and_then(|f| f.words.get(&n));
+    let side = |text: String, w: f32| {
+        ui::text(text, 13., theme::BODY)
+            .text_color(c.faint)
+            .w(px(w))
+            .flex_none()
+            .text_right()
+            .whitespace_nowrap()
+    };
+    let name = row(12.)
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            ui::text(
+                chapter_name(n, ch.title.as_deref(), ch.source.slug()),
+                15.,
+                theme::BOLD,
+            )
+            .text_color(if read { c.muted } else { c.text })
+            .min_w_0()
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap(),
+        )
+        .when(!read && percent > 0, |r| {
+            r.child(
+                ui::text(format!("{percent}%"), 13., theme::BOLD)
+                    .text_color(color)
+                    .flex_none(),
+            )
+        })
+        // A file's date is when it was copied here.
+        .when(!read && !in_book && is_new(ch.published), |r| {
+            r.child(pill("New".into(), c.accent, true))
+        })
+        .when(here, |r| {
+            r.child(tip(
+                div()
+                    .id(("here", i))
+                    .flex_none()
+                    .child(ui::icon(icon::DOWNLOADED, 14.).text_color(c.muted)),
+                "Downloaded",
+            ))
+        });
+    let label = row(10.).w_full().child(name);
+    let label = match words {
+        Some(&words) => label
+            .child(side(format!("{} words", thousands(words)), 100.))
+            .child(side(format!("{} min", minutes(words)), 70.)),
+        None => label.child(side(
+            ch.published
+                .filter(|_| !in_book)
+                .map(|t| t.strftime("%b %-d, %Y").to_string())
+                .unwrap_or_default(),
+            110.,
+        )),
+    };
+    let open = Message::Read(i, view.page_in(n));
+    let open = ui::button(("open", i), theme::row, Some(send(open)))
+        .flex_1()
+        .min_w_0()
+        .px(px(14.))
+        .py(px(12.))
+        .overflow_hidden()
+        .child(label);
+    let state = match (read, percent) {
+        (true, _) => ui::icon(icon::CIRCLE_CHECK, 18.)
+            .text_color(c.muted)
+            .into_any_element(),
+        (false, 0) => ui::icon(icon::CIRCLE, 18.)
+            .text_color(c.faint)
+            .into_any_element(),
+        (false, p) => pie(p as f32 / 100.0, color).into_any_element(),
+    };
+    let mark = tip(
+        ui::button(
+            ("mark", i),
+            theme::round_icon(false),
+            Some(send(Message::ToggleRead(n))),
+        )
+        .size(px(36.))
+        .justify_center()
+        .child(state),
+        if read {
+            "Mark as unread"
+        } else {
+            "Mark as read"
+        },
+    );
+    column(0.)
+        .w_full()
+        .when(!first, |d| {
+            d.child(div().w_full().h(px(1.)).bg(alpha(c.text, 0.06)))
+        })
+        .child(
+            row(4.)
+                .w_full()
+                .pl(px(8.))
+                .child(mark)
+                .child(open)
+                .when(!in_book, |r| {
+                    r.child(download_control(app, view, ch, i, here))
+                }),
+        )
 }
 
 /// Chapter `i`: whether it's read, its name, how far into it reading is, when it came out,
@@ -1098,6 +1541,23 @@ mod tests {
     use crate::local;
 
     static SIBLING_RENDERS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn a_book_in_one_file_has_no_parts() {
+        let chapter = |number: &str, id: &str| ChapterRef {
+            source: hon_core::model::SourceId::new(novels::SLUG, "On disk"),
+            id: id.into(),
+            number: ChapterNo::parse_key(number).unwrap(),
+            title: None,
+            published: None,
+        };
+        let book = [chapter("1", "1:/a.epub"), chapter("2", "2:/a.epub")];
+        assert!(!in_parts(&book));
+        let volumes = [chapter("1:1", "1:/a.epub"), chapter("2:1", "1:/b.epub")];
+        assert!(!in_parts(&volumes));
+        let downloaded = [chapter("1", "1:/a.epub"), chapter("2", "1:/b.epub")];
+        assert!(in_parts(&downloaded));
+    }
 
     /// Stands in for the shell's cached parts beside the page.
     struct Sibling;

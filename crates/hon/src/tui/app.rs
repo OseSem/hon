@@ -6,14 +6,16 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::Start;
+use super::novel::TextView;
 use super::page::Page;
 use crate::commands::track::Choice;
 use crate::commands::{FOLLOW_AHEAD, NO_SOURCES, ahead, all_chapters, distinct_failures};
 use crate::config::Reader as ReaderMode;
-use hon_core::db::{self, Progress, resume_chapter, resume_page};
-use hon_core::model::{ChapterNo, ChapterRef, PageRef, SourceId};
+use hon_core::db::{self, Progress, resume_chapter, resume_page, resume_paragraph};
+use hon_core::model::{ChapterNo, ChapterRef, Kind, PageRef, SourceId};
 use hon_core::search::{SearchOutcome, TitleGroup, missing_elsewhere};
 use hon_core::suggest::Suggestion;
+use hon_core::text::ChapterText;
 use hon_core::track::Match;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +36,8 @@ pub enum AppEvent {
     Suggested(String, anyhow::Result<Vec<Suggestion>>),
     Progress(HashMap<ChapterNo, Progress>),
     PagesListed(ChapterNo, anyhow::Result<Vec<PageRef>>),
+    /// A novel's chapter.
+    TextLoaded(ChapterNo, anyhow::Result<ChapterText>),
     PageLoaded(usize, anyhow::Result<Arc<Page>>),
     /// A loaded page's image turned out broken when it was to be drawn.
     PageBroken(ChapterNo, usize, String),
@@ -90,6 +94,7 @@ pub enum Effect {
         title: String,
     },
     ListPages(SourceId, ChapterRef),
+    GetText(SourceId, ChapterRef),
     FetchPage(SourceId, usize, PageRef),
     SavePage {
         ch: ChapterNo,
@@ -146,6 +151,9 @@ pub struct Reader {
     pub view_rows: u16,
     /// Listing the pages again after a failed page: stay on `page`.
     relisting: bool,
+    /// Set for a novel's chapter. `page` is then the paragraph at the top of the screen, and
+    /// `images` are those in the text, by their place in it.
+    pub text: Option<TextView>,
 }
 
 impl Reader {
@@ -186,6 +194,8 @@ pub struct App {
     pub reader: Option<Reader>,
     /// The fit `f` chose; until then each page is fitted by its shape.
     pub fit: Option<Fit>,
+    /// How many columns wide a novel's text is.
+    pub text_width: u16,
     /// What Enter on a chapter opens it in.
     pub reader_mode: ReaderMode,
     /// The chapter on another source the `SwitchSource` prompt offers.
@@ -237,6 +247,9 @@ const PREFETCH: usize = 3;
 /// Pages kept, compressed.
 const MAX_KEPT: usize = 8;
 const SCROLL_STEP: u16 = 4;
+const MIN_TEXT_WIDTH: u16 = 24;
+const MAX_TEXT_WIDTH: u16 = 200;
+const TEXT_WIDTH_STEP: u16 = 4;
 
 impl App {
     pub fn new(start: Start, reader_mode: ReaderMode) -> (App, Vec<Effect>) {
@@ -257,6 +270,7 @@ impl App {
             status: None,
             reader: None,
             fit: None,
+            text_width: MAX_TEXT_WIDTH,
             reader_mode,
             switch_to: None,
             pending_read: None,
@@ -332,18 +346,19 @@ impl App {
             }
             AppEvent::PagesListed(n, pages) => return self.pages_listed(n, pages),
             AppEvent::PageLoaded(i, image) => self.page_loaded(i, image),
+            AppEvent::TextLoaded(n, text) => return self.text_loaded(n, text),
             AppEvent::PageBroken(ch, i, error) => self.page_broken(ch, i, error),
             AppEvent::Downloaded(n, Ok(path)) => {
                 self.downloaded.insert(n);
                 if self.downloading.remove(&n) == Some(false) {
-                    self.status = Some(format!("Ch {n} → {}", path.display()));
+                    self.status = Some(format!("{n:#} → {}", path.display()));
                 }
                 return self.open_when_ready();
             }
             AppEvent::Downloaded(n, Err(e)) => {
                 self.downloading.remove(&n);
                 self.read_once_open.remove(&n);
-                self.status = Some(format!("couldn't download Ch {n}: {e:#}"));
+                self.status = Some(format!("couldn't download {n:#}: {e:#}"));
                 if self
                     .open_after
                     .as_ref()
@@ -354,7 +369,7 @@ impl App {
                 return self.open_when_ready();
             }
             AppEvent::Opened(n, Ok(())) => {
-                self.status = Some(format!("opened Ch {n}"));
+                self.status = Some(format!("opened {n:#}"));
                 if self.read_once_open.remove(&n) {
                     self.touch(n).read = true;
                     return vec![Effect::SetRead(n, true)];
@@ -362,7 +377,7 @@ impl App {
             }
             AppEvent::Opened(n, Err(e)) => {
                 self.read_once_open.remove(&n);
-                self.status = Some(format!("couldn't open Ch {n}: {e:#}"));
+                self.status = Some(format!("couldn't open {n:#}: {e:#}"));
             }
             AppEvent::ViewerProgress { progress, reading } => {
                 return self.viewer_progress(progress, reading);
@@ -479,7 +494,7 @@ impl App {
         let source = source.clone();
         let numbers: Vec<String> = fetch.iter().map(|c| c.number.to_string()).collect();
         self.status = Some(format!(
-            "reading Ch {current} · downloading Ch {}…",
+            "reading {current:#} · downloading Ch {}…",
             numbers.join(", ")
         ));
         fetch
@@ -507,18 +522,34 @@ impl App {
         self.progress.get(&n).is_some_and(|p| p.read)
     }
 
+    fn kind(&self) -> Kind {
+        self.chosen.as_ref().map_or(Kind::Manga, |(g, _)| g.kind)
+    }
+
+    /// Whether chapters open in the viewer. One for comics can't show a novel.
+    fn reads_in_viewer(&self) -> bool {
+        self.reader_mode == ReaderMode::Viewer && (self.viewer_is_gui || self.kind() == Kind::Manga)
+    }
+
     /// The chapter after the one being read, on any source: from the session's source
     /// when it has it, else from the first other source that does.
     pub fn next_chapter(&self) -> Option<&ChapterRef> {
-        let (group, source) = self.chosen.as_ref()?;
+        let (group, _) = self.chosen.as_ref()?;
         let current = self.reader.as_ref()?.ch.number;
-        let next = group
-            .sources
-            .iter()
-            .flat_map(|s| &s.chapters)
-            .map(|c| c.number)
-            .filter(|&n| n > current)
-            .min()?;
+        let numbers = all_chapters(group);
+        self.on_a_source(numbers.into_iter().find(|&n| n > current)?)
+    }
+
+    fn previous_chapter(&self) -> Option<&ChapterRef> {
+        let (group, _) = self.chosen.as_ref()?;
+        let current = self.reader.as_ref()?.ch.number;
+        let numbers = all_chapters(group);
+        self.on_a_source(numbers.into_iter().rev().find(|&n| n < current)?)
+    }
+
+    /// Chapter `next` on the session's source, or else on the first one that has it.
+    fn on_a_source(&self, next: ChapterNo) -> Option<&ChapterRef> {
+        let (group, source) = self.chosen.as_ref()?;
         let here = group
             .source(source)
             .is_some_and(|s| s.chapters.iter().any(|c| c.number == next));
@@ -785,7 +816,7 @@ impl App {
             KeyCode::Char('m') => return self.toggle_read(),
             KeyCode::Char('d') => return self.download(false),
             KeyCode::Char('o') => return self.download(true),
-            KeyCode::Enter if self.reader_mode == ReaderMode::Viewer => {
+            KeyCode::Enter if self.reads_in_viewer() => {
                 return self.open_in_viewer();
             }
             KeyCode::Enter => {
@@ -816,7 +847,7 @@ impl App {
                 self.switch_to = Some(ch);
                 self.screen = Screen::SwitchSource;
             }
-            None => self.status = Some(format!("there's no Ch {n}")),
+            None => self.status = Some(format!("there's no {n:#}")),
         }
         Vec::new()
     }
@@ -828,7 +859,11 @@ impl App {
         self.screen = Screen::Reader;
         self.status = None;
         self.switch_to = None;
-        let effect = Effect::ListPages(ch.source.clone(), ch.clone());
+        let novel = self.kind() == Kind::Novel;
+        let effect = match novel {
+            true => Effect::GetText(ch.source.clone(), ch.clone()),
+            false => Effect::ListPages(ch.source.clone(), ch.clone()),
+        };
         self.reader = Some(Reader {
             ch,
             pages: None,
@@ -838,6 +873,7 @@ impl App {
             max_scroll: 0,
             view_rows: 0,
             relisting: false,
+            text: novel.then(TextView::default),
         });
         vec![effect]
     }
@@ -869,11 +905,39 @@ impl App {
         self.fetch_ahead()
     }
 
+    fn text_loaded(&mut self, n: ChapterNo, text: anyhow::Result<ChapterText>) -> Vec<Effect> {
+        let Some(reader) = self.reader.as_mut().filter(|r| r.ch.number == n) else {
+            return Vec::new();
+        };
+        let Some(view) = reader.text.as_mut().filter(|v| v.text.is_none()) else {
+            return Vec::new();
+        };
+        let text = match text {
+            Ok(text) if text.blocks.is_empty() => Err("it has no text".into()),
+            Ok(text) => Ok(text),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let count = text.as_ref().map_or(0, |t| t.blocks.len());
+        reader.page = resume_paragraph(self.progress.get(&n), count);
+        view.show(text, reader.page);
+        self.fetch_ahead()
+    }
+
     /// Fetches the current page and the next few that aren't loaded or loading.
     fn fetch_ahead(&mut self) -> Vec<Effect> {
         let Some(reader) = &mut self.reader else {
             return Vec::new();
         };
+        if let Some(view) = &reader.text {
+            let mut effects = Vec::new();
+            for (i, page) in view.images_ahead().take(PREFETCH) {
+                if let Entry::Vacant(slot) = reader.images.entry(i) {
+                    slot.insert(PageImage::Loading);
+                    effects.push(Effect::FetchPage(reader.ch.source.clone(), i, page.clone()));
+                }
+            }
+            return effects;
+        }
         let Some(Ok(pages)) = &reader.pages else {
             return Vec::new();
         };
@@ -903,7 +967,12 @@ impl App {
             return;
         }
         *slot = match image {
-            Ok(image) => PageImage::Ready(image),
+            Ok(image) => {
+                if let Some(view) = &mut reader.text {
+                    view.image_size(i, (image.width, image.height));
+                }
+                PageImage::Ready(image)
+            }
             Err(e) => PageImage::Failed(format!("{e:#}")),
         };
         // Drop the pages farthest from the current one.
@@ -935,6 +1004,9 @@ impl App {
         let Some(reader) = &mut self.reader else {
             return Vec::new();
         };
+        if reader.text.is_some() {
+            return self.text_key(key);
+        }
         match key.code {
             // Forward and back scroll through a page taller than the screen before
             // turning it, so a long strip is read in full.
@@ -983,6 +1055,121 @@ impl App {
         Vec::new()
     }
 
+    fn text_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let last = self.chapters().len().saturating_sub(1);
+        let row = self.cursor;
+        let Some(view) = self.reader.as_mut().and_then(|r| r.text.as_mut()) else {
+            return Vec::new();
+        };
+        if let Some(at) = view.contents {
+            view.contents = match key.code {
+                KeyCode::Up => Some(at.saturating_sub(1)),
+                KeyCode::Down => Some((at + 1).min(last)),
+                KeyCode::PageUp => Some(at.saturating_sub(PAGE_STEP)),
+                KeyCode::PageDown => Some((at + PAGE_STEP).min(last)),
+                KeyCode::Home => Some(0),
+                KeyCode::End => Some(last),
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('t' | 'q') => None,
+                _ => Some(at),
+            };
+            let picked = self.chapters().get(at).cloned();
+            return match picked.filter(|_| key.code == KeyCode::Enter) {
+                Some(ch) => self.open_chapter(ch),
+                None => Vec::new(),
+            };
+        }
+        if let Some(find) = view.find.as_mut().filter(|f| f.typing) {
+            let mut query = std::mem::take(&mut find.query);
+            match key.code {
+                KeyCode::Esc => view.find = None,
+                KeyCode::Enter if query.trim().is_empty() => view.find = None,
+                KeyCode::Enter => {
+                    find.query = query;
+                    find.typing = false;
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    view.search(query);
+                }
+                KeyCode::Char(c) => {
+                    query.push(c);
+                    view.search(query);
+                }
+                _ => find.query = query,
+            }
+            return self.text_moved();
+        }
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => view.scroll(1),
+            KeyCode::Up | KeyCode::Char('k') => view.scroll(-1),
+            KeyCode::Char(' ') | KeyCode::PageDown if view.at_end() => return self.finish(),
+            KeyCode::Char(' ') | KeyCode::PageDown => view.page_down(),
+            KeyCode::PageUp | KeyCode::Char('b') => view.page_up(),
+            KeyCode::Home => view.go_to_start(),
+            KeyCode::End => view.go_to_end(),
+            KeyCode::Char('/') => view.search(String::new()),
+            KeyCode::Char('n') => view.next_hit(true),
+            KeyCode::Char('N') => view.next_hit(false),
+            KeyCode::Char('t') => view.contents = Some(row),
+            KeyCode::Char('+' | '=') => {
+                let wider = self.text_width.saturating_add(TEXT_WIDTH_STEP);
+                self.text_width = wider.min(MAX_TEXT_WIDTH);
+            }
+            KeyCode::Char('-') => {
+                let narrower = self.text_width.saturating_sub(TEXT_WIDTH_STEP);
+                self.text_width = narrower.max(MIN_TEXT_WIDTH);
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                let mut effects = match view.at_end() {
+                    true => self.finish(),
+                    false => Vec::new(),
+                };
+                match self.next_chapter().map(|c| c.number) {
+                    Some(n) => effects.extend(self.read_number(n)),
+                    None if effects.is_empty() => self.status = Some("no next chapter yet".into()),
+                    None => {}
+                }
+                return effects;
+            }
+            KeyCode::Left | KeyCode::Char('h') => match self.previous_chapter().map(|c| c.number) {
+                Some(n) => return self.read_number(n),
+                None => self.status = Some("this is the first chapter".into()),
+            },
+            KeyCode::Char('r') => return self.retry(),
+            KeyCode::Char('o') => return self.download(true),
+            KeyCode::Esc if view.find.is_some() => view.find = None,
+            KeyCode::Char('q') | KeyCode::Esc => self.back_to_list(),
+            _ => {}
+        }
+        self.text_moved()
+    }
+
+    /// Saves the paragraph at the top of the screen when it's another one than before.
+    fn text_moved(&mut self) -> Vec<Effect> {
+        let Some(reader) = &mut self.reader else {
+            return Vec::new();
+        };
+        let Some(view) = &reader.text else {
+            return Vec::new();
+        };
+        let (page, count) = view.position();
+        if count == 0 || page == reader.page {
+            return Vec::new();
+        }
+        reader.page = page;
+        self.save_page(page, count)
+    }
+
+    /// Marks the chapter read and offers the next one.
+    fn finish(&mut self) -> Vec<Effect> {
+        let Some(n) = self.reader.as_ref().map(|r| r.ch.number) else {
+            return Vec::new();
+        };
+        self.touch(n).read = true;
+        self.screen = Screen::EndOfChapter;
+        vec![Effect::SetRead(n, true)]
+    }
+
     fn next_page(&mut self) -> Vec<Effect> {
         let Some(reader) = &self.reader else {
             return Vec::new();
@@ -993,10 +1180,7 @@ impl App {
         if reader.page + 1 < pages.len() {
             return self.go_to(reader.page + 1);
         }
-        let n = reader.ch.number;
-        self.touch(n).read = true;
-        self.screen = Screen::EndOfChapter;
-        vec![Effect::SetRead(n, true)]
+        self.finish()
     }
 
     fn go_to(&mut self, page: usize) -> Vec<Effect> {
@@ -1009,8 +1193,16 @@ impl App {
         reader.page = page;
         reader.scroll = 0;
         reader.max_scroll = 0;
+        let count = pages.len();
+        self.save_page(page, count)
+    }
+
+    fn save_page(&mut self, page: usize, count: usize) -> Vec<Effect> {
+        let Some(reader) = &self.reader else {
+            return Vec::new();
+        };
         let (ch, source) = (reader.ch.number, reader.ch.source.clone());
-        let (page, page_count) = (page as u32, pages.len() as u32);
+        let (page, page_count) = (page as u32, count as u32);
         let p = self.touch(ch);
         p.last_page = Some(page);
         p.page_count = Some(page_count);
@@ -1029,6 +1221,16 @@ impl App {
         let Some(reader) = &mut self.reader else {
             return Vec::new();
         };
+        if let Some(view) = &mut reader.text {
+            let failed = |image: &PageImage| matches!(image, PageImage::Failed(_));
+            if matches!(view.text, Some(Err(_))) {
+                view.text = None;
+                let ch = reader.ch.clone();
+                return vec![Effect::GetText(ch.source.clone(), ch)];
+            }
+            reader.images.retain(|_, image| !failed(image));
+            return self.fetch_ahead();
+        }
         match &reader.pages {
             Some(Err(_)) => {
                 reader.pages = None;
@@ -1146,25 +1348,26 @@ impl App {
         // hon-gui reads it from the source, and saves its own progress.
         if then_open && self.viewer_is_gui {
             let n = ch.number;
-            self.status = Some(format!("opening Ch {n} in hon-gui…"));
+            self.status = Some(format!("opening {n:#} in hon-gui…"));
             return vec![Effect::OpenInGui(n)];
         }
         let (ch, source, n) = (ch.clone(), source.clone(), ch.number);
         let downloaded = self.downloaded.contains(&n);
         if self.downloading.contains_key(&n) {
-            self.status = Some(format!("Ch {n} is already on its way"));
+            self.status = Some(format!("{n:#} is already on its way"));
             return Vec::new();
         }
         if downloaded && !then_open {
-            self.status = Some(format!("Ch {n} is already downloaded"));
+            self.status = Some(format!("{n:#} is already downloaded"));
             return Vec::new();
         }
+        let follows = self.viewer_reports_progress && self.kind() == Kind::Manga;
         // OpenComic only goes on to a chapter that was on disk when this one opened, so
         // the next one downloads first and this one opens once it's there.
         let next = self.chapters().get(self.cursor + 1).cloned();
-        if let Some(next) = next.filter(|c| {
-            then_open && self.viewer_reports_progress && !self.downloaded.contains(&c.number)
-        }) {
+        if let Some(next) =
+            next.filter(|c| then_open && follows && !self.downloaded.contains(&c.number))
+        {
             let mut effects = Vec::new();
             if !downloaded {
                 self.downloading.insert(n, false);
@@ -1183,18 +1386,18 @@ impl App {
                 });
             }
             self.status = Some(if downloaded {
-                format!("downloading Ch {} before opening Ch {n}…", next.number)
+                format!("downloading {:#} before opening {n:#}…", next.number)
             } else {
-                format!("downloading Ch {n}…")
+                format!("downloading {n:#}…")
             });
             self.open_after = Some((ch, next.number));
             return effects;
         }
         self.downloading.insert(n, then_open);
         self.status = Some(if downloaded {
-            format!("opening Ch {n}…")
+            format!("opening {n:#}…")
         } else {
-            format!("downloading Ch {n}…")
+            format!("downloading {n:#}…")
         });
         vec![Effect::Download {
             source,
@@ -1216,7 +1419,7 @@ impl App {
             return Vec::new();
         };
         self.downloading.insert(ch.number, true);
-        self.status = Some(format!("opening Ch {}…", ch.number));
+        self.status = Some(format!("opening {:#}…", ch.number));
         vec![Effect::Download {
             source: source.clone(),
             ch,
@@ -1295,11 +1498,32 @@ pub(crate) mod test_data {
 
     fn group(title: &str, sources: Vec<SourceSummary>) -> TitleGroup {
         TitleGroup {
+            kind: Kind::Manga,
             keys: vec![hon_core::model::normalize_title(title)],
             title: title.to_string(),
             sources,
             unavailable: Vec::new(),
         }
+    }
+
+    /// "Alice" as a novel with 3 chapters, open at the second, which says `html`.
+    pub fn novel(html: &str, progress: HashMap<ChapterNo, Progress>) -> (App, Vec<Effect>) {
+        let mut found = group("Alice", vec![summary(&alpha(), "Alice", 1..=3, None)]);
+        found.kind = Kind::Novel;
+        for ch in &mut found.sources[0].chapters {
+            ch.title = Some(format!("Part {}", ch.number));
+        }
+        let start = Start::Read {
+            group: found,
+            source: alpha(),
+            chapter: Some(n(2)),
+        };
+        let (mut app, _) = App::new(start, ReaderMode::Terminal);
+        let mut effects = app.update(AppEvent::Progress(progress));
+        let text = ChapterText::from_html(html);
+        effects.extend(app.update(AppEvent::TextLoaded(n(2), text)));
+        app.text_width = 40;
+        (app, effects)
     }
 
     /// The search results from the approved mockup (screen 1).
@@ -2457,6 +2681,7 @@ mod tests {
             format: Some("MANGA".into()),
             year: Some(2018),
             chapters: Some(201),
+            volumes: None,
             cover: None,
         }
     }

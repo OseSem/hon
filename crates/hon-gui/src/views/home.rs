@@ -3,11 +3,12 @@
 
 use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, px, relative};
 use hon_core::db::LibraryEntry;
+use hon_core::model::Kind;
 
 use super::common::{
     Rows, backdrop, card, card_height, column, content_width, cover, cover_color, cover_grid,
     entry_card, entry_progress, entry_status, fluid_grid, ghost_button, heading, library_button,
-    meter, padded, relative as ago, row, source_name,
+    meter, padded, place_in, place_mid, relative as ago, row, source_name,
 };
 use super::{CARD_W, COVER_RATIO, discover};
 use crate::theme::{self, colors, icon};
@@ -38,7 +39,10 @@ pub fn home(app: &App) -> AnyElement {
         );
     }
     if !app.trending.is_empty() {
-        body = body.child(trending_row(app));
+        body = body.child(trending_row(app, Kind::Manga));
+    }
+    if !app.trending_novels.is_empty() && app.reads_novels() {
+        body = body.child(trending_row(app, Kind::Novel));
     }
     // `app.library` is everything read, in the library or not: History's list.
     let mut header = heading(None, "Recently read");
@@ -71,12 +75,11 @@ pub fn home(app: &App) -> AnyElement {
 
 fn hero(app: &App, e: &LibraryEntry) -> AnyElement {
     let c = colors();
-    let title = &e.series.title;
-    let color = theme::vivid(cover_color(app, title));
-    let where_ = match (e.progress.read, e.progress.last_page, e.progress.page_count) {
-        (true, ..) => format!("You finished chapter {}", e.chapter),
-        (false, Some(p), Some(n)) => format!("Chapter {}, page {} of {n}", e.chapter, p + 1),
-        _ => format!("Chapter {}", e.chapter),
+    let (kind, title) = (e.series.kind(), &e.series.title);
+    let color = theme::vivid(cover_color(app, kind, title));
+    let where_ = match e.progress.read {
+        true => format!("You finished {}", place_mid(e.chapter)),
+        false => place_in(kind, e.chapter, &e.progress),
     };
     let mut when = format!("Last read {}", ago(e.progress.updated_at));
     if let Some(source) = &e.progress.source {
@@ -133,21 +136,21 @@ fn hero(app: &App, e: &LibraryEntry) -> AnyElement {
             .gap(px(32.))
             .child(
                 theme::shadow(10.).on(div()).flex_none().child(
-                    cover(app, title, 56., 10.)
+                    cover(app, kind, title, 56., 10.)
                         .w(px(168.))
                         .h(px(168. * COVER_RATIO)),
                 ),
             )
             .child(column(22.).flex_1().min_w_0().child(info).child(actions)),
     );
-    backdrop(app, title, content).into_any_element()
+    backdrop(app, kind, title, content).into_any_element()
 }
 
 /// A wide card for a series in progress: cover, where reading is, and a meter.
 fn tile(app: &App, e: &LibraryEntry) -> AnyElement {
     let c = colors();
-    let title = &e.series.title;
-    let color = theme::vivid(cover_color(app, title));
+    let (kind, title) = (e.series.kind(), &e.series.title);
+    let color = theme::vivid(cover_color(app, kind, title));
     let mut words = column(3.)
         .flex_1()
         .min_w_0()
@@ -183,7 +186,7 @@ fn tile(app: &App, e: &LibraryEntry) -> AnyElement {
     .gap(px(14.))
     .overflow_hidden()
     .child(
-        cover(app, title, 20., 6.)
+        cover(app, kind, title, 20., 6.)
             .w(px(56.))
             .h(px(56. * COVER_RATIO)),
     )
@@ -192,33 +195,35 @@ fn tile(app: &App, e: &LibraryEntry) -> AnyElement {
     .into_any_element()
 }
 
-fn trending_row(app: &App) -> AnyElement {
-    let cards = app.trending.iter().take(16).enumerate().map(|(i, t)| {
+fn trending_row(app: &App, kind: Kind) -> AnyElement {
+    let (id, label, trends) = match kind {
+        Kind::Manga => ("trend", "Trending now", &app.trending),
+        Kind::Novel => ("trend-novel", "Trending novels", &app.trending_novels),
+    };
+    let cards = trends.iter().take(16).enumerate().map(|(i, t)| {
         div()
             .w(px(CARD_W + 16.))
             .h(px(card_height()))
             .flex_none()
             .child(card(
                 app,
-                ("trend", i),
-                &t.title,
-                trend_note(app, &t.title),
+                (id, i),
+                (kind, &t.title),
+                trend_note(app, kind, &t.title),
                 None,
                 Message::SearchFor(t.title.clone()),
                 None,
             ))
     });
     column(12.)
-        .child(
-            heading(Some(icon::FLAME), "Trending now").child(ghost_button(
-                "trending-all",
-                "Show all",
-                send(Message::Nav(Screen::Discover)),
-            )),
-        )
+        .child(heading(Some(icon::FLAME), label).child(ghost_button(
+            SharedString::from(format!("{id}-all")),
+            "Show all",
+            send(Message::Nav(Screen::Discover)),
+        )))
         .child(
             ui::scrollable(
-                "page:home:trending",
+                SharedString::from(format!("page:home:{id}")),
                 div()
                     .flex()
                     .flex_row()
@@ -234,8 +239,8 @@ fn trending_row(app: &App) -> AnyElement {
 }
 
 /// A trending title's genres, as the line under its name.
-pub fn trend_note(app: &App, title: &str) -> String {
-    app.cover(title)
+pub fn trend_note(app: &App, kind: Kind, title: &str) -> String {
+    app.cover(kind, title)
         .map(|c| {
             c.info
                 .genres

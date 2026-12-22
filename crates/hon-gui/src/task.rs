@@ -131,6 +131,14 @@ impl<M: Send + 'static> Task<M> {
         }
     }
 
+    /// Work already turned into a stream, to run again.
+    #[cfg(test)]
+    pub fn stream(stream: BoxStream<'static, Step<M>>) -> Task<M> {
+        Task {
+            jobs: vec![Job::Later(stream)],
+        }
+    }
+
     pub fn batch(tasks: impl IntoIterator<Item = Task<M>>) -> Task<M> {
         Task {
             jobs: tasks.into_iter().flat_map(|t| t.jobs).collect(),
@@ -270,10 +278,6 @@ pub mod window {
     }
 
     /// Runs `f` on the window, on the main thread.
-    #[cfg_attr(
-        not(target_os = "macos"),
-        allow(dead_code, reason = "only macOS's glass runs code on the window")
-    )]
     pub fn run<M: Send + 'static>(
         f: impl FnOnce(&mut gpui::Window, &mut gpui::App) + Send + 'static,
     ) -> Task<M> {

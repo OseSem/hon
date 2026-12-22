@@ -226,18 +226,21 @@ fn matching(
     Ok(found)
 }
 
+/// Why [`parse`] gave up.
+#[derive(Debug)]
+pub(crate) enum Refused {
+    TooDeep,
+    Stopped,
+}
+
 /// Parses `text` a piece at a time, refusing it once it nests deeper than [`MAX_DEPTH`].
-fn parse(text: &str, stop: &AtomicBool) -> mlua::Result<Html> {
-    let too_deep = || {
-        mlua::Error::runtime(format!(
-            "html.parse: the document nests elements more than {MAX_DEPTH} deep"
-        ))
-    };
+pub(crate) fn parse(text: &str, stop: &AtomicBool) -> Result<Html, Refused> {
+    let go_on = || stopped(stop).map_err(|_| Refused::Stopped);
     let mut parser =
         html5ever::parse_document(HtmlTreeSink::new(Html::new_document()), Default::default());
     let mut rest = text;
     while !rest.is_empty() {
-        stopped(stop)?;
+        go_on()?;
         let mut cut = rest.len().min(PARSE_PIECE);
         while !rest.is_char_boundary(cut) {
             cut += 1;
@@ -250,14 +253,14 @@ fn parse(text: &str, stop: &AtomicBool) -> mlua::Result<Html> {
         if let Some(newest) = html.tree.nodes().next_back()
             && depth(newest) > MAX_DEPTH
         {
-            return Err(too_deep());
+            return Err(Refused::TooDeep);
         }
     }
-    stopped(stop)?;
+    go_on()?;
     let html = parser.finish();
     // Nodes can move as the parser fixes up misnested tags, so check them all.
     if max_depth(&html) > MAX_DEPTH {
-        return Err(too_deep());
+        return Err(Refused::TooDeep);
     }
     Ok(html)
 }
@@ -303,7 +306,12 @@ pub(crate) fn install(lua: &Lua, jobs: HostJobs) -> mlua::Result<()> {
                     // Charged as decoded: each invalid byte becomes a 3-byte U+FFFD the tree
                     // keeps.
                     let decoded = String::from_utf8_lossy(&input);
-                    let html = parse(&decoded, stop)?;
+                    let html = parse(&decoded, stop).map_err(|e| match e {
+                        Refused::TooDeep => mlua::Error::runtime(format!(
+                            "html.parse: the document nests elements more than {MAX_DEPTH} deep"
+                        )),
+                        Refused::Stopped => mlua::Error::runtime("html.parse: stopped"),
+                    })?;
                     let charged = Held {
                         nodes: html.tree.values().count(),
                         bytes: decoded.len(),

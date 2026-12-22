@@ -12,6 +12,7 @@ use mlua::chunk::ChunkMode;
 use mlua::{FromLuaMulti, IntoLuaMulti, Lua, RegistryKey, Table, Value, VmState};
 use sha2::{Digest, Sha256};
 
+use crate::model::Kind;
 use crate::plugins::host::http::{self, Http};
 use crate::plugins::host::text::PluginId;
 use crate::plugins::host::{HostJobs, LogSink};
@@ -20,7 +21,10 @@ use crate::plugins::index::valid_lib_name;
 
 /// The plugin interface version this hon implements. A plugin declaring a higher `api` needs a
 /// newer hon.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
+/// The first `api` whose plugins may have a `kind`. In older ones the name means nothing to
+/// hon.
+pub const NOVEL_API: u32 = 2;
 
 const DEFAULT_REQUESTS_PER_SECOND: f64 = 4.0;
 const REQUESTS_PER_SECOND_RANGE: std::ops::RangeInclusive<f64> = 0.1..=50.0;
@@ -38,6 +42,7 @@ pub struct Manifest {
     /// Sent on every request the plugin makes, sorted by name.
     pub headers: Vec<(String, String)>,
     pub has_fetch_page: bool,
+    pub kind: Kind,
 }
 
 /// Where `require("name")` finds `<name>.lua`.
@@ -403,7 +408,18 @@ fn read_manifest(plugin: &Table) -> anyhow::Result<Manifest> {
     if api > API_VERSION {
         bail!("needs a newer hon (plugin api {api}, this hon supports {API_VERSION})");
     }
-    for func in ["search", "chapters", "pages"] {
+    let kind = match field(plugin, "kind")? {
+        Some(v) if api >= NOVEL_API => v
+            .as_string()
+            .and_then(|s| Kind::parse(&s.to_string_lossy()))
+            .context("plugin field `kind` must be \"manga\" or \"novel\"")?,
+        _ => Kind::Manga,
+    };
+    let read = match kind {
+        Kind::Manga => "pages",
+        Kind::Novel => "text",
+    };
+    for func in ["search", "chapters", read] {
         match field(plugin, func)? {
             Some(Value::Function(_)) => {}
             Some(_) => bail!("plugin field `{func}` must be a function"),
@@ -437,6 +453,7 @@ fn read_manifest(plugin: &Table) -> anyhow::Result<Manifest> {
         requests_per_second,
         headers: headers(plugin)?,
         has_fetch_page,
+        kind,
     })
 }
 
@@ -620,6 +637,29 @@ mod tests {
         }"#;
         let err = load_err(code);
         assert!(err.contains("t.lua: plugin is missing `pages`"), "{err}");
+    }
+
+    #[test]
+    fn novel_plugins_have_text_instead_of_pages() {
+        let novel = |api: u32, kind: &str, func: &str| {
+            format!(
+                r#"return {{
+                    id = "t", name = "T", lang = "en", api = {api}, kind = {kind},
+                    search = function() end, chapters = function() end, {func} = function() end,
+                }}"#
+            )
+        };
+        let kind = |code: &str| load(code).manifest.kind;
+        assert_eq!(kind(&novel(2, "\"novel\"", "text")), Kind::Novel);
+        assert_eq!(kind(&novel(2, "\"manga\"", "pages")), Kind::Manga);
+        assert_eq!(kind(&novel(2, "nil", "pages")), Kind::Manga);
+        assert_eq!(kind(&novel(1, "\"novel\"", "pages")), Kind::Manga);
+        let err = load_err(&novel(2, "\"novel\"", "pages"));
+        assert!(err.contains("plugin is missing `text`"), "{err}");
+        for bad in ["\"comic\"", "7"] {
+            let err = load_err(&novel(2, bad, "pages"));
+            assert!(err.contains("plugin field `kind` must be"), "{err}");
+        }
     }
 
     #[test]

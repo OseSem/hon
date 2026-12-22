@@ -1,6 +1,10 @@
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::model::{ChapterRef, MangaRef, PageRef, SourceId};
+use anyhow::bail;
+
+use crate::model::{ChapterRef, Kind, MangaRef, PageRef, SourceId};
+use crate::text::ChapterText;
 
 pub const USER_AGENT: &str = concat!("hon/", env!("CARGO_PKG_VERSION"));
 /// For sites that turn away clients that don't look like a browser.
@@ -18,7 +22,22 @@ pub trait Source: Send + Sync {
     /// Hosted English chapters only, sorted ascending, one entry per ChapterNo.
     async fn chapters(&self, manga: &MangaRef) -> anyhow::Result<Vec<ChapterRef>>;
     async fn pages(&self, chapter: &ChapterRef) -> anyhow::Result<Vec<PageRef>>;
+    /// The bytes of a page, or of an image in a novel's text.
     async fn fetch_page(&self, page: &PageRef) -> anyhow::Result<Vec<u8>>;
+
+    /// Whether its chapters are read with `pages` or, a novel's, with `text`.
+    fn kind(&self) -> Kind {
+        Kind::Manga
+    }
+
+    async fn text(&self, _chapter: &ChapterRef) -> anyhow::Result<ChapterText> {
+        bail!("{} has no novels", self.id().name())
+    }
+}
+
+/// The ones of `sources` that have `kind`.
+pub fn of_kind(sources: Vec<Arc<dyn Source>>, kind: Kind) -> Vec<Arc<dyn Source>> {
+    sources.into_iter().filter(|s| s.kind() == kind).collect()
 }
 
 pub fn http_client() -> reqwest::Client {

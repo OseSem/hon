@@ -94,7 +94,7 @@ fn hello() -> AnyElement {
                 .child(ui::text("hon", 96., theme::BLACK))
                 .child(
                     ui::text(
-                        "Manga and comics from your folders and your sources, read the way you \
+                        "Manga and light novels from your folders and your sources, read the way you \
                          like.",
                         18.,
                         theme::BODY,
@@ -326,7 +326,7 @@ fn library(app: &App) -> AnyElement {
         let found = app
             .shelf_local
             .iter()
-            .filter(|l| l.series.path.starts_with(dir))
+            .filter(|l| l.series.path().starts_with(dir))
             .count();
         let found = match found {
             0 => "Nothing found yet".to_string(),
@@ -377,8 +377,9 @@ fn library(app: &App) -> AnyElement {
     .child(ui::text("Change", 13., theme::SEMI));
     column(18.)
         .child(heading(
-            "Add your comics",
-            "Folders with your manga and comics. hon keeps an eye on them for new chapters.",
+            "Add your library",
+            "Folders with your manga, comics and light novels. hon keeps an eye on them for \
+             new chapters.",
         ))
         .child(rows)
         .child(div().flex().child(add))
@@ -453,8 +454,8 @@ fn sources(app: &App) -> AnyElement {
     column(18.)
         .child(heading(
             "Add a source repo",
-            "Sources search sites for manga. They come from repos other people keep up, and \
-             hon shows what they find.",
+            "Sources search sites for manga and light novels. They come from repos other \
+             people keep up, and hon shows what they find.",
         ))
         .child(form)
         .children(after)

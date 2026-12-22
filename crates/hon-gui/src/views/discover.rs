@@ -1,9 +1,10 @@
 //! Discover: what's trending, and the results of a search across the sources.
 
 use gpui::{AnyElement, ParentElement, Styled, div, px};
+use hon_core::model::Kind;
 use hon_core::search::TitleGroup;
 
-use super::common::{column, cover_grid, fill, row, scroll_page};
+use super::common::{column, cover_grid, fill, heading, place_mid, row, scroll_page};
 use super::home::trend_note;
 use super::library::{Art, cover_card};
 use crate::theme::{self, colors};
@@ -26,7 +27,7 @@ pub fn discover(app: &App) -> AnyElement {
                     .text_color(c.muted),
                 ),
         );
-        if app.trending.is_empty() {
+        if app.trending.is_empty() && app.trending_novels.is_empty() {
             let hint = if app.prefs.covers {
                 "Search for a title above to find it on your sources."
             } else {
@@ -37,26 +38,37 @@ pub fn discover(app: &App) -> AnyElement {
                 col.child(ui::text(hint, 14., theme::BODY).text_color(c.faint)),
             );
         }
-        let cards = app
-            .trending
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
+        let mut body = column(44.);
+        for (kind, id, label, trends) in [
+            (Kind::Manga, "trend", "Manga", &app.trending),
+            (
+                Kind::Novel,
+                "trend-novel",
+                "Light novels",
+                &app.trending_novels,
+            ),
+        ] {
+            if trends.is_empty() {
+                continue;
+            }
+            let cards = trends.iter().enumerate().map(|(i, t)| {
                 cover_card(
-                    ("trend", i),
-                    &t.title,
-                    &trend_note(app, &t.title),
+                    (id, i),
+                    (kind, &t.title),
+                    &trend_note(app, kind, &t.title),
                     None,
                     None,
-                    &Art::of(app, &t.title),
+                    &Art::of(app, kind, &t.title),
                     send(Message::SearchFor(t.title.clone())),
                 )
-            })
-            .collect();
-        return scroll_page(
-            "page:discover",
-            col.child(div().h(px(6.))).child(cover_grid(app, cards)),
-        );
+            });
+            body = body.child(
+                column(14.)
+                    .child(heading(None, label))
+                    .child(cover_grid(app, cards.collect())),
+            );
+        }
+        return scroll_page("page:discover", col.child(div().h(px(6.))).child(body));
     }
     let query = app.query.trim();
     let title = if app.searching {
@@ -118,16 +130,16 @@ pub fn discover(app: &App) -> AnyElement {
 fn result_card(app: &App, g: &TitleGroup, i: usize) -> AnyElement {
     let names: Vec<&str> = g.sources.iter().map(|s| s.manga.source.name()).collect();
     let chapters = match g.sources.first().and_then(|s| s.latest) {
-        Some(latest) => format!("Up to chapter {latest} on {}", names.join(", ")),
+        Some(latest) => format!("Up to {} on {}", place_mid(latest), names.join(", ")),
         None => format!("No chapters on {}", names.join(", ")),
     };
     cover_card(
         ("result", i),
-        &g.title,
+        (g.kind, &g.title),
         &chapters,
         None,
         None,
-        &Art::of(app, &g.title),
+        &Art::of(app, g.kind, &g.title),
         send(Message::OpenResult(i)),
     )
 }

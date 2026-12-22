@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH hon 1  "hon 0.2.2" 
 .SH NAME
-hon \- Read manga in your terminal
+hon \- Read manga and light novels in your terminal
 .SH SYNOPSIS
 \fBhon\fR [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIcommand\fR]
 .SH DESCRIPTION
-Read manga in your terminal
+Read manga and light novels in your terminal
 .SH OPTIONS
 .TP
 \fB\-h\fR, \fB\-\-help\fR
@@ -23,12 +23,15 @@ Search every source and print grouped results
 <\fIQUERY\fR>
 Title or part of one
 .SS "hon download"
-\fBhon download\fR [\fB\-\-source\fR] [\fB\-\-format\fR] <\fITITLE\fR> <\fICHAPTERS\fR> 
+\fBhon download\fR [\fB\-\-source\fR] [\fB\-\-novel\fR] [\fB\-\-format\fR] <\fITITLE\fR> <\fICHAPTERS\fR> 
 .PP
 Download chapters, e.g. `hon download "solo leveling" 1\-10`
 .TP
 \fB\-\-source\fR \fI<SOURCE>\fR
 Source to download from (default: the one with the newest chapter)
+.TP
+\fB\-\-novel\fR
+Only look for novels, for one with the same title as a manga
 .TP
 \fB\-\-format\fR \fI<FORMAT>\fR
 File format (default: `format` from the config file, else pdf)
@@ -49,20 +52,39 @@ images
 Title; must match one series exactly, or be the only search result
 .TP
 <\fICHAPTERS\fR>
-Chapters: `112`, `1\-10`, `1\-10,15,20.5` or `45\-` (to the latest)
+Chapters: `112`, `1\-10`, `1\-10,15,20.5` or `45\-` (to the latest); in a novel with volumes also `3:7`, `v3` or `v1\-4`
+.SS "hon export"
+\fBhon export\fR [\fB\-\-source\fR] [\fB\-o\fR|\fB\-\-output\fR] <\fITITLE\fR> [\fICHAPTERS\fR] 
+.PP
+Join a novel\*(Aqs chapters into one EPUB, e.g. `hon export "overlord" v3`
+.TP
+\fB\-\-source\fR \fI<SOURCE>\fR
+Source for chapters that aren\*(Aqt on disk (default: the one with the newest chapter)
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<FILE>\fR
+The file to write (default: named after the book, in the current folder)
+.TP
+<\fITITLE\fR>
+Title; must match one series exactly, or be the only search result
+.TP
+[\fICHAPTERS\fR]
+Chapters: `1\-50`, `v3`, `v1\-4` or `3:1\-3:7` (default: all of them)
 .SS "hon read"
-\fBhon read\fR [\fB\-\-source\fR] <\fITITLE\fR> [\fICHAPTER\fR] 
+\fBhon read\fR [\fB\-\-source\fR] [\fB\-\-novel\fR] <\fITITLE\fR> [\fICHAPTER\fR] 
 .PP
 Open the reader at a chapter (default: where you left off)
 .TP
 \fB\-\-source\fR \fI<SOURCE>\fR
 Source to read from (default: the one with the newest chapter)
 .TP
+\fB\-\-novel\fR
+Only look for novels, for one with the same title as a manga
+.TP
 <\fITITLE\fR>
 Title; must match one series exactly, or be the only search result
 .TP
 [\fICHAPTER\fR]
-Chapter number, e.g. `112` or `10.5`
+Chapter number, e.g. `112` or `10.5`, or `3:7` for volume 3, chapter 7
 .SS "hon login"
 \fBhon login\fR <\fITRACKER\fR> 
 .PP
@@ -90,12 +112,15 @@ Log out of AniList
 anilist
 .RE
 .SS "hon track"
-\fBhon track\fR [\fB\-\-source\fR] <\fITITLE\fR> 
+\fBhon track\fR [\fB\-\-source\fR] [\fB\-\-novel\fR] <\fITITLE\fR> 
 .PP
 Pick which AniList entry a series is, change it, or stop tracking the series
 .TP
 \fB\-\-source\fR \fI<SOURCE>\fR
 Source to search on (default: all of them)
+.TP
+\fB\-\-novel\fR
+Only look for novels, for one with the same title as a manga
 .TP
 <\fITITLE\fR>
 Title; must match one series exactly, or be the only search result
@@ -160,7 +185,7 @@ Remove an installed source
 <\fIID\fR>
 The installed source\*(Aqs id
 .SS "hon source test"
-\fBhon source test\fR [\fB\-\-lib\-dir\fR] <\fB\-\-search\fR|\fB\-\-chapters\fR|\fB\-\-pages\fR> <\fIFILE.LUA\fR> 
+\fBhon source test\fR [\fB\-\-lib\-dir\fR] <\fB\-\-search\fR|\fB\-\-chapters\fR|\fB\-\-pages\fR|\fB\-\-text\fR> <\fIFILE.LUA\fR> 
 .PP
 Run one function of a plugin file without installing it
 .TP
@@ -175,6 +200,9 @@ Run `chapters` for this manga id
 .TP
 \fB\-\-pages\fR \fI<CHAPTER\-ID>\fR
 Run `pages` for this chapter id
+.TP
+\fB\-\-text\fR \fI<CHAPTER\-ID>\fR
+Run `text` for this chapter id and print the text as hon reads it
 .TP
 <\fIFILE.LUA\fR>
 The plugin file

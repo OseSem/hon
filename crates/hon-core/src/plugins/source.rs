@@ -2,6 +2,7 @@
 //! normalized, since plugin output is untrusted.
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -10,11 +11,12 @@ use mlua::{IntoLua, Lua, LuaString, Table, Value};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
-use crate::model::{ChapterNo, ChapterRef, MangaRef, PageRef, SourceId};
+use crate::model::{ChapterNo, ChapterRef, Kind, MangaRef, PageRef, SourceId};
 use crate::plugins::host::LogSink;
 use crate::plugins::host::http::{BODY_CAP, Http, RetryPolicy};
 use crate::plugins::runtime::{HostConfig, LibSource, Manifest, Runtime, display_text};
 use crate::sources::Source;
+use crate::text::ChapterText;
 
 /// Results beyond this are dropped.
 pub const MAX_SEARCH_RESULTS: usize = 2_000;
@@ -22,8 +24,10 @@ pub const MAX_SEARCH_RESULTS: usize = 2_000;
 pub const MAX_CHAPTERS: usize = 20_000;
 /// More pages than this is an error.
 pub const MAX_PAGES: usize = 2_000;
-/// The longest string a plugin may return, except `fetch_page` bytes.
+/// The longest string a plugin may return, except `fetch_page` bytes and `text`.
 pub const MAX_STRING: usize = 64 << 10;
+/// The longest HTML a novel plugin's `text` may return.
+pub const MAX_TEXT: usize = 2 << 20;
 /// Alternative titles beyond this are dropped.
 pub const MAX_ALT_TITLES: usize = 32;
 /// The most string bytes hon copies out of one call's result. Many table slots can share
@@ -372,17 +376,23 @@ impl PluginSource {
         })
     }
 
-    /// `None` when the chapter number doesn't parse.
-    fn chapter(&self, r: &Reader, i: usize, entry: Value) -> anyhow::Result<Option<ChapterRef>> {
+    /// `number` is `None` when it doesn't parse, or a novel's chapter has none.
+    fn chapter(&self, r: &Reader, i: usize, entry: Value) -> anyhow::Result<Listed> {
         let t = r.table(i, entry)?;
         let what = |key| format!("chapters result #{i}: `{key}`");
         let id = r.required(&what("id"), r.get(&t, "id")?, Text::Ident)?;
         let number = match r.get(&t, "number")? {
             Value::String(s) => r.number(&s)?,
             v @ (Value::Integer(_) | Value::Number(_)) => lua_number(&v),
+            Value::Nil if self.kind() == Kind::Novel => None,
             _ => {
                 return Err(r.err(format!("{} must be a string or a number", what("number"))));
             }
+        };
+        let volume = match r.get(&t, "volume")? {
+            _ if self.kind() == Kind::Manga => None,
+            Value::String(s) => r.number(&s)?,
+            v => lua_number(&v),
         };
         let title = match r.get(&t, "title")? {
             Value::Nil => None,
@@ -392,16 +402,25 @@ impl PluginSource {
             Value::Integer(secs) => jiff::Timestamp::from_second(secs).ok(),
             _ => None,
         };
-        let Some(number) = number.as_deref().and_then(ChapterNo::parse) else {
-            return Ok(None);
-        };
-        Ok(Some(ChapterRef {
-            source: self.id.clone(),
+        Ok(Listed {
             id,
-            number,
+            volume: volume.as_deref().and_then(ChapterNo::parse),
+            number: number.as_deref().and_then(ChapterNo::parse),
             title,
             published,
-        }))
+        })
+    }
+
+    fn chapter_table(&self, chapter: &ChapterRef) -> Arg {
+        let mut fields = vec![
+            ("id", Some(chapter.id.clone())),
+            ("number", Some(chapter.number.value().to_string())),
+            ("title", chapter.title.clone()),
+        ];
+        if let Some(volume) = chapter.number.volume() {
+            fields.push(("volume", Some(volume.to_string())));
+        }
+        Arg::Table(fields)
     }
 }
 
@@ -434,17 +453,33 @@ impl Source for PluginSource {
             ("title", Some(manga.title.clone())),
             ("url", Some(manga.url.clone())),
         ]);
-        let mut chapters = self
+        let mut listed = self
             .call("chapters", arg, |list| {
                 let r = self.reader("chapters");
                 let entries = r.entries(list, MAX_CHAPTERS, false)?;
-                let mut chapters = Vec::new();
-                for (i, entry) in entries.into_iter().enumerate() {
-                    chapters.extend(self.chapter(&r, i + 1, entry)?);
-                }
-                Ok(chapters)
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, entry)| self.chapter(&r, i + 1, entry))
+                    .collect::<anyhow::Result<Vec<_>>>()
             })
             .await?;
+        if self.kind() == Kind::Novel {
+            number_novel(&mut listed);
+        }
+        let mut chapters: Vec<ChapterRef> = listed
+            .into_iter()
+            .filter_map(|c| {
+                let number = c.number?;
+                Some(ChapterRef {
+                    source: self.id.clone(),
+                    id: c.id,
+                    number: c.volume.map_or(number, |v| number.in_volume(v)),
+                    title: c.title,
+                    published: c.published,
+                })
+            })
+            .collect();
         // A stable sort keeps the first of each number first, and dedup keeps the first.
         chapters.sort_by_key(|c| c.number);
         chapters.dedup_by_key(|c| c.number);
@@ -452,12 +487,10 @@ impl Source for PluginSource {
     }
 
     async fn pages(&self, chapter: &ChapterRef) -> anyhow::Result<Vec<PageRef>> {
-        let arg = Arg::Table(vec![
-            ("id", Some(chapter.id.clone())),
-            ("number", Some(chapter.number.to_string())),
-            ("title", chapter.title.clone()),
-        ]);
-        self.call("pages", arg, |list| {
+        if self.kind() == Kind::Novel {
+            bail!("{}: a novel has text, not pages", self.name());
+        }
+        self.call("pages", self.chapter_table(chapter), |list| {
             let r = self.reader("pages");
             let entries = r.entries(list, MAX_PAGES, false)?;
             entries
@@ -471,6 +504,40 @@ impl Source for PluginSource {
                 .collect()
         })
         .await
+    }
+
+    fn kind(&self) -> Kind {
+        self.manifest.kind
+    }
+
+    async fn text(&self, chapter: &ChapterRef) -> anyhow::Result<ChapterText> {
+        if self.kind() == Kind::Manga {
+            bail!("{}: this source has pages, not text", self.name());
+        }
+        let html = self
+            .call("text", self.chapter_table(chapter), |value| {
+                let r = self.reader("text");
+                let Value::String(html) = value else {
+                    return Err(r.err("`text` must return a string"));
+                };
+                let html = html.as_bytes();
+                if html.len() > MAX_TEXT {
+                    return Err(r.err(format!("`text` returned more than {} MiB", MAX_TEXT >> 20)));
+                }
+                match std::str::from_utf8(&html) {
+                    Ok(html) => Ok(html.to_string()),
+                    Err(_) => Err(r.err("`text` must return valid UTF-8")),
+                }
+            })
+            .await?;
+        let text = tokio::task::spawn_blocking(move || ChapterText::from_html(&html))
+            .await?
+            .map_err(|e| anyhow!("{}: {e}", self.name()))?;
+        // Not an empty chapter: more likely the site changed, or wants a login.
+        if text.blocks.is_empty() {
+            bail!("{}: the chapter has no text", self.name());
+        }
+        Ok(text)
     }
 
     /// The plugin's own `fetch_page` if it has one, else a GET with its headers. The GET
@@ -499,6 +566,72 @@ impl Source for PluginSource {
             Ok(bytes.to_vec())
         })
         .await
+    }
+}
+
+/// A chapter as the plugin listed it.
+struct Listed {
+    id: String,
+    volume: Option<ChapterNo>,
+    number: Option<ChapterNo>,
+    title: Option<String>,
+    published: Option<jiff::Timestamp>,
+}
+
+/// Numbers the chapters of a novel that came without one (prologues, side stories) by their
+/// place: 0.01 past the chapter before them in their volume, so they sort between that one and
+/// the next. When none has a number, they count up from 1.
+fn number_novel(listed: &mut [Listed]) {
+    let volume = |c: &Listed| c.volume.map(|v| v.value().to_bits());
+    let numbered = || listed.iter().filter_map(|c| Some((c.volume, c.number?)));
+    // Sites list the newest first as often as the oldest.
+    let place = |(v, n): (Option<ChapterNo>, ChapterNo)| v.map_or(n, |v| n.in_volume(v));
+    let volumes = || listed.iter().filter_map(|c| c.volume);
+    let newest_first = match (numbered().next(), numbered().next_back()) {
+        (Some(first), Some(last)) if place(first) != place(last) => place(first) > place(last),
+        _ => volumes().next() > volumes().next_back(),
+    };
+    let order: Vec<usize> = match newest_first {
+        true => (0..listed.len()).rev().collect(),
+        false => (0..listed.len()).collect(),
+    };
+
+    let has_numbers: HashSet<Option<u64>> = listed
+        .iter()
+        .filter(|c| c.number.is_some())
+        .map(volume)
+        .collect();
+    let mut used: HashSet<(Option<u64>, ChapterNo)> = listed
+        .iter()
+        .filter_map(|c| Some((volume(c), c.number?)))
+        .collect();
+    let mut last: HashMap<Option<u64>, ChapterNo> = HashMap::new();
+    for i in order {
+        let volume = volume(&listed[i]);
+        let number = listed[i].number.unwrap_or_else(|| {
+            // In hundredths, so adding up doesn't drift, and far from where a plugin's
+            // number could overflow it.
+            let step = if has_numbers.contains(&volume) {
+                1
+            } else {
+                100
+            };
+            let mut at = match last.get(&volume) {
+                Some(n) => (n.value() * 100.0).round().min(1e15) as u64 + step,
+                None if step == 1 => 0,
+                None => step,
+            };
+            loop {
+                let number = ChapterNo::parse(&(at as f64 / 100.0).to_string())
+                    .expect("hundredths are a chapter number");
+                if used.insert((volume, number)) {
+                    return number;
+                }
+                at += step;
+            }
+        });
+        last.insert(volume, number);
+        listed[i].number = Some(number);
     }
 }
 
@@ -619,6 +752,7 @@ impl Reader<'_> {
 pub struct BrokenSource {
     id: SourceId,
     reason: String,
+    kind: Kind,
 }
 
 impl BrokenSource {
@@ -626,7 +760,12 @@ impl BrokenSource {
         BrokenSource {
             id,
             reason: reason.into(),
+            kind: Kind::Manga,
         }
+    }
+
+    pub fn with_kind(self, kind: Kind) -> BrokenSource {
+        BrokenSource { kind, ..self }
     }
 }
 
@@ -649,6 +788,14 @@ impl Source for BrokenSource {
     }
 
     async fn fetch_page(&self, _: &PageRef) -> anyhow::Result<Vec<u8>> {
+        bail!("{}", self.reason)
+    }
+
+    fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    async fn text(&self, _: &ChapterRef) -> anyhow::Result<ChapterText> {
         bail!("{}", self.reason)
     }
 }
@@ -927,6 +1074,109 @@ mod tests {
         ch.title = None;
         let pages = source.pages(&ch).await.unwrap();
         assert_eq!(pages[0].url, "c|10.5|nil");
+    }
+
+    fn load_novel(chapters: &str, text: &str) -> PluginSource {
+        let code = format!(
+            r#"return {{
+                id = "t", name = "T", lang = "en", api = 2, kind = "novel",
+                search = function() return {{}} end,
+                chapters = function() return {{ {chapters} }} end,
+                text = function(chapter) {text} end,
+            }}"#
+        );
+        PluginSource::load(&code, "t.lua", no_libs(), fast_opts()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_novels_text_comes_back_as_blocks() {
+        let source = load_novel(
+            "",
+            r#"return "<h1>" .. chapter.id .. "|" .. chapter.number .. "|"
+                .. tostring(chapter.volume) .. "</h1><p>Hi</p>""#,
+        );
+        assert_eq!(source.kind(), Kind::Novel);
+        let mut ch = chapter(&source, "c");
+        let first = |t: ChapterText| t.blocks[0].text();
+        assert_eq!(first(source.text(&ch).await.unwrap()), "c|1|nil");
+        ch.number = ChapterNo::parse_key("3:7.5").unwrap();
+        assert_eq!(first(source.text(&ch).await.unwrap()), "c|7.5|3");
+        assert!(source.pages(&ch).await.is_err());
+
+        let manga = load("", DEFAULT_FUNCTIONS);
+        let err = manga.text(&chapter(&manga, "c")).await.unwrap_err();
+        assert_eq!(err.to_string(), "T: this source has pages, not text");
+    }
+
+    #[tokio::test]
+    async fn unusable_text_is_refused() {
+        for (text, wanted) in [
+            ("return nil", "T: `text` must return a string"),
+            (r#"return "\xff""#, "T: `text` must return valid UTF-8"),
+            (
+                r#"return string.rep("a", 2 * 1024 * 1024 + 1)"#,
+                "T: `text` returned more than 2 MiB",
+            ),
+            (r#"return "<p> </p>""#, "T: the chapter has no text"),
+            (r#"error("log in first", 0)"#, "T: log in first"),
+        ] {
+            let source = load_novel("", text);
+            let err = source.text(&chapter(&source, "c")).await.unwrap_err();
+            assert_eq!(err.to_string(), wanted);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_novels_chapters_are_numbered_by_their_place() {
+        let listed = async |chapters: &str| -> Vec<String> {
+            let source = load_novel(chapters, "");
+            let chapters = source.chapters(&manga(&source, "m")).await.unwrap();
+            chapters
+                .iter()
+                .map(|c| format!("{} {}", c.number, c.id))
+                .collect()
+        };
+        let oldest_first = r#"
+            { id = "pro" }, { id = "one", number = 1 }, { id = "side", number = "Extra" },
+            { id = "side2" }, { id = "two", number = "2" }, { id = "after" }"#;
+        let wanted = [
+            "0 pro",
+            "1 one",
+            "1.01 side",
+            "1.02 side2",
+            "2 two",
+            "2.01 after",
+        ];
+        assert_eq!(listed(oldest_first).await, wanted);
+        let newest_first = r#"
+            { id = "after" }, { id = "two", number = "2" }, { id = "side2" },
+            { id = "side", number = "Extra" }, { id = "one", number = 1 }, { id = "pro" }"#;
+        assert_eq!(listed(newest_first).await, wanted);
+
+        assert_eq!(
+            listed(
+                r#"{ id = "x", volume = "none yet", number = 5 },
+                { id = "2b", volume = 2, number = 1 }, { id = "2a", volume = 2 },
+                { id = "1b", volume = "1", number = 1 }, { id = "1a", volume = 1 }"#
+            )
+            .await,
+            ["1:0 1a", "1:1 1b", "2:0 2a", "2:1 2b", "5 x"]
+        );
+        assert_eq!(
+            listed(r#"{ id = "a" }, { id = "b" }, { id = "c" }"#).await,
+            ["1 a", "2 b", "3 c"]
+        );
+        assert_eq!(
+            listed(r#"{ id = "pro" }, { id = "zero", number = 0 }, { id = "x", number = 0.01 }"#)
+                .await,
+            ["0 zero", "0.01 x", "0.02 pro"],
+            "a number taken already isn't given twice"
+        );
+        let huge = format!(
+            r#"{{ id = "a", number = "{}" }}, {{ id = "b" }}"#,
+            "9".repeat(30)
+        );
+        assert_eq!(listed(&huge).await.len(), 2);
     }
 
     #[tokio::test]
@@ -1622,11 +1872,11 @@ mod tests {
 
     #[tokio::test]
     async fn newer_api_is_refused_before_other_manifest_errors() {
-        let code = r#"return { id = "t", api = 2 }"#;
+        let code = r#"return { id = "t", api = 3 }"#;
         let err = load_err(code);
         assert_eq!(
             err,
-            "t.lua: needs a newer hon (plugin api 2, this hon supports 1)"
+            "t.lua: needs a newer hon (plugin api 3, this hon supports 2)"
         );
     }
 

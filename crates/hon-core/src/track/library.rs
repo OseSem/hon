@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use super::{Listed, Status, local_number};
+use super::{Listed, Status, Unit, local_number};
 use crate::db::Db;
 use crate::model::normalize_title;
 
@@ -32,7 +32,7 @@ pub fn take_in_list(
                 if keys.is_empty() {
                     continue;
                 }
-                let series = db.series(&keys, &entry.title)?;
+                let series = db.series_of(entry.kind, &keys, &entry.title)?;
                 if db.link(series.id, tracker, account)?.is_none() {
                     db.set_link(
                         series.id,
@@ -52,14 +52,14 @@ pub fn take_in_list(
 }
 
 /// What to put on the list for each library series linked to an entry not in `on_list`:
-/// the entry, hon's number for it, and reading once something's read, else planning.
+/// the entry, hon's number for it and what that counts, and reading once something's read, else planning.
 pub fn missing_from_list(
     db: &Db,
     tracker: &str,
     account: &str,
     on_list: &HashSet<i64>,
-) -> anyhow::Result<Vec<(i64, u32, Status)>> {
-    let mut missing = Vec::new();
+) -> anyhow::Result<Vec<(i64, Unit, u32, Status)>> {
+    let mut missing: Vec<(i64, Unit, u32, Status)> = Vec::new();
     for series in db.library_series()? {
         let Some(id) = db
             .link(series.id, tracker, account)?
@@ -67,11 +67,12 @@ pub fn missing_from_list(
         else {
             continue;
         };
-        if on_list.contains(&id) || missing.iter().any(|&(m, _, _)| m == id) {
+        if on_list.contains(&id) || missing.iter().any(|&(m, ..)| m == id) {
             continue;
         }
-        let number = local_number(&db.progress(series.id)?);
-        missing.push((id, number, first_status(number)));
+        let number = local_number(db, series.id)?;
+        let unit = Unit::of(db, series.id)?;
+        missing.push((id, unit, number, first_status(number)));
     }
     Ok(missing)
 }
@@ -88,12 +89,13 @@ pub fn first_status(number: u32) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ChapterNo;
+    use crate::model::{ChapterNo, Kind};
     use crate::track::ANILIST;
 
     fn listed(id: i64, titles: &[&str]) -> Listed {
         Listed {
             id,
+            kind: Kind::Manga,
             title: titles[0].into(),
             titles: titles.iter().map(|t| t.to_string()).collect(),
         }
@@ -146,6 +148,21 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_novel_joins_as_a_novel() {
+        let db = Db::open_in_memory().unwrap();
+        let manga = db.series(&["overlord".into()], "Overlord").unwrap();
+        let novel = Listed {
+            kind: Kind::Novel,
+            ..listed(7, &["Overlord"])
+        };
+        take_in_list(&db, ANILIST, "8", &[novel], &HashSet::new()).unwrap();
+        let joined = db.library_series().unwrap();
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].kind(), Kind::Novel);
+        assert_eq!(db.link(manga.id, ANILIST, "8").unwrap(), None);
+    }
+
+    #[test]
     fn a_series_linked_elsewhere_keeps_its_link() {
         let db = Db::open_in_memory().unwrap();
         let s = db.series(&["one piece".into()], "One Piece").unwrap();
@@ -187,6 +204,12 @@ mod tests {
         let on_list: HashSet<i64> = [3].into();
         let mut missing = missing_from_list(&db, ANILIST, "8", &on_list).unwrap();
         missing.sort_by_key(|m| m.0);
-        assert_eq!(missing, [(1, 4, Status::Current), (2, 0, Status::Planning)]);
+        assert_eq!(
+            missing,
+            [
+                (1, Unit::Chapters, 4, Status::Current),
+                (2, Unit::Chapters, 0, Status::Planning)
+            ]
+        );
     }
 }

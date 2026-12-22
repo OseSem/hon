@@ -238,6 +238,7 @@ async fn add_repo_pins_key_and_lists() {
         [SourceRow {
             id: "t".into(),
             name: "T".into(),
+            kind: Kind::Manga,
             lang: "en".into(),
             repo: "Test repo".into(),
             repo_location: want.location.clone(),
@@ -336,7 +337,7 @@ async fn install_refuses_non_en_and_newer_api() {
         "new",
         1,
         &plugin("new", "http://unused"),
-        json!({ "api": 2 }),
+        json!({ "api": 3 }),
     );
     repo.publish();
     store.add_repo(repo.path(), false, None).await.unwrap();
@@ -446,7 +447,7 @@ async fn update_available_shows_after_refresh() {
     store.install("t").await.unwrap();
 
     // An update that needs a newer hon keeps the installed version.
-    repo.source("t", 2, &format!("--\n{code}"), json!({ "api": 2 }));
+    repo.source("t", 2, &format!("--\n{code}"), json!({ "api": 3 }));
     repo.publish();
     assert!(updated(&store, None).await.is_empty());
     let rows = store.list_sources(false).unwrap();
@@ -759,6 +760,29 @@ async fn bad_hash_in_repo_refused() {
     let err = store.install("t").await.unwrap_err();
     assert!(format!("{err:#}").contains("hash"), "{err:#}");
     assert!(env.db.plugin_sources().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_broken_novel_source_stays_among_the_novels() {
+    let env = Env::new();
+    let store = env.store();
+    let mut repo = Repo::new("Novels");
+    let code = r#"return {
+        id = "n", name = "N", lang = "en", api = 2, kind = "novel",
+        search = function() return {} end, chapters = function() return {} end,
+        text = function() return "" end,
+    }"#;
+    repo.source("n", 1, code, json!({ "api": 2, "kind": "novel" }));
+    repo.publish();
+    store.add_repo(repo.path(), false, None).await.unwrap();
+    store.install("n").await.unwrap();
+    assert_eq!(store.load_installed().unwrap()[0].kind(), Kind::Novel);
+
+    std::fs::write(env.installed_file("n"), "return {}").unwrap();
+    let sources = store.load_installed().unwrap();
+    assert!(sources[0].search("x").await.is_err());
+    assert_eq!(sources[0].kind(), Kind::Novel);
+    assert!(crate::sources::of_kind(sources, Kind::Manga).is_empty());
 }
 
 #[tokio::test]

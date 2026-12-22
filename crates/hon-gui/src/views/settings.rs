@@ -9,7 +9,7 @@ use hon_core::download::Format;
 
 use super::CONTENT_MAX;
 use super::common::{column, group, row, seg_text, segmented, setting, switch, tip};
-use super::shell::SHORTCUTS;
+use super::shell::{APP_KEYS, MANGA_KEYS, NOVEL_KEYS};
 use crate::settings::{Backdrop, Fit, Mode};
 use crate::theme::{self, Color, Palette, alpha, colors, icon};
 use crate::tracking::Msg as TrackingMsg;
@@ -111,7 +111,14 @@ pub fn settings(app: &App, ctx: &Ctx) -> AnyElement {
         Pane::Tracking => tracking_settings(app, ctx),
         Pane::Window => window_settings(app),
         Pane::Terminal => terminal_settings(app),
-        Pane::Keyboard => vec![group(None, keyboard_rows()).into_any_element()],
+        Pane::Keyboard => [
+            ("Reading manga", MANGA_KEYS),
+            ("Reading novels", NOVEL_KEYS),
+            ("Everywhere", APP_KEYS),
+        ]
+        .into_iter()
+        .map(|(name, keys)| group(Some(name), keyboard_rows(keys)).into_any_element())
+        .collect(),
         Pane::About => about_settings(app, ctx),
     };
     let body = column(28.)
@@ -329,10 +336,36 @@ fn reading_settings(app: &App) -> Vec<AnyElement> {
             ],
         )
         .into_any_element(),
+        group(
+            Some("Novels"),
+            vec![
+                setting(
+                    "Show novels as",
+                    "One long column to scroll, or pages to turn as in a book.",
+                    segmented(vec![
+                        choice(
+                            "novel-strip",
+                            "Scroll",
+                            app.prefs.text.mode == Mode::Strip,
+                            Pref::NovelMode(Mode::Strip),
+                        ),
+                        choice(
+                            "novel-pages",
+                            "Pages",
+                            app.prefs.text.mode == Mode::Pages,
+                            Pref::NovelMode(Mode::Pages),
+                        ),
+                    ]),
+                )
+                .into_any_element(),
+            ],
+        )
+        .into_any_element(),
         note(
             icon::SLIDERS,
             colors().faint,
-            "Brightness, colour, click zones and the rest are in the reader: press o while reading.",
+            "Brightness, colour, click zones, a novel's font and voice and the rest are in the \
+             reader: press o while reading.",
             colors().faint,
             false,
         ),
@@ -764,7 +797,7 @@ fn tracking_settings(app: &App, ctx: &Ctx) -> Vec<AnyElement> {
                 .into_any_element(),
                 setting(
                     "Library and list",
-                    "Manga on your AniList list join the library, and library series with an \
+                    "Manga and novels on your AniList list join the library, and library series with an \
                      entry go on your list. hon does this when it starts. A series you take \
                      out of the library stays out.",
                     sync,
@@ -955,10 +988,9 @@ fn terminal_settings(app: &App) -> Vec<AnyElement> {
 }
 
 /// The shortcuts, what each does on the left and its keys as keycaps on the right.
-fn keyboard_rows() -> Vec<AnyElement> {
+fn keyboard_rows(keys: &'static [(&str, &str)]) -> Vec<AnyElement> {
     let c = colors();
-    SHORTCUTS
-        .iter()
+    keys.iter()
         .map(|(keys, what)| {
             let mut caps = row(6.).flex_none();
             for (i, key) in keys.split(", ").enumerate() {

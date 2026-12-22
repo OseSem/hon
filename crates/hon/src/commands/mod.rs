@@ -11,15 +11,17 @@ use crate::cli::ChapterRange;
 use crate::config::{Config, Reader};
 use crate::tui::{self, Start};
 use crate::viewer::{is_hon_gui, open_chapter, open_in_hon_gui, opencomic};
-use hon_core::comicinfo::ComicInfo;
 use hon_core::db::{Db, Progress, Series, resume_chapter};
 use hon_core::download::Format;
-use hon_core::download::{chapter_of, chapter_path, existing_download, fetch_pages, write_chapter};
-use hon_core::model::{ChapterNo, ChapterRef, SourceId};
+use hon_core::download::{
+    self, book_title, chapter_of, chapter_path, download_chapter, existing_download, sanitize,
+};
+use hon_core::model::{ChapterNo, ChapterRef, Kind, SourceId};
+use hon_core::novels::{self, LocalNovels};
 use hon_core::search::{
     SearchOutcome, SourceSummary, TitleGroup, missing_elsewhere, resolve, search_all,
 };
-use hon_core::sources::Source;
+use hon_core::sources::{Source, of_kind};
 
 pub mod plugins;
 pub mod track;
@@ -37,12 +39,21 @@ pub struct Ctx {
     pub tracking: Option<track::Tracking>,
 }
 
-/// The installed sources, plus the Local source when a library folder or the download
-/// folder exists, so hon without plugins still reads what's on disk.
+impl Ctx {
+    /// Leaves only the novel sources, so every title found is a novel's.
+    pub fn only_novels(mut self) -> Ctx {
+        self.sources = of_kind(self.sources, Kind::Novel);
+        self
+    }
+}
+
+/// The installed sources, plus the Local ones when a library folder or the download folder
+/// exists, so hon without plugins still reads what's on disk.
 pub fn with_local(mut sources: Vec<Arc<dyn Source>>, config: &Config) -> Vec<Arc<dyn Source>> {
     let roots = config.local_roots();
     if roots.iter().any(|r| r.is_dir()) {
-        sources.push(Arc::new(hon_core::local::LocalSource::new(roots)));
+        sources.push(Arc::new(hon_core::local::LocalSource::new(roots.clone())));
+        sources.push(Arc::new(LocalNovels::new(roots)));
     }
     sources
 }
@@ -64,7 +75,7 @@ pub async fn search(ctx: &Ctx, query: &str, out: &mut impl Write) -> anyhow::Res
     let now = jiff::Timestamp::now();
     let name_width = source_name_width(&ctx.sources);
     for group in found(&ctx.sources, query, &outcome)? {
-        writeln!(out, "{}", group.title)?;
+        writeln!(out, "{}{}", group.title, novel_tag(group))?;
         for summary in &group.sources {
             writeln!(out, "{}", source_line(summary, name_width, now))?;
         }
@@ -73,6 +84,14 @@ pub async fn search(ctx: &Ctx, query: &str, out: &mut impl Write) -> anyhow::Res
         }
     }
     Ok(())
+}
+
+/// What follows a novel's title where manga may be listed too.
+pub fn novel_tag(group: &TitleGroup) -> &'static str {
+    match group.kind {
+        Kind::Manga => "",
+        Kind::Novel => "  (novel)",
+    }
 }
 
 /// Errors with [`NO_SOURCES`] when there's nothing to search, not even the Local source.
@@ -85,11 +104,11 @@ fn need_sources(ctx: &Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The sources that aren't the Local one: the plugins.
+/// The sources that aren't a Local one: the plugins.
 pub fn online(sources: &[Arc<dyn Source>]) -> Vec<Arc<dyn Source>> {
     sources
         .iter()
-        .filter(|s| s.id().slug() != hon_core::local::SLUG)
+        .filter(|s| ![hon_core::local::SLUG, novels::SLUG].contains(&s.id().slug()))
         .cloned()
         .collect()
 }
@@ -164,7 +183,7 @@ pub fn source_name_width(sources: &[Arc<dyn Source>]) -> usize {
 }
 
 fn source_line(s: &SourceSummary, name_width: usize, now: jiff::Timestamp) -> String {
-    let latest = s.latest.map_or("–".to_string(), |n| n.to_string());
+    let latest = latest_text(s);
     let mut line = format!(
         "  {:<name_width$}   {:>3} ch   latest {latest}",
         s.manga.source.name(),
@@ -179,6 +198,15 @@ fn source_line(s: &SourceSummary, name_width: usize, now: jiff::Timestamp) -> St
         line += &gaps_text(&s.gaps);
     }
     line
+}
+
+/// The newest chapter's number, with its volume when it has one.
+pub(crate) fn latest_text(s: &SourceSummary) -> String {
+    match s.latest {
+        Some(n) if n.volume().is_some() => format!("{n:#}"),
+        Some(n) => n.to_string(),
+        None => "–".to_string(),
+    }
 }
 
 pub(crate) fn updated_text(updated: jiff::Timestamp, now: jiff::Timestamp) -> String {
@@ -257,11 +285,15 @@ async fn download_to(
         .iter()
         .any(|s| s.chapters.iter().any(|c| in_range(&c)))
     {
-        bail!("\"{}\" has no chapters in that range", group.title);
+        return Err(nothing_in_range(group));
+    }
+    if group.kind == Kind::Novel && format.is_some() {
+        bail!("--format is for manga; a novel's chapters are always saved as EPUB");
     }
     // Files go under the series' first title, whichever source titles it today.
-    let folder = ctx.db.series(&group.keys, &group.title)?.title;
-    let fmt = format.unwrap_or(ctx.config.format);
+    let series = ctx.db.series_of(group.kind, &group.keys, &group.title)?;
+    let folder = series.title;
+    let fmt = format.unwrap_or(ctx.config.format).for_kind(group.kind);
     // `--format` asks for that format; otherwise a chapter on disk in any format will do.
     let any_format = format.is_none();
     let chapters: Vec<&ChapterRef> = summary.chapters.iter().filter(in_range).collect();
@@ -337,6 +369,93 @@ async fn download_to(
     }
 }
 
+fn nothing_in_range(group: &TitleGroup) -> anyhow::Error {
+    let by_volume = all_chapters(group).iter().any(|n| n.volume().is_some());
+    let hint = match by_volume {
+        true => "; its chapters are numbered in each volume, so try v3 or 3:7",
+        false => "",
+    };
+    anyhow!("\"{}\" has no chapters in that range{hint}", group.title)
+}
+
+/// Joins `range`'s chapters (all of them without one) of the novel `title` into one EPUB, at
+/// `output` or in the current folder. Chapters on disk are taken from there.
+pub async fn export(
+    ctx: &Ctx,
+    title: &str,
+    range: Option<&ChapterRange>,
+    source: Option<&str>,
+    output: Option<&Path>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    need_sources(ctx)?;
+    let source = source.map(|s| resolve_source(ctx, s)).transpose()?;
+    let outcome = search_all(&ctx.sources, title).await;
+    let (group, on) = resolve_title(&ctx.sources, title, source.as_ref(), &outcome)?;
+    if group.kind != Kind::Novel {
+        bail!(
+            "\"{}\" is a manga; only novels can be exported",
+            group.title
+        );
+    }
+    let mut chapters: Vec<(Arc<dyn Source>, ChapterRef)> = Vec::new();
+    for n in all_chapters(group) {
+        if range.is_some_and(|r| !r.contains(n)) {
+            continue;
+        }
+        let order = [&novels::id(), &on].map(|id| group.source(id));
+        let ch = order
+            .into_iter()
+            .flatten()
+            .chain(&group.sources)
+            .find_map(|s| s.chapters.iter().find(|c| c.number == n))
+            .expect("a source listed it");
+        let src = ctx.sources.iter().find(|s| s.id() == ch.source);
+        let src = src.ok_or_else(|| anyhow!("{} isn't registered", ch.source.name()))?;
+        chapters.push((src.clone(), ch.clone()));
+    }
+    if chapters.is_empty() {
+        return Err(nothing_in_range(group));
+    }
+    let numbers: Vec<ChapterNo> = chapters.iter().map(|(_, c)| c.number).collect();
+    let name = format!("{}.epub", sanitize(&book_title(&group.title, &numbers)));
+    let dest = output.unwrap_or(Path::new(&name));
+    if dest.exists() {
+        bail!(
+            "{} is already there; name another file with --output",
+            dest.display()
+        );
+    }
+    let cover = local_cover(ctx, group).await;
+    let live = io::stdout().is_terminal();
+    let count = chapters.len();
+    download::export(
+        &group.title,
+        &chapters,
+        cover.as_deref(),
+        dest,
+        |done, total| {
+            if live {
+                print!("\r{done}/{total}");
+                let _ = io::stdout().flush();
+            }
+        },
+    )
+    .await?;
+    let s = if count == 1 { "" } else { "s" };
+    let start = if live { "\r" } else { "" };
+    writeln!(out, "{start}{count} chapter{s} → {}", dest.display())?;
+    Ok(())
+}
+
+/// The cover of the first volume on disk that has one.
+async fn local_cover(ctx: &Ctx, group: &TitleGroup) -> Option<Vec<u8>> {
+    let on_disk = LocalNovels::new(ctx.config.local_roots());
+    let series = on_disk.series().await.ok()?;
+    let series = series.iter().find(|s| group.keys.contains(&s.key()))?;
+    series.books().find_map(|b| b.cover().ok().flatten())
+}
+
 /// The one title group `title` names, and the source to use: `source`, else the one with
 /// the newest chapter.
 fn resolve_title<'a>(
@@ -346,7 +465,19 @@ fn resolve_title<'a>(
     outcome: &'a SearchOutcome,
 ) -> anyhow::Result<(&'a TitleGroup, SourceId)> {
     let groups = found(searched, title, outcome)?;
-    let group = resolve(title, groups, source).map_err(|_| ambiguous(title, groups))?;
+    let group = match resolve(title, groups, source) {
+        Ok(group) => group,
+        // Manga when that settles it: `--novel` asks for the novel.
+        Err(_) => {
+            let is_manga = |g: &&TitleGroup| g.kind == Kind::Manga;
+            let manga: Vec<TitleGroup> = groups.iter().filter(is_manga).cloned().collect();
+            let found = resolve(title, &manga, source).ok();
+            found
+                .and_then(|found| manga.iter().position(|g| std::ptr::eq(g, found)))
+                .and_then(|i| groups.iter().filter(is_manga).nth(i))
+                .ok_or_else(|| ambiguous(title, groups))?
+        }
+    };
     let on = source.cloned().unwrap_or_else(|| group.best_source());
     if group.source(&on).is_none() {
         let names: Vec<_> = group
@@ -384,9 +515,9 @@ pub async fn read(
         else {
             unreachable!("read_start picks a chapter unless the TUI does");
         };
-        let series = ctx.db.series(&group.keys, &group.title)?;
-        open_in_hon_gui(viewer, &series.title, n)?;
-        println!("opened {} Ch {n} in hon-gui", series.title);
+        let series = ctx.db.series_of(group.kind, &group.keys, &group.title)?;
+        open_in_hon_gui(viewer, &series.title, n, group.kind)?;
+        println!("opened {} {n:#} in hon-gui", series.title);
         ctx.finish_tracking().await;
         return Ok(());
     }
@@ -404,17 +535,16 @@ pub async fn read(
         } else {
             None
         };
-        let opened = read_in_viewer_with(
-            &ctx,
-            title,
-            chapter,
-            source,
-            ask,
-            Linking::Here(choose),
-            &mut open,
-            out,
-        )
-        .await;
+        let start = read_start(&ctx, title, chapter, source, Linking::Here(choose)).await;
+        // The viewer is one for comics: a novel opens in hon itself.
+        if matches!(&start, Ok(Start::Read { group, .. }) if group.kind == Kind::Novel) {
+            tui::ensure_terminal()?;
+            return tui::run(ctx, start?).await;
+        }
+        let opened = match start {
+            Ok(start) => open_start(&ctx, start, ask, &mut open, out).await,
+            Err(e) => Err(e),
+        };
         let following = match opened {
             Ok(Some(opened)) if opencomic::is_opencomic(viewer) && interactive => opened,
             other => {
@@ -459,29 +589,10 @@ struct Opened {
 /// only goes on to a next chapter that existed when the current one opened. Nothing is
 /// marked read; OpenComic's own progress says what was read. `None` when the user
 /// declined the other source.
-#[cfg(test)]
-async fn read_in_viewer(
+async fn open_start(
     ctx: &Ctx,
-    title: &str,
-    chapter: Option<&str>,
-    source: Option<SourceId>,
+    start: Start,
     ask: Option<Ask<'_>>,
-    open: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
-    out: &mut impl Write,
-) -> anyhow::Result<Option<Opened>> {
-    let linking = Linking::Here(None);
-    read_in_viewer_with(ctx, title, chapter, source, ask, linking, open, out).await
-}
-
-/// `read_in_viewer`, asking which AniList entry the series is with `linking`.
-#[allow(clippy::too_many_arguments)]
-async fn read_in_viewer_with(
-    ctx: &Ctx,
-    title: &str,
-    chapter: Option<&str>,
-    source: Option<SourceId>,
-    ask: Option<Ask<'_>>,
-    linking: Linking<'_>,
     open: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
     out: &mut impl Write,
 ) -> anyhow::Result<Option<Opened>> {
@@ -489,7 +600,7 @@ async fn read_in_viewer_with(
         group,
         source: on,
         chapter: Some(n),
-    } = read_start(ctx, title, chapter, source, linking).await?
+    } = start
     else {
         unreachable!("read_start picks a chapter unless the TUI does");
     };
@@ -507,14 +618,14 @@ async fn read_in_viewer_with(
                 .expect("read_start checks the chapter exists");
             let Some(ask) = ask else {
                 bail!(
-                    "Ch {n} isn't on {}; it's on {} (use --source {})",
+                    "{n:#} isn't on {}; it's on {} (use --source {})",
                     on.name(),
                     other.name(),
                     other.slug()
                 );
             };
             let question = format!(
-                "Ch {n} isn't on {}. Open it from {}? [y/N] ",
+                "{n:#} isn't on {}. Open it from {}? [y/N] ",
                 on.name(),
                 other.name()
             );
@@ -524,7 +635,7 @@ async fn read_in_viewer_with(
             on_source(&other).expect("missing_elsewhere found it there")
         }
     };
-    let series = ctx.db.series(&group.keys, &group.title)?;
+    let series = ctx.db.series_of(group.kind, &group.keys, &group.title)?;
     let (dl, fmt) = (&ctx.config.download_dir, ctx.config.format);
     // A comic on disk opens as it is, not copied into the download folder.
     let path = match hon_core::local::chapter_file(ch)
@@ -538,13 +649,9 @@ async fn read_in_viewer_with(
                 .find(|s| s.id() == ch.source)
                 .ok_or_else(|| anyhow!("{} isn't registered", ch.source.name()))?;
             let path = chapter_path(dl, &series.title, n, fmt);
-            fetch_pages(src.as_ref(), ch, |_, _| {})
+            download_chapter(src.as_ref(), &series.title, ch, fmt, &path, |_, _| {})
                 .await
-                .and_then(|pages| {
-                    let info = ComicInfo::of(&series.title, ch, src.as_ref());
-                    write_chapter(&pages, fmt, &path, &info)
-                })
-                .with_context(|| format!("Ch {n}"))?;
+                .with_context(|| format!("{n:#}"))?;
             path
         }
     };
@@ -553,7 +660,7 @@ async fn read_in_viewer_with(
         open(&path)?;
         ctx.db.set_read(series.id, n, true)?;
         ctx.tracked_read(series.id)?;
-        writeln!(out, "Ch {n} → {}", path.display())?;
+        writeln!(out, "{n:#} → {}", path.display())?;
     } else {
         let next = ahead(&group, &on, n, 1);
         fetch_missing(ctx, &series.title, &on, &next.fetch, out).await?;
@@ -564,9 +671,9 @@ async fn read_in_viewer_with(
         open(&path)?;
         let config = opencomic::read_config(ctx.config.opencomic.as_deref());
         if config.is_some_and(|json| opencomic::opens_chapters(&json)) {
-            writeln!(out, "Ch {n} → {}", path.display())?;
+            writeln!(out, "{n:#} → {}", path.display())?;
         } else {
-            writeln!(out, "Ch {n} is ready — pick it in OpenComic")?;
+            writeln!(out, "{n:#} is ready — pick it in OpenComic")?;
         }
         if half_chapters_misordered(ctx, &group) {
             writeln!(
@@ -672,7 +779,7 @@ async fn follow_step(
     let chapters = all_chapters(&opened.group);
     let current = opencomic::current_chapter(&recent, &chapters).unwrap_or(state.current);
     if current != state.current {
-        writeln!(out, "reading Ch {current}")?;
+        writeln!(out, "reading {current:#}")?;
         state.current = current;
     }
     let next = ahead(&opened.group, &opened.on, current, FOLLOW_AHEAD);
@@ -722,7 +829,7 @@ pub(crate) fn ahead<'a>(
     later.sort();
     later.dedup();
     if later.is_empty() {
-        let note = format!("no chapters after Ch {current} yet");
+        let note = format!("no chapters after {current:#} yet");
         return Ahead {
             fetch: Vec::new(),
             note: Some(note),
@@ -739,7 +846,7 @@ pub(crate) fn ahead<'a>(
                 .next()
                 .expect("another source has it");
             let note = format!(
-                "Ch {n} isn't on {}; it's on {} (hon download \"{}\" {n} --source {})",
+                "{n:#} isn't on {}; it's on {} (hon download \"{}\" {n} --source {})",
                 on.name(),
                 other.name(),
                 group.title,
@@ -790,7 +897,7 @@ async fn read_start(
     linking: Linking<'_>,
 ) -> anyhow::Result<Start> {
     let wanted = chapter
-        .map(|c| ChapterNo::parse(c).ok_or_else(|| anyhow!("{c:?} isn't a chapter number")))
+        .map(|c| ChapterNo::parse_key(c).ok_or_else(|| anyhow!("{c:?} isn't a chapter number")))
         .transpose()?;
     let outcome = search_all(&ctx.sources, title).await;
     let (group, on) = resolve_title(&ctx.sources, title, source.as_ref(), &outcome)?;
@@ -801,7 +908,7 @@ async fn read_start(
             .any(|s| s.chapters.iter().any(|c| c.number == n))
     };
     if let Some(n) = wanted.filter(|&n| !on_any_source(n)) {
-        bail!("\"{}\" has no Ch {n}", group.title);
+        bail!("\"{}\" has no {n:#}", group.title);
     }
     let choose = match linking {
         Linking::Tui => {
@@ -816,14 +923,15 @@ async fn read_start(
         }
         Linking::Here(choose) => choose,
     };
-    let series = ctx.db.series(&group.keys, &group.title)?;
+    let series = ctx.db.series_of(group.kind, &group.keys, &group.title)?;
     for note in track::link_and_pull(ctx, group, &series, choose).await? {
         eprintln!("{note}");
     }
     let chapter = match wanted {
         Some(n) => n,
         None => {
-            if let Some(storage) = &ctx.config.opencomic {
+            let opencomic = ctx.config.opencomic.as_ref();
+            if let Some(storage) = opencomic.filter(|_| group.kind == Kind::Manga) {
                 let dl = &ctx.config.download_dir;
                 if let Err(e) = import_opencomic(&ctx.db, storage, dl, &series, &on) {
                     eprintln!("warning: {e:#}");
@@ -903,7 +1011,11 @@ fn ambiguous(query: &str, groups: &[TitleGroup]) -> anyhow::Error {
     let mut msg = format!("\"{query}\" matches several titles:");
     for (i, g) in groups.iter().enumerate() {
         let names: Vec<_> = g.sources.iter().map(|s| s.manga.source.name()).collect();
-        msg += &format!("\n  {} ({})", g.title, names.join(", "));
+        let novel = match g.kind {
+            Kind::Manga => "",
+            Kind::Novel => ", novel",
+        };
+        msg += &format!("\n  {}{novel} ({})", g.title, names.join(", "));
         // Titles alike tell nothing apart; a source only this one of them has does.
         let others: Vec<&TitleGroup> = groups
             .iter()
@@ -947,33 +1059,40 @@ async fn fetch_chapters(
     let mut failed = 0;
     for ch in chapters {
         if on_disk(dl, folder, ch.number, (fmt, any_format)) {
-            writeln!(out, "Ch {} already downloaded", ch.number)?;
+            writeln!(out, "{:#} already downloaded", ch.number)?;
             continue;
         }
         let path = chapter_path(dl, folder, ch.number, fmt);
         let shown = Cell::new(0);
+        let count = Cell::new(0);
         let progress = RefCell::new(&mut *out);
-        let pages = fetch_pages(src.as_ref(), ch, |done, total| {
+        let saved = download_chapter(src.as_ref(), folder, ch, fmt, &path, |done, total| {
+            count.set(total);
             if live {
-                let line = format!("Ch {}  {done}/{total}", ch.number);
+                let line = format!("{:#}  {done}/{total}", ch.number);
                 let mut out = progress.borrow_mut();
                 let _ = write!(out, "\r{line}").and_then(|()| out.flush());
                 shown.set(line.chars().count());
             }
         })
         .await;
-        let info = ComicInfo::of(folder, ch, src.as_ref());
-        let saved =
-            pages.and_then(|pages| write_chapter(&pages, fmt, &path, &info).map(|()| pages.len()));
         if shown.get() > 0 {
             write!(out, "\r{:1$}\r", "", shown.get())?;
             out.flush()?;
         }
         match saved {
-            Ok(1) => writeln!(out, "Ch {} (1 page) → {}", ch.number, path.display())?,
-            Ok(n) => writeln!(out, "Ch {} ({n} pages) → {}", ch.number, path.display())?,
+            Ok(()) if fmt == Format::Epub => {
+                writeln!(out, "{:#} → {}", ch.number, path.display())?;
+            }
+            Ok(()) if count.get() == 1 => {
+                writeln!(out, "{:#} (1 page) → {}", ch.number, path.display())?;
+            }
+            Ok(()) => {
+                let n = count.get();
+                writeln!(out, "{:#} ({n} pages) → {}", ch.number, path.display())?;
+            }
             Err(e) => {
-                eprintln!("error: Ch {}: {e:#}", ch.number);
+                eprintln!("error: {:#}: {e:#}", ch.number);
                 failed += 1;
             }
         }
@@ -1021,8 +1140,23 @@ pub(crate) mod tests {
     use crate::config::Paths;
     use hon_core::db;
     use hon_core::download::{chapter_path, test_images, write_chapter};
+    use hon_core::epub::test_books::write_volume;
     use hon_core::model::test_ids::*;
     use hon_core::model::{ChapterNo, ChapterRef, MangaRef, PageRef};
+    use hon_core::text::ChapterText;
+
+    async fn read_in_viewer(
+        ctx: &Ctx,
+        title: &str,
+        chapter: Option<&str>,
+        source: Option<SourceId>,
+        ask: Option<Ask<'_>>,
+        open: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
+        out: &mut impl Write,
+    ) -> anyhow::Result<Option<Opened>> {
+        let start = read_start(ctx, title, chapter, source, Linking::Here(None)).await?;
+        open_start(ctx, start, ask, open, out).await
+    }
 
     pub(crate) fn no(s: &str) -> ChapterNo {
         ChapterNo::parse(s).unwrap()
@@ -1128,6 +1262,154 @@ pub(crate) mod tests {
 
     fn calls(source: &Fake) -> Vec<ChapterNo> {
         source.pages_calls.lock().unwrap().clone()
+    }
+
+    /// What's on disk: `Overlord` as a novel of two volumes and as a manga of one chapter.
+    fn overlord() -> (tempfile::TempDir, Ctx) {
+        let (dir, mut ctx) = ctx(Vec::new());
+        let folder = ctx.config.download_dir.join("Overlord");
+        let manga = chapter_path(&ctx.config.download_dir, "Overlord", no("1"), Format::Cbz);
+        let info = hon_core::comicinfo::NOTHING;
+        write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, &manga, &info).unwrap();
+        for volume in 1..=2 {
+            let metadata = format!("<dc:title>Overlord, Vol. {volume}</dc:title>");
+            let path = folder.join(format!("Overlord v{volume}.epub"));
+            let pages = [("One", "<p>one</p>"), ("Two", "<p>two</p>")];
+            write_volume(&path, &metadata, &pages);
+        }
+        ctx.sources = with_local(Vec::new(), &ctx.config);
+        (dir, ctx)
+    }
+
+    #[tokio::test]
+    async fn a_novel_is_listed_apart_from_its_manga() {
+        let (_dir, ctx) = overlord();
+        let mut out = Vec::new();
+        search(&ctx, "overlord", &mut out).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("Overlord\n") && out.contains("Overlord  (novel)\n"),
+            "{out}"
+        );
+        assert!(out.contains("4 ch   latest Vol 2 Ch 2"), "{out}");
+
+        // The title alone is the manga; `--novel` says otherwise.
+        let manga = read_start(&ctx, "overlord", None, None, Linking::Here(None)).await;
+        let Start::Read { group, .. } = manga.unwrap() else {
+            panic!("not a read start");
+        };
+        assert_eq!(group.kind, Kind::Manga);
+        let ctx = ctx.only_novels();
+        let novel = read_start(&ctx, "overlord", Some("2:1"), None, Linking::Here(None)).await;
+        let Start::Read { group, chapter, .. } = novel.unwrap() else {
+            panic!("not a read start");
+        };
+        assert_eq!(group.kind, Kind::Novel);
+        assert_eq!(chapter, ChapterNo::parse_key("2:1"));
+    }
+
+    #[tokio::test]
+    async fn export_joins_volumes_into_one_book() {
+        let (dir, ctx) = overlord();
+        let ctx = ctx.only_novels();
+        let dest = dir.path().join("out.epub");
+        let range = parse_range("v2").unwrap();
+        let mut out = Vec::new();
+        export(&ctx, "overlord", Some(&range), None, Some(&dest), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.ends_with(&format!("2 chapters → {}\n", dest.display())),
+            "{out}"
+        );
+        let book = hon_core::epub::Book::open(&dest).unwrap();
+        assert_eq!(book.title.as_deref(), Some("Overlord, Vol. 2"));
+        assert_eq!(book.chapters.len(), 2);
+
+        let again = export(&ctx, "overlord", None, None, Some(&dest), &mut Vec::new()).await;
+        let err = format!("{:#}", again.unwrap_err());
+        assert!(err.contains("already there"), "{err}");
+        let range = parse_range("1-5").unwrap();
+        let other = dir.path().join("other.epub");
+        let mut out = Vec::new();
+        let none = export(&ctx, "overlord", Some(&range), None, Some(&other), &mut out);
+        let err = format!("{:#}", none.await.unwrap_err());
+        assert!(err.contains("try v3 or 3:7"), "{err}");
+        assert!(!other.exists());
+    }
+
+    /// A plugin with chapters of text.
+    struct NovelSite;
+
+    #[async_trait::async_trait]
+    impl Source for NovelSite {
+        fn id(&self) -> SourceId {
+            alpha()
+        }
+        fn kind(&self) -> Kind {
+            Kind::Novel
+        }
+        async fn search(&self, _: &str) -> anyhow::Result<Vec<MangaRef>> {
+            let titles = Fake::new(alpha(), &["Overlord"], Vec::new());
+            titles.search("").await
+        }
+        async fn chapters(&self, _: &MangaRef) -> anyhow::Result<Vec<ChapterRef>> {
+            let chapter = |key: &str| ChapterRef {
+                source: alpha(),
+                id: key.into(),
+                number: ChapterNo::parse_key(key).unwrap(),
+                title: None,
+                published: None,
+            };
+            Ok(["1:1", "1:2", "2:1"].map(chapter).to_vec())
+        }
+        async fn pages(&self, _: &ChapterRef) -> anyhow::Result<Vec<PageRef>> {
+            bail!("a novel has text")
+        }
+        async fn text(&self, ch: &ChapterRef) -> anyhow::Result<ChapterText> {
+            ChapterText::from_html(&format!("<p>This is {}.</p>", ch.id))
+        }
+        async fn fetch_page(&self, _: &PageRef) -> anyhow::Result<Vec<u8>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn downloading_a_novel_saves_epubs() {
+        let (_dir, ctx) = ctx(vec![Arc::new(NovelSite)]);
+        let get = async |range: &str, format| {
+            let range = parse_range(range).unwrap();
+            let mut out = Vec::new();
+            let term = Interaction::default();
+            download_to(&ctx, "overlord", &range, None, format, term, &mut out)
+                .await
+                .map(|()| String::from_utf8(out).unwrap())
+        };
+        let dl = &ctx.config.download_dir;
+        let path = |key| {
+            let n = ChapterNo::parse_key(key).unwrap();
+            chapter_path(dl, "Overlord", n, Format::Epub)
+        };
+        let out = get("v1", None).await.unwrap();
+        let line = |key, name| format!("{name} → {}\n", path(key).display());
+        assert_eq!(out, line("1:1", "Vol 1 Ch 1") + &line("1:2", "Vol 1 Ch 2"));
+        let out = get("1:2", None).await.unwrap();
+        assert_eq!(out, "Vol 1 Ch 2 already downloaded\n");
+        assert!(get("2:1", Some(Format::Cbz)).await.is_err());
+        assert!(!path("2:1").exists());
+        // On disk they're one series again, with the volume in their number.
+        let on_disk = LocalNovels::new(ctx.config.local_roots())
+            .series()
+            .await
+            .unwrap();
+        assert_eq!(on_disk.len(), 1);
+        let numbers: Vec<String> = on_disk[0]
+            .chapter_refs()
+            .iter()
+            .map(|c| c.number.to_string())
+            .collect();
+        assert_eq!(numbers, ["1:1", "1:2"]);
     }
 
     #[test]
@@ -1270,6 +1552,7 @@ pub(crate) mod tests {
             updated: None,
         };
         let group = |sources| TitleGroup {
+            kind: Kind::Manga,
             keys: vec!["kaoru".into()],
             title: "Kaoru".into(),
             sources,

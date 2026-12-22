@@ -9,7 +9,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, join_all};
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use crate::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
+use crate::model::{ChapterNo, ChapterRef, Kind, MangaRef, SourceId, normalize_title};
 use crate::sources::Source;
 
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -38,6 +38,7 @@ impl SourceSummary {
 
 #[derive(Clone, Debug)]
 pub struct TitleGroup {
+    pub kind: Kind,
     /// Every normalized title and alt title of every member; the display title's first.
     /// The database finds the series by any of them.
     pub keys: Vec<String>,
@@ -110,6 +111,10 @@ pub async fn search_progress(
     let mut chapters = HashMap::new();
     let mut asked = BTreeSet::new();
     let mut grouped = Vec::new();
+    let kind = |id: &SourceId| {
+        let source = sources.iter().find(|s| s.id() == *id);
+        source.map(|s| s.kind()).unwrap_or_default()
+    };
     while let Some(answer) = pending.next().await {
         match answer {
             Answer::Search(i, res) => searched[i] = Some(res),
@@ -119,7 +124,7 @@ pub async fn search_progress(
         }
         // In source order, as `group` wants them, however they came in.
         let results = searched.iter().flatten().flat_map(|r| r.iter().flatten());
-        grouped = group(results.cloned().collect());
+        grouped = group(results.cloned().collect(), &kind);
         rank(&mut grouped, query);
         grouped.truncate(MAX_GROUPS);
         for m in grouped.iter().flat_map(|c| &c.members) {
@@ -189,6 +194,7 @@ fn gather(
         }
         summaries.sort_by_key(|s| Reverse(s.latest));
         groups.push(TitleGroup {
+            kind: candidate.kind,
             keys: candidate.keys.clone(),
             title: candidate.title.clone(),
             sources: summaries,
@@ -224,6 +230,7 @@ pub async fn known(entries: &[(Arc<dyn Source>, MangaRef)], title: &str) -> Opti
         }
     }
     Some(TitleGroup {
+        kind: entries[0].0.kind(),
         keys,
         title: title.to_string(),
         sources,
@@ -241,6 +248,7 @@ fn title_keys(m: &MangaRef) -> impl Iterator<Item = String> + '_ {
 /// Search results from several sources that name the same title.
 #[derive(Debug)]
 struct Candidate {
+    kind: Kind,
     /// The display title's normalized key first, then the rest sorted.
     keys: Vec<String>,
     title: String,
@@ -249,8 +257,9 @@ struct Candidate {
     rank: usize,
 }
 
-/// Groups results (in source registration order), ordered by first appearance.
-fn group(results: Vec<MangaRef>) -> Vec<Candidate> {
+/// Groups results (in source registration order), ordered by first appearance. A novel and the
+/// manga made from it share a title, but never a group.
+fn group(results: Vec<MangaRef>, kind: &dyn Fn(&SourceId) -> Kind) -> Vec<Candidate> {
     let mut groups: Vec<(BTreeSet<String>, Vec<MangaRef>, usize)> = Vec::new();
     let mut seen: HashMap<SourceId, usize> = HashMap::new();
     for m in results {
@@ -259,7 +268,9 @@ fn group(results: Vec<MangaRef>) -> Vec<Candidate> {
         *position += 1;
         let keys: BTreeSet<String> = title_keys(&m).collect();
         let existing = groups.iter_mut().find(|(gkeys, members, _)| {
-            members.iter().all(|o| o.source != m.source) && !gkeys.is_disjoint(&keys)
+            members.iter().all(|o| o.source != m.source)
+                && kind(&members[0].source) == kind(&m.source)
+                && !gkeys.is_disjoint(&keys)
         });
         match existing {
             Some((gkeys, members, best)) => {
@@ -278,6 +289,7 @@ fn group(results: Vec<MangaRef>) -> Vec<Candidate> {
             let mut keys = vec![primary.clone()];
             keys.extend(gkeys.into_iter().filter(|k| *k != primary));
             Candidate {
+                kind: kind(&members[0].source),
                 keys,
                 title,
                 members,
@@ -296,10 +308,12 @@ fn rank(groups: &mut [Candidate], query: &str) {
 }
 
 /// Inclusive ranges of integer chapter numbers missing between the lowest and highest
-/// integer chapter present. Fractional chapters are ignored.
+/// integer chapter present. Fractional chapters are ignored, and so are those in a volume,
+/// which may start over at 1 or go on from the last one.
 pub fn find_gaps(chapters: &[ChapterRef]) -> Vec<(u32, u32)> {
     let ints: BTreeSet<u32> = chapters
         .iter()
+        .filter(|c| c.number.volume().is_none())
         .map(|c| c.number.value())
         .filter(|v| v.fract() == 0.0)
         .map(|v| v as u32)
@@ -407,6 +421,7 @@ mod tests {
 
     fn title_group(title: &str, sources: Vec<SourceSummary>) -> TitleGroup {
         TitleGroup {
+            kind: Kind::Manga,
             keys: vec![crate::model::normalize_title(title)],
             title: title.into(),
             sources,
@@ -416,11 +431,14 @@ mod tests {
 
     #[test]
     fn groups_by_alt_title_across_sources() {
-        let groups = group(vec![
-            manga(alpha(), "md1", "Solo Leveling", &["Na Honjaman Level-Up"]),
-            manga(beta(), "mk1", "Na Honjaman Level Up", &[]),
-            manga(beta(), "mk2", "Solo Leveling: Ragnarok", &[]),
-        ]);
+        let groups = group(
+            vec![
+                manga(alpha(), "md1", "Solo Leveling", &["Na Honjaman Level-Up"]),
+                manga(beta(), "mk1", "Na Honjaman Level Up", &[]),
+                manga(beta(), "mk2", "Solo Leveling: Ragnarok", &[]),
+            ],
+            &|_| Kind::Manga,
+        );
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].keys, ["solo leveling", "na honjaman level up"]);
         assert_eq!(groups[0].title, "Solo Leveling");
@@ -431,21 +449,42 @@ mod tests {
     }
 
     #[test]
+    fn a_novel_and_its_manga_are_two_groups() {
+        let results = vec![
+            manga(alpha(), "m", "Overlord", &[]),
+            manga(beta(), "n", "Overlord", &[]),
+            manga(gamma(), "n2", "Overlord", &[]),
+        ];
+        let groups = group(results, &|id| match *id == alpha() {
+            true => Kind::Manga,
+            false => Kind::Novel,
+        });
+        let found: Vec<_> = groups.iter().map(|g| (g.kind, g.members.len())).collect();
+        assert_eq!(found, [(Kind::Manga, 1), (Kind::Novel, 2)]);
+    }
+
+    #[test]
     fn same_source_never_merged() {
-        let groups = group(vec![
-            manga(alpha(), "a", "Solo Leveling", &[]),
-            manga(alpha(), "b", "Solo Leveling", &[]),
-        ]);
+        let groups = group(
+            vec![
+                manga(alpha(), "a", "Solo Leveling", &[]),
+                manga(alpha(), "b", "Solo Leveling", &[]),
+            ],
+            &|_| Kind::Manga,
+        );
         assert_eq!(groups.len(), 2);
         assert!(groups.iter().all(|g| g.members.len() == 1));
     }
 
     #[test]
     fn alt_title_match_ranks_first() {
-        let mut groups = group(vec![
-            manga(alpha(), "r", "Solo Leveling: Ragnarok", &[]),
-            manga(alpha(), "s", "Na Honjaman Level-Up", &["Solo Leveling"]),
-        ]);
+        let mut groups = group(
+            vec![
+                manga(alpha(), "r", "Solo Leveling: Ragnarok", &[]),
+                manga(alpha(), "s", "Na Honjaman Level-Up", &["Solo Leveling"]),
+            ],
+            &|_| Kind::Manga,
+        );
         rank(&mut groups, "Solo Leveling");
         assert_eq!(groups[0].title, "Na Honjaman Level-Up");
     }

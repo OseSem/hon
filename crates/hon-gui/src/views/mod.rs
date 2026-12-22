@@ -51,6 +51,8 @@ pub enum Batch {
     Next(usize),
     Unread,
     All,
+    /// Those on disk already, which only an export wants.
+    Downloaded,
 }
 
 impl Batch {
@@ -70,6 +72,7 @@ impl std::fmt::Display for Batch {
             Batch::Next(n) => write!(f, "Next {n} chapters"),
             Batch::Unread => write!(f, "Unread chapters"),
             Batch::All => write!(f, "All chapters"),
+            Batch::Downloaded => write!(f, "Downloaded chapters"),
         }
     }
 }
@@ -142,7 +145,7 @@ pub fn no_sources() -> AnyElement {
 /// which chapters there are, in place of the chapter list it would flash past.
 pub fn opening(app: &App, tab: &crate::Tab) -> AnyElement {
     let c = colors();
-    let title = &tab.series.series.title;
+    let (kind, title) = (tab.series.series.kind(), &tab.series.series.title);
     let back = ui::button(
         "show-chapters",
         theme::ghost,
@@ -162,9 +165,11 @@ pub fn opening(app: &App, tab: &crate::Tab) -> AnyElement {
                 .max_w(px(520.))
                 .items_center()
                 .child(
-                    theme::shadow(10.)
-                        .on(div())
-                        .child(common::cover(app, title, 40., 10.).w(px(132.)).h(px(188.))),
+                    theme::shadow(10.).on(div()).child(
+                        common::cover(app, kind, title, 40., 10.)
+                            .w(px(132.))
+                            .h(px(188.)),
+                    ),
                 )
                 .child(ui::text(SharedString::from(title.clone()), 22., theme::HEAVY).text_center())
                 .child(

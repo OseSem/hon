@@ -44,7 +44,27 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             title,
             chapter,
             source,
-        }) => commands::read(context()?, &title, chapter.as_deref(), source.as_deref()).await,
+            novel,
+        }) => {
+            let ctx = context_for(novel)?;
+            commands::read(ctx, &title, chapter.as_deref(), source.as_deref()).await
+        }
+        Some(Command::Export {
+            title,
+            chapters,
+            source,
+            output,
+        }) => {
+            commands::export(
+                &context_for(true)?,
+                &title,
+                chapters.as_ref(),
+                source.as_deref(),
+                output.as_deref(),
+                &mut std::io::stdout(),
+            )
+            .await
+        }
         Some(Command::Man) => {
             std::io::stdout().write_all(&man_page())?;
             Ok(())
@@ -56,11 +76,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             title,
             chapters,
             source,
+            novel,
             format,
         }) => {
             let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             commands::download(
-                &context()?,
+                &context_for(novel)?,
                 &title,
                 &chapters,
                 source.as_deref(),
@@ -87,8 +108,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Logout { tracker: _ }) => {
             track::logout(&Paths::detect()?, &mut std::io::stdout())
         }
-        Some(Command::Track { title, source }) => {
-            let ctx = context()?;
+        Some(Command::Track {
+            title,
+            source,
+            novel,
+        }) => {
+            let ctx = context_for(novel)?;
             let mut choose = track::terminal_chooser();
             let out = &mut std::io::stdout();
             let result = track::track(&ctx, &title, source.as_deref(), &mut choose, out).await;
@@ -114,6 +139,12 @@ fn abort_on_panic() {
         print(info);
         std::process::abort();
     }));
+}
+
+/// [`context`], looking only at novels with `novel`.
+fn context_for(novel: bool) -> anyhow::Result<Ctx> {
+    let ctx = context()?;
+    Ok(if novel { ctx.only_novels() } else { ctx })
 }
 
 /// Must run inside the tokio runtime: installed plugins load here.

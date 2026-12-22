@@ -5,7 +5,9 @@ use std::rc::Rc;
 use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, px};
 
 use super::COVER_RATIO;
-use super::common::{column, heading, meter, row, tip};
+use hon_core::db::kind_of;
+
+use super::common::{column, heading, meter, place, row, tip};
 use super::updates::{Art, key, paged};
 use crate::downloads::{Job, Msg as DownloadMsg};
 use crate::theme::{self, colors, icon};
@@ -46,7 +48,7 @@ pub fn downloads(app: &App) -> AnyElement {
     let line = |job: &Job, at: Where, first: bool| {
         Item::Job(Box::new(Line {
             job: job.clone(),
-            art: Art::of(app, &job.title),
+            art: Art::of(app, kind_of(job.series), &job.title),
             at,
             first,
         }))
@@ -82,7 +84,7 @@ pub fn downloads(app: &App) -> AnyElement {
             .pt(px(22.))
             .child(
                 ui::text(
-                    "Nothing is downloading. Downloaded chapters are under Library, Downloaded.",
+                    "Nothing is downloading. Downloaded chapters are under Library, On disk.",
                     15.,
                     theme::BODY,
                 )
@@ -100,7 +102,7 @@ fn job(line: &Line) -> AnyElement {
     let job = &line.job;
     let chapter = |rest: &str| {
         ui::text(
-            format!("Chapter {}{rest}", job.chapter.number),
+            format!("{}{rest}", place(job.chapter.number)),
             13.,
             theme::BODY,
         )

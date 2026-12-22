@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow, bail};
 
 use crate::db::{Db, PluginRepo, PluginRow};
-use crate::model::SourceId;
+use crate::model::{Kind, SourceId};
 use crate::plugins::index::{self, Index, IndexSource, lib_name, valid_lib_name};
 use crate::plugins::repo::{RepoLocation, repo_http_client};
 use crate::plugins::runtime::{API_VERSION, LibSource, display_text, sha256_hex};
@@ -41,6 +41,7 @@ pub struct RepoInfo {
 pub struct SourceRow {
     pub id: String,
     pub name: String,
+    pub kind: Kind,
     pub lang: String,
     /// The repo's name.
     pub repo: String,
@@ -238,6 +239,7 @@ impl<'a> Store<'a> {
                 out.push(SourceRow {
                     id: e.id.clone(),
                     name: e.name.clone(),
+                    kind: e.kind,
                     lang: e.lang.clone(),
                     repo: repo.name.clone(),
                     repo_location: repo.location.clone(),
@@ -253,6 +255,8 @@ impl<'a> Store<'a> {
                 out.push(SourceRow {
                     id: r.id.clone(),
                     name: r.name.clone(),
+                    // Only the repo's list tells, and it's gone from there.
+                    kind: Kind::Manga,
                     lang: r.lang.clone(),
                     repo: repo.name.clone(),
                     repo_location: repo.location.clone(),
@@ -365,10 +369,13 @@ impl<'a> Store<'a> {
             .iter()
             .map(|row| match self.load_one(row, &repos) {
                 Ok(source) => Arc::new(source) as Arc<dyn Source>,
-                Err(e) => Arc::new(BrokenSource::new(
-                    SourceId::new(&row.id, &row.name),
-                    display_text(&format!("{e:#}")),
-                )),
+                Err(e) => Arc::new(
+                    BrokenSource::new(
+                        SourceId::new(&row.id, &row.name),
+                        display_text(&format!("{e:#}")),
+                    )
+                    .with_kind(listed_kind(row, &repos)),
+                ),
             })
             .collect())
     }
@@ -675,6 +682,16 @@ fn key_flag(key: &str) -> anyhow::Result<String> {
 fn stored_index(repo: &PluginRepo) -> anyhow::Result<Index> {
     serde_json::from_str(&repo.index_json)
         .with_context(|| format!("the stored index of {} is damaged", repo.location))
+}
+
+/// What the repo's index says the installed `row` is, for one that can't be asked.
+fn listed_kind(row: &PluginRow, repos: &[PluginRepo]) -> Kind {
+    repos
+        .iter()
+        .find(|r| r.id == row.repo_id)
+        .and_then(|r| stored_index(r).ok())
+        .and_then(|i| i.sources.into_iter().find(|s| s.id == row.id))
+        .map_or(Kind::Manga, |s| s.kind)
 }
 
 /// Why `e` can't be installed, if it can't.

@@ -5,7 +5,7 @@ cask "hon-gui" do
 
   url "https://github.com/OseSem/hon/releases/download/v#{version}/hon-gui-macos.zip"
   name "hon"
-  desc "Manga and comic reader for the desktop"
+  desc "Manga, comic and light novel reader for the desktop"
   homepage "https://github.com/OseSem/hon"
 
   depends_on macos: :big_sur

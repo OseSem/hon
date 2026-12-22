@@ -13,16 +13,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, RenderOnce, SharedString, Stateful, StyleRefinement, Styled, Window, div, px,
+    AnyElement, AppContext, Context, Div, Entity, IntoElement, ParentElement, Render, RenderOnce,
+    SharedString, Stateful, StyleRefinement, Styled, Window, div, px,
 };
 
+use hon_core::model::Kind;
+
 use super::common::{
-    self, card_height, chapter_count, column, content_width, count_badge, entry_progress,
-    entry_status, fill, meter, relative, row, scroll_page, seg_icon, seg_text, segmented,
+    self, card_height, column, content_width, entry_progress, entry_status, fill, meter, relative,
+    row, scroll_page, seg_icon, seg_text, segmented,
 };
 use super::{CARD_W, CONTENT_MAX, COVER_RATIO};
-use crate::settings::{Sort, View};
+use crate::settings::{Shows, Sort, View};
 use crate::theme::{self, Color, Palette, alpha, colors, icon};
 use crate::ui::{self, Picture};
 use crate::{App, Item, Message, Pref, Screen, Shelf, send, send_with};
@@ -44,8 +46,8 @@ pub struct Art {
 }
 
 impl Art {
-    pub fn of(app: &App, title: &str) -> Art {
-        let cover = app.cover(title);
+    pub fn of(app: &App, kind: Kind, title: &str) -> Art {
+        let cover = app.cover(kind, title);
         Art {
             image: cover.and_then(|c| c.image.clone()),
             color: cover.and_then(|c| c.color),
@@ -123,6 +125,7 @@ enum Extra {
 /// A series on a shelf, as its card and its list row draw it.
 #[derive(Debug, Clone, PartialEq)]
 struct Shown {
+    kind: Kind,
     title: String,
     open: Open,
     art: Art,
@@ -143,9 +146,10 @@ impl Shown {
                     _ => format!("{} read", e.read),
                 };
                 Shown {
+                    kind: e.series.kind(),
                     title: e.series.title.clone(),
                     open: Open::Entry(id),
-                    art: Art::of(app, &e.series.title),
+                    art: Art::of(app, e.series.kind(), &e.series.title),
                     note: entry_status(e),
                     progress: entry_progress(e),
                     unread: app.unread.get(&id).copied(),
@@ -157,22 +161,24 @@ impl Shown {
                 }
             }
             Item::Saved(s) => Shown {
+                kind: s.kind(),
                 title: s.title.clone(),
                 open: Open::Entry(s.id),
-                art: Art::of(app, &s.title),
+                art: Art::of(app, s.kind(), &s.title),
                 note: "Not started".into(),
                 progress: None,
                 unread: app.unread.get(&s.id).copied(),
                 extra: Extra::Nothing,
             },
             Item::Local(l) => Shown {
-                title: l.series.title.clone(),
-                open: Open::Local(l.series.path.clone()),
-                art: Art::of(app, &l.series.title),
-                note: chapter_count(l.series.chapters.len()),
+                kind: l.series.kind(),
+                title: l.series.title().to_string(),
+                open: Open::Local(l.series.path().to_path_buf()),
+                art: Art::of(app, l.series.kind(), l.series.title()),
+                note: l.series.size(),
                 progress: None,
                 unread: l.id.and_then(|id| app.unread.get(&id).copied()),
-                extra: Extra::Folder(hon::config::collapse_home(&l.series.path)),
+                extra: Extra::Folder(hon::config::collapse_home(l.series.folder())),
             },
         }
     }
@@ -187,7 +193,7 @@ pub fn library(app: &App, shelf: Shelf) -> AnyElement {
             Shelf::All => "Add a series with Add to library on its page to keep it here.",
             Shelf::Reading => "Nothing half read. Every chapter you opened, you finished.",
             Shelf::Local => {
-                "Add a folder of comics in Settings. Downloaded chapters show up here too."
+                "Add a folder of comics or EPUBs in Settings. Downloaded chapters show up here too."
             }
         };
         return scroll_page(
@@ -311,10 +317,24 @@ fn header(app: &App, shelf: Shelf, counts: [usize; 3]) -> Div {
             Message::Pref(Pref::View(View::List)),
         ),
     ]);
+    let shows = app.prefs.shows;
+    let show = |id: &'static str, label: &'static str, to: Shows| {
+        seg_text(id, label, shows == to, Message::Pref(Pref::Shows(to)))
+    };
+    // Nothing to choose between until there's a novel.
+    let kinds = (app.reads_novels() || shows != Shows::All).then(|| {
+        segmented(vec![
+            show("shows-all", "All", Shows::All),
+            show("shows-manga", "Manga", Shows::Manga),
+            show("shows-novels", "Novels", Shows::Novels),
+        ])
+    });
     let toolbar = row(8.)
-        .child(tab("All", Shelf::All))
+        .flex_wrap()
+        .children(kinds)
+        .child(tab("Everything", Shelf::All))
         .child(tab("Reading", Shelf::Reading))
-        .child(tab("Downloaded", Shelf::Local))
+        .child(tab("On disk", Shelf::Local))
         .child(fill())
         .map(|bar| {
             if shelf == Shelf::Local {
@@ -345,7 +365,7 @@ fn header(app: &App, shelf: Shelf, counts: [usize; 3]) -> Div {
 
 /// The library's search field, with a × to empty it, as the top bar's.
 fn search(query: &str) -> Div {
-    let input = ui::text_input("library-search", query, "Search your library")
+    let input = ui::text_input("library-search", query, "Find in library")
         .on_input(send_with(Message::LibrarySearch))
         .look(theme::search)
         .font(theme::BODY, 14.)
@@ -487,7 +507,7 @@ fn centered(width: f32, h: f32, content: impl IntoElement) -> Div {
 fn card(s: &Shown, i: usize) -> AnyElement {
     cover_card(
         ("shelf-card", i),
-        &s.title,
+        (s.kind, &s.title),
         &s.note,
         s.progress,
         s.unread,
@@ -504,7 +524,7 @@ fn card(s: &Shown, i: usize) -> AnyElement {
 /// card's edge as a dark box. The two lines of text are cut to the card on their own.
 pub fn cover_card(
     id: impl Into<gpui::ElementId>,
-    title: &str,
+    (kind, title): (Kind, &str),
     note: &str,
     progress: Option<(u32, u32)>,
     unread: Option<u32>,
@@ -518,12 +538,7 @@ pub fn cover_card(
         .min_h_0()
         .w_full()
         .child(art.cover(title, 34., 8.).size_full())
-        .when_some(unread.filter(|&n| n > 0), |p, n| {
-            p.child(div().absolute().top_0().left_0().p(px(7.)).child(ui::tip(
-                div().id("unread").child(count_badge(n as usize)),
-                "Unread chapters",
-            )))
-        });
+        .children(common::on_cover(kind, unread).into_iter().flatten());
     let line = match progress {
         Some((done, total)) => meter(done, total, art.vivid(), 3.).into_any_element(),
         None => div().h(px(3.)).flex_none().into_any_element(),

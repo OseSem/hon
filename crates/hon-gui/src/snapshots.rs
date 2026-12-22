@@ -32,6 +32,11 @@ fn headless() -> HeadlessAppContext {
         gpui_platform::current_headless_renderer()
     });
     cx.update(|cx| crate::theme::load_fonts(cx)).unwrap();
+    // As the app does when it starts.
+    let home = std::env::var_os("HON_HOME").map(PathBuf::from);
+    if let Some(saved) = home.and_then(|home| crate::fonts::saved(&home)) {
+        cx.update(|cx| crate::fonts::add(saved, cx)).unwrap();
+    }
     crate::ui::image::decode_now(true);
     cx
 }
@@ -180,6 +185,33 @@ impl Harness {
         self.run(task);
     }
 
+    /// Lays the screen out without a GPU or fonts, for what depends on it: how far text
+    /// scrolls, how pages are cut. Runs what that led to.
+    pub fn draw(&mut self) {
+        if self.app.window != self.size {
+            self.send(Message::Resized(self.size));
+        }
+        let app = std::mem::replace(&mut self.app, App::empty(self.rt.handle().clone()));
+        let cx = self.gpui.get_or_insert_with(|| {
+            let text = Arc::new(gpui::NoopTextSystem::new());
+            HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None))
+        });
+        let size = gpui::size(px(self.size.width), px(self.size.height));
+        let window = cx
+            .open_window(size, |_, cx| cx.new(|cx| Root::still(app, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        let (app, held) = window
+            .update(cx, |root, window, _| {
+                window.remove_window();
+                (root.take_app(), root.take_held())
+            })
+            .unwrap();
+        cx.run_until_parked();
+        self.app = app;
+        self.run(Task::batch(held.into_iter().map(Task::stream)));
+    }
+
     /// Writes the screen as `<name>.png`.
     pub fn shot(&mut self, name: &str) {
         if self.app.window != self.size {
@@ -187,8 +219,14 @@ impl Harness {
         }
         let app = std::mem::replace(&mut self.app, App::empty(self.rt.handle().clone()));
         let cx = self.gpui.get_or_insert_with(headless);
-        let (image, app) = capture(cx, self.size, |_, cx| Root::still(app, cx), Root::take_app);
+        let (image, (app, held)) = capture(
+            cx,
+            self.size,
+            |_, cx| Root::still(app, cx),
+            |root| (root.take_app(), root.take_held()),
+        );
         self.app = app;
+        self.run(Task::batch(held.into_iter().map(Task::stream)));
         let path = self.out.join(format!("{name}.png"));
         // `<name>-<renderer>.png` from iced's days: `home` mustn't take `home-light.png` with it.
         for old in std::fs::read_dir(&self.out).into_iter().flatten().flatten() {
@@ -221,6 +259,100 @@ impl Harness {
     pub fn shot_reader(&mut self, name: &str) {
         self.shot(name);
     }
+}
+
+/// Novels, from the library folders of `HON_HOME`, whose first one has a few volumes.
+#[test]
+#[ignore = "needs HON_HOME with EPUBs and HON_SNAPSHOTS"]
+fn novels() {
+    use crate::novel::{Msg as N, Side};
+    use crate::settings::{Mode, Paper, TextSettings};
+    let out = out_dir().expect("set HON_SNAPSHOTS to the folder the PNGs go to");
+    let mut h = Harness::boot(&out, Launch::default());
+    h.send(Message::Nav(Screen::Library(Shelf::Local)));
+    h.shot("novel-library");
+    let path = h.app.local_series().iter().find_map(|l| match &l.series {
+        crate::on_disk::OnDisk::Novel(s) if s.volumes.len() > 1 => {
+            Some(l.series.path().to_path_buf())
+        }
+        _ => None,
+    });
+    h.send(Message::OpenLocal(path.expect("a novel of a few volumes")));
+    h.shot("novel-series");
+    h.send(Message::Read(2, 0));
+    let id = h.app.tab().unwrap().id;
+    let text = move |h: &mut Harness, msg: N| h.send(Message::Text(id, msg));
+    let set = move |h: &mut Harness, change: &dyn Fn(&mut TextSettings)| {
+        let mut new = h.app.text_reader().unwrap().settings().clone();
+        change(&mut new);
+        h.send(Message::Text(id, N::Set(Box::new(new))));
+    };
+    set(&mut h, &|s| *s = TextSettings::default());
+    h.shot("novel-font");
+    h.send(Message::SystemFont);
+    h.shot("novel-strip-top");
+    for _ in 0..3 {
+        text(&mut h, N::Screen(true));
+        h.shot("novel-strip");
+    }
+    let pose = |h: &mut Harness| {
+        let tab = h.app.active.expect("reading");
+        let reader = h.app.tabs[tab].reader.as_mut();
+        let reader = reader.and_then(crate::reading::Reading::text_mut);
+        reader.expect("a novel").pose_speaking();
+    };
+    pose(&mut h);
+    h.shot("novel-speaking");
+    text(&mut h, N::ToggleSpeech);
+    h.send(Message::Help);
+    h.shot("novel-keys");
+    h.send(Message::Help);
+    text(&mut h, N::ToggleBookmark);
+    text(&mut h, N::Side(Some(Side::Contents)));
+    h.shot("novel-contents");
+    text(&mut h, N::Side(Some(Side::Bookmarks)));
+    text(&mut h, N::OpenFind);
+    text(&mut h, N::Find("Mira".into()));
+    h.shot("novel-find");
+    text(&mut h, N::CloseFind);
+    text(&mut h, N::Side(None));
+    set(&mut h, &|s| {
+        s.mode = Mode::Pages;
+        s.paper = Paper::Sepia;
+    });
+    h.shot("novel-pages");
+    text(&mut h, N::Seek(0.0));
+    h.shot("novel-pages-first");
+    text(&mut h, N::Turn(1));
+    h.shot("novel-pages-second");
+    h.send(Message::Text(id, N::TogglePanel));
+    h.shot("novel-panel");
+    h.size = Size::new(390.0, 844.0);
+    text(&mut h, N::TogglePanel);
+    h.shot("novel-pages-narrow");
+    set(&mut h, &|s| {
+        s.mode = Mode::Strip;
+        s.paper = Paper::App;
+    });
+    h.shot("novel-strip-narrow");
+    h.size = crate::WINDOW;
+    text(&mut h, N::Seek(1.0));
+    for _ in 0..3 {
+        text(&mut h, N::Screen(true));
+        h.shot("novel-strip-next");
+    }
+    text(&mut h, N::Seek(0.4));
+    text(&mut h, N::Close);
+    let two = "Volume 2".to_string();
+    h.send(Message::FoldVolume(two));
+    h.shot("novel-series-after");
+    h.size = Size::new(940.0, 700.0);
+    h.shot("novel-series-small");
+    h.size = crate::WINDOW;
+    h.send(Message::Nav(Screen::Home));
+    h.shot("novel-home");
+    h.send(Message::Nav(Screen::Settings));
+    h.shot("novel-settings");
 }
 
 fn out_dir() -> Option<PathBuf> {
@@ -1061,7 +1193,7 @@ fn snapshots() {
         .app
         .local_series()
         .iter()
-        .map(|l| l.series.path.clone())
+        .map(|l| l.series.path().to_path_buf())
         .collect();
     if let [first, second, ..] = paths.as_slice() {
         // Tabs are for reading: the series read gets one, a series page only looked at doesn't.
@@ -1094,12 +1226,12 @@ fn snapshots() {
         assert!(h.app.tabs().is_empty());
     }
     // Another app hands over a file: it reads, at the page asked for, with its neighbours.
-    let harbor = h
-        .app
-        .local_series()
-        .iter()
-        .find(|l| l.series.chapters.len() > 1 && l.series.title != "Field Notes")
-        .map(|l| l.series.chapters[1].path.clone());
+    let harbor = h.app.local_series().iter().find_map(|l| match &l.series {
+        crate::on_disk::OnDisk::Comic(s) if s.title != "Field Notes" => {
+            Some(s.chapters.get(1)?.path.clone())
+        }
+        _ => None,
+    });
     if let Some(file) = harbor {
         let args = [
             file.to_string_lossy().into_owned(),
@@ -1435,7 +1567,7 @@ fn mode_per_series() {
         h.app
             .tab()
             .and_then(|t| t.reader.as_ref())
-            .map(|r| r.mode())
+            .map(|r| r.pages().unwrap().mode())
     };
 
     h.send(Message::OpenEntry {
@@ -1544,6 +1676,7 @@ fn tracking() {
         format: Some("MANGA".into()),
         year: Some(year),
         chapters: None,
+        volumes: None,
         cover: None,
     };
     let series = h.app.saved.first().cloned();
@@ -1561,7 +1694,10 @@ fn tracking() {
             m(6, &format!("{title} (Official Anthology)"), 2023),
         ];
         // The series' own cover stands in for AniList's posters, but one, still coming.
-        let poster = h.app.cover(&title).and_then(|c| c.image.clone());
+        let poster = h
+            .app
+            .cover(series.kind(), &title)
+            .and_then(|c| c.image.clone());
         let picking = |selected| {
             let mut p = Picking::new(series.id, title.clone());
             p.matches = Some(Ok(matches.clone()));
@@ -1613,7 +1749,7 @@ fn readme() {
         panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
     };
     let mut h = Harness::boot(&out, Launch::default());
-    let path = h.app.local_series()[0].series.path.clone();
+    let path = h.app.local_series()[0].series.path().to_path_buf();
     h.send(Message::OpenLocal(path));
     let view = &h.app.tab().unwrap().series;
     let id = view.series.id;
@@ -1651,7 +1787,7 @@ fn continuous() {
         panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
     };
     let mut h = Harness::boot(&out, Launch::default());
-    let path = h.app.local_series()[0].series.path.clone();
+    let path = h.app.local_series()[0].series.path().to_path_buf();
     h.send(Message::OpenLocal(path));
     h.send(Message::Continue);
     let tab = h.app.tab().unwrap().id;
@@ -1682,7 +1818,16 @@ fn continuous() {
     // Up past its first page, chapter 1 loads above.
     h.scroll_reader(60.0);
     h.shot_reader("continuous-previous");
-    let up = h.app.tab().unwrap().reader.as_ref().unwrap().offset();
+    let up = h
+        .app
+        .tab()
+        .unwrap()
+        .reader
+        .as_ref()
+        .unwrap()
+        .pages()
+        .unwrap()
+        .offset();
     assert!(up > 60.0, "chapter 1's pages went in above: {up}");
 
     // Pages turn straight into the next chapter.
@@ -1782,7 +1927,7 @@ fn downloads() {
         h.app.downloads.failed
     );
     let dir = h.app.config().unwrap().download_dir.clone();
-    let on_disk = hon_core::download::downloaded(&dir, &title);
+    let on_disk = hon_core::download::downloaded(&dir, &title, hon_core::model::Kind::Manga);
     let numbers: Vec<_> = on_disk.iter().map(|(n, _)| *n).collect();
     assert_eq!(numbers, wanted, "the three chapters are on disk");
     for (n, path) in &on_disk {
@@ -1793,7 +1938,7 @@ fn downloads() {
     h.send(Message::OpenEntry { id, read: false });
     h.shot("series-downloaded");
     h.send(Message::DeleteDownload(wanted[0]));
-    let left = hon_core::download::downloaded(&dir, &title);
+    let left = hon_core::download::downloaded(&dir, &title, hon_core::model::Kind::Manga);
     assert_eq!(left.len(), 2, "one deleted");
     assert!(!h.app.series().unwrap().downloaded(wanted[0]));
 
