@@ -22,6 +22,7 @@ use crate::commands::{Ctx, FOLLOW_INTERVAL, all_chapters, import_opencomic, sour
 use crate::config::Config;
 use crate::viewer::{is_hon_gui, open_chapter, open_in_hon_gui, opencomic};
 use app::{App, AppEvent, Effect};
+use hon_core::comicinfo::ComicInfo;
 use hon_core::db::{Db, Series};
 use hon_core::download::{chapter_path, existing_download, fetch_pages, write_chapter};
 use hon_core::model::{ChapterNo, ChapterRef, PageRef, SourceId};
@@ -524,6 +525,7 @@ impl Runtime {
             Err(e) => return vec![AppEvent::Downloaded(n, Err(e))],
         };
         let path = chapter_path(dir, title, n, fmt);
+        let info = ComicInfo::of(title, &ch, src.as_ref());
         let tx = self.tx.clone();
         let runtime = tokio::runtime::Handle::current();
         // A blocking thread: the fetch_pages future isn't `Send` (so it can't go into
@@ -531,7 +533,7 @@ impl Runtime {
         tokio::task::spawn_blocking(move || {
             let saved = runtime
                 .block_on(fetch_pages(src.as_ref(), &ch, |_, _| {}))
-                .and_then(|pages| write_chapter(&pages, fmt, &path))
+                .and_then(|pages| write_chapter(&pages, fmt, &path, &info))
                 .map(|()| path);
             let events = match saved {
                 Ok(path) => finished(n, path, then_open, viewer.as_deref(), storage.as_deref()),

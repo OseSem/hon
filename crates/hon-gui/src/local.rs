@@ -130,7 +130,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pages = vec![test_images::jpeg_rgb(), test_images::jpeg_gray()];
         let path = chapter_path(dir.path(), "T", no("2"), Format::Cbz);
-        write_chapter(&pages, Format::Cbz, &path).unwrap();
+        write_chapter(&pages, Format::Cbz, &path, &hon_core::comicinfo::NOTHING).unwrap();
         let source = Downloads::new(&[(no("2"), path)], Some(Arc::new(Online)));
         assert_eq!(
             source.id().slug(),
@@ -159,7 +159,13 @@ mod tests {
     async fn without_a_source_only_downloads_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = chapter_path(dir.path(), "T", no("1"), Format::Images);
-        write_chapter(&[test_images::png()], Format::Images, &path).unwrap();
+        write_chapter(
+            &[test_images::png()],
+            Format::Images,
+            &path,
+            &hon_core::comicinfo::NOTHING,
+        )
+        .unwrap();
         let source = Downloads::new(&[(no("1"), path.clone())], None);
         assert_eq!(source.id(), id());
         let pages = source.pages(&chapter(no("1"), &path)).await.unwrap();

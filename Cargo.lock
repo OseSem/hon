@@ -3224,6 +3224,7 @@ dependencies = [
  "mlua",
  "regex",
  "reqwest",
+ "roxmltree 0.21.2",
  "rusqlite",
  "scraper",
  "serde",

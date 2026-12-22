@@ -2,6 +2,7 @@
 //! them, the library database and chapter downloads.
 
 pub mod alloc;
+pub mod comicinfo;
 pub mod db;
 pub mod download;
 pub mod local;
