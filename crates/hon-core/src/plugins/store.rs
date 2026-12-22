@@ -41,6 +41,7 @@ pub struct RepoInfo {
 pub struct SourceRow {
     pub id: String,
     pub name: String,
+    pub kind: Kind,
     pub lang: String,
     /// The repo's name.
     pub repo: String,
@@ -238,6 +239,7 @@ impl<'a> Store<'a> {
                 out.push(SourceRow {
                     id: e.id.clone(),
                     name: e.name.clone(),
+                    kind: e.kind,
                     lang: e.lang.clone(),
                     repo: repo.name.clone(),
                     repo_location: repo.location.clone(),
@@ -253,6 +255,8 @@ impl<'a> Store<'a> {
                 out.push(SourceRow {
                     id: r.id.clone(),
                     name: r.name.clone(),
+                    // Only the repo's list tells, and it's gone from there.
+                    kind: Kind::Manga,
                     lang: r.lang.clone(),
                     repo: repo.name.clone(),
                     repo_location: repo.location.clone(),

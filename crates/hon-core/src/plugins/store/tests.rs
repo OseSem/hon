@@ -238,6 +238,7 @@ async fn add_repo_pins_key_and_lists() {
         [SourceRow {
             id: "t".into(),
             name: "T".into(),
+            kind: Kind::Manga,
             lang: "en".into(),
             repo: "Test repo".into(),
             repo_location: want.location.clone(),

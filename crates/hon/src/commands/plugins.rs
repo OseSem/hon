@@ -11,7 +11,7 @@ use anyhow::{Context, bail};
 use crate::cli::{RepoCommand, SourceCommand, TestCall};
 use crate::config::Paths;
 use hon_core::db::Db;
-use hon_core::model::{ChapterNo, ChapterRef, MangaRef};
+use hon_core::model::{ChapterNo, ChapterRef, Kind, MangaRef};
 use hon_core::plugins::index::{Index, IndexLib, IndexSource, valid_lib_name};
 use hon_core::plugins::runtime::{API_VERSION, LibSource, display_text, sha256_hex};
 use hon_core::plugins::source::{LoadOpts, PluginSource};
@@ -139,9 +139,13 @@ fn source_row(row: &SourceRow) -> Vec<String> {
         (Some(v), _) | (None, Some(v)) => format!("v{v}"),
         (None, None) => String::new(),
     };
+    let name = match row.kind {
+        Kind::Manga => row.name.clone(),
+        Kind::Novel => format!("{} (novels)", row.name),
+    };
     vec![
         row.id.clone(),
-        row.name.clone(),
+        name,
         row.lang.clone(),
         version,
         row.repo.clone(),

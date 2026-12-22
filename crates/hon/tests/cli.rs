@@ -558,6 +558,8 @@ fn a_novel_plugin_can_be_tried_indexed_and_installed() {
     repo.sign();
     ok(home.path(), &["repo", "add", repo.path()]);
     ok(home.path(), &["source", "install", "novel"]);
+    let listed = ok(home.path(), &["source", "list"]);
+    assert!(listed.contains("Novel (novels)"), "{listed}");
     let found = ok(home.path(), &["search", "tale"]);
     assert!(found.contains("The Tale"), "{found}");
 }
