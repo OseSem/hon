@@ -18,6 +18,7 @@ mod instance;
 mod local;
 mod look;
 mod menus;
+mod new_version;
 mod reader;
 mod root;
 mod saved_chapters;
@@ -133,12 +134,20 @@ fn space_efficient_malloc() {
 }
 
 fn main() {
+    // Before anything else: an update runs the new version with this to see that it can.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("hon-gui {}", new_version::VERSION);
+        return;
+    }
     #[cfg(target_os = "macos")]
     space_efficient_malloc();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     alloc::map_big_blocks();
     abort_on_panic();
-    std::thread::spawn(reader::kept::sweep);
+    std::thread::spawn(|| {
+        reader::kept::sweep();
+        new_version::sweep();
+    });
     let launch = Launch::parse(std::env::args().skip(1));
     let data = Paths::detect()
         .ok()
@@ -474,6 +483,7 @@ pub enum Pref {
     CoverColors(bool),
     Glass(bool),
     CheckOnStart(bool),
+    CheckVersion(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -616,6 +626,8 @@ pub enum Message {
     CheckUpdates,
     /// A library series as its sources list it now.
     Checked(i64, Box<Looked>),
+    /// A newer hon-gui: looking for one, and installing it.
+    NewVersion(new_version::Msg),
 }
 
 impl Message {
@@ -724,6 +736,7 @@ pub struct App {
     pub checking: Option<Checking>,
     /// New chapters found since the Updates screen was last shown.
     pub unseen: usize,
+    pub new_version: new_version::State,
 }
 
 /// What looking a library series up for new chapters found.
@@ -1045,6 +1058,10 @@ impl App {
             let wait = async { tokio::time::sleep(CHECK_AFTER).await };
             tasks.push(Task::perform(wait, |()| Message::CheckUpdates));
         }
+        // Not in tests, which run what starting does and mustn't ask GitHub.
+        if new_version::ENABLED && !cfg!(test) && app.prefs.check_version {
+            tasks.push(new_version::check(false).map(Message::NewVersion));
+        }
         (app, Task::batch(tasks))
     }
 
@@ -1142,6 +1159,7 @@ impl App {
             updates: Vec::new(),
             checking: None,
             unseen: 0,
+            new_version: new_version::State::default(),
         }
     }
 
@@ -1630,6 +1648,7 @@ impl App {
                     Pref::CoverColors(on) => self.prefs.cover_colors = on,
                     Pref::Glass(on) => self.prefs.glass = on,
                     Pref::CheckOnStart(on) => self.prefs.check_on_start = on,
+                    Pref::CheckVersion(on) => self.prefs.check_version = on,
                     Pref::Tabs(on) => {
                         self.prefs.tabs = on;
                         // Without tabs only the one shown stays open.
@@ -2178,6 +2197,12 @@ impl App {
                 self.prefs.checked_at = Some(hon_core::db::now());
                 self.save_prefs();
                 self.refresh_library()
+            }
+            Message::NewVersion(msg) => {
+                let downloading = self.downloads.pending();
+                self.new_version
+                    .update(msg, downloading, &mut self.notes)
+                    .map(Message::NewVersion)
             }
             Message::SortChapters => {
                 self.newest_first = !self.newest_first;

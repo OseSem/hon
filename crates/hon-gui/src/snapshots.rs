@@ -1803,3 +1803,43 @@ fn downloads() {
     h.send(Message::Nav(Screen::Updates));
     h.shot("updates-narrow");
 }
+
+/// A newer hon in the sidebar and under Settings → About, at each step of installing it.
+/// Build with `--features self-update`, or About leaves it out.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn new_version() {
+    use crate::new_version::{Release, State};
+
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    let release = |here| Release::fake("9.9.9", here);
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::SettingsPane(crate::views::Pane::About));
+    for (name, state) in [
+        ("unknown", State::Unknown),
+        ("newest", State::Newest),
+        ("available", State::Available(release(true))),
+        ("elsewhere", State::Available(release(false))),
+        ("installing", State::Installing(release(true), 42)),
+        (
+            "installed",
+            State::Installed(release(true), PathBuf::from("/nowhere")),
+        ),
+    ] {
+        h.app.new_version = state;
+        h.shot(&format!("new-version-{name}"));
+    }
+    h.size = Size::new(940.0, 620.0);
+    h.app.new_version = State::Available(release(false));
+    h.shot("new-version-narrow");
+    h.app.new_version = State::Installed(release(true), PathBuf::from("/nowhere"));
+    let restart = crate::new_version::Msg::Restart;
+    let _ = h.app.new_version.update(restart, 12, &mut h.app.notes);
+    h.shot("new-version-long-note");
+}
