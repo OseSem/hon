@@ -130,6 +130,14 @@ impl ChapterNo {
     pub fn volume(self) -> Option<f64> {
         self.volume
     }
+
+    /// `Ch 7`, or `Vol 3 Ch 7`.
+    pub fn short(self) -> String {
+        match self.volume {
+            Some(volume) => format!("Vol {volume} Ch {}", self.number),
+            None => format!("Ch {}", self.number),
+        }
+    }
 }
 
 impl fmt::Display for ChapterNo {

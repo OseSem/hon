@@ -34,6 +34,15 @@ pub struct NovelSeries {
     pub title: String,
     /// Ascending, one per number.
     pub volumes: Vec<Volume>,
+    /// Chapters hon downloaded, each in a file of its own.
+    pub chapters: Vec<Single>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Single {
+    pub number: ChapterNo,
+    pub path: PathBuf,
+    pub book: Arc<Book>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,25 +66,69 @@ impl NovelSeries {
             title: self.title.clone(),
             alt_titles: Vec::new(),
             url: self
-                .volumes
-                .first()
-                .map(|v| v.path.display().to_string())
+                .books()
+                .next()
+                .map(|b| b.path.display().to_string())
                 .unwrap_or_default(),
         }
     }
 
-    pub fn chapter_refs(&self) -> Vec<ChapterRef> {
-        self.volumes.iter().flat_map(Volume::chapter_refs).collect()
+    /// The files that can be read, the first volume's first.
+    pub fn books(&self) -> impl Iterator<Item = &Arc<Book>> {
+        let volumes = self.volumes.iter().filter_map(|v| v.book.as_ref().ok());
+        volumes.chain(self.chapters.iter().map(|c| &c.book))
     }
+
+    /// Ascending, one per number: a volume's when a downloaded chapter has the same one.
+    pub fn chapter_refs(&self) -> Vec<ChapterRef> {
+        let volumes = self.volumes.iter().flat_map(Volume::chapter_refs);
+        let singles = self.chapters.iter().map(Single::chapter_ref);
+        let mut chapters: Vec<ChapterRef> = volumes.chain(singles).collect();
+        chapters.sort_by_key(|c| c.number);
+        chapters.dedup_by_key(|c| c.number);
+        chapters
+    }
+}
+
+/// When the file was last changed.
+fn modified(path: &Path) -> Option<jiff::Timestamp> {
+    let at = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    jiff::Timestamp::try_from(at).ok()
+}
+
+impl Single {
+    fn chapter_ref(&self) -> ChapterRef {
+        let first = self.book.chapters.first();
+        ChapterRef {
+            source: id(),
+            id: format!("{}:{}", first.map_or(1, |c| c.number), self.path.display()),
+            number: self.number,
+            title: first.and_then(|c| c.title.clone()),
+            published: modified(&self.path),
+        }
+    }
+}
+
+/// What to call a chapter. Its title says it all in a book, where `number` is only its place in
+/// the contents; a site's may leave the number out.
+pub fn chapter_name(number: ChapterNo, title: Option<&str>, source: &str) -> String {
+    let n = number.value().to_string();
+    let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) else {
+        return format!("Chapter {n}");
+    };
+    let named = title
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .any(|part| part.trim_matches('.') == n);
+    if source == SLUG || number.volume().is_some() || named {
+        return title.to_string();
+    }
+    format!("{n}. {title}")
 }
 
 impl Volume {
     /// A volume that can't be read has one chapter, which says why when it's opened.
     fn chapter_refs(&self) -> Vec<ChapterRef> {
-        let published = fs::metadata(&self.path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| jiff::Timestamp::try_from(t).ok());
+        let published = modified(&self.path);
         let chapter = |number: u32, title: Option<String>| {
             let place = ChapterNo::parse(&number.to_string()).expect("a chapter number");
             ChapterRef {
@@ -335,7 +388,10 @@ impl Found {
     }
 }
 
-fn group(mut found: Vec<Found>) -> Vec<NovelSeries> {
+fn group(found: Vec<Found>) -> Vec<NovelSeries> {
+    let (singles, mut found): (Vec<Found>, Vec<Found>) = found
+        .into_iter()
+        .partition(|f| f.book.as_ref().is_ok_and(|b| b.chapter.is_some()));
     let mut alike: HashMap<String, usize> = HashMap::new();
     for book in &found {
         let name = book.maybe.as_ref().map_or(&book.series, |(name, _)| name);
@@ -365,8 +421,28 @@ fn group(mut found: Vec<Found>) -> Vec<NovelSeries> {
         .map(|(title, books)| NovelSeries {
             title,
             volumes: number_volumes(books),
+            chapters: Vec::new(),
         })
         .collect();
+    for single in singles {
+        let Ok(book) = single.book else { continue };
+        let Some(number) = book.chapter else { continue };
+        let i = *at
+            .entry(normalize_title(&single.series))
+            .or_insert_with(|| {
+                series.push(NovelSeries {
+                    title: single.series.clone(),
+                    volumes: Vec::new(),
+                    chapters: Vec::new(),
+                });
+                series.len() - 1
+            });
+        series[i].chapters.push(Single {
+            number,
+            path: single.path,
+            book,
+        });
+    }
     series.sort_by_cached_key(|s| natural(&s.title));
     series
 }
@@ -567,6 +643,41 @@ mod tests {
 
         source.set_roots(Vec::new());
         assert!(source.chapters(&alone[0]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn downloaded_chapters_fill_in_around_the_volumes() {
+        let library = Library::new();
+        library.titled("Overlord v1.epub", "Overlord, Vol. 1");
+        let single = |file: &str, number: &str| {
+            let metadata = format!(
+                r#"<dc:title>x</dc:title><meta name="calibre:series" content="Overlord"/>
+                <meta name="hon:chapter" content="{number}"/>"#
+            );
+            library.add(file, &metadata);
+        };
+        single("Overlord/b.epub", "2:3");
+        single("Overlord/a.epub", "1:2");
+        assert_eq!(library.listed().await, [series("Overlord", &["1"])]);
+        let manga = &library.source.search("overlord").await.unwrap()[0];
+        let chapters = library.source.chapters(manga).await.unwrap();
+        let numbers: Vec<String> = chapters.iter().map(|c| c.number.to_string()).collect();
+        assert_eq!(numbers, ["1:1", "1:2", "2:3"]);
+        assert!(chapters[1].id.contains("Overlord v1"), "the volume's own");
+        assert!(library.source.text(&chapters[2]).await.is_ok());
+    }
+
+    #[test]
+    fn a_chapters_name_has_its_number_once() {
+        let name = |n: &str, title| chapter_name(ChapterNo::parse_key(n).unwrap(), title, "x");
+        assert_eq!(name("7", None), "Chapter 7");
+        assert_eq!(name("7", Some("  ")), "Chapter 7");
+        assert_eq!(name("7", Some("Tea")), "7. Tea");
+        assert_eq!(name("7", Some("Chapter 7: Tea")), "Chapter 7: Tea");
+        assert_eq!(name("7", Some("17 again")), "7. 17 again");
+        assert_eq!(name("3:7", Some("Tea")), "Tea");
+        let local = chapter_name(ChapterNo::parse("7").unwrap(), Some("Tea"), SLUG);
+        assert_eq!(local, "Tea");
     }
 
     #[tokio::test]

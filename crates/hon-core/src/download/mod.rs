@@ -1,4 +1,5 @@
 pub mod cbz;
+mod epub;
 pub mod pdf;
 
 use std::ffi::OsString;
@@ -11,7 +12,10 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 use futures::{StreamExt, TryStreamExt};
 
-use crate::model::{ChapterNo, ChapterRef};
+pub(crate) use epub::CHAPTER_META;
+pub use epub::{book_title, export};
+
+use crate::model::{ChapterNo, ChapterRef, Kind};
 use crate::sources::Source;
 
 /// What a downloaded chapter is saved as.
@@ -23,11 +27,32 @@ pub enum Format {
     Pdf,
     Cbz,
     Images,
+    /// What a novel's chapters are always saved as, whatever is configured for manga.
+    #[cfg_attr(feature = "clap", clap(skip))]
+    #[serde(skip)]
+    Epub,
+}
+
+impl Format {
+    /// The format for a series of `kind`, with `self` the one configured for manga.
+    pub fn for_kind(self, kind: Kind) -> Format {
+        match kind {
+            Kind::Manga => self,
+            Kind::Novel => Format::Epub,
+        }
+    }
+
+    fn kind(self) -> Kind {
+        match self {
+            Format::Epub => Kind::Novel,
+            _ => Kind::Manga,
+        }
+    }
 }
 
 const MAX_NAME_CHARS: usize = 120;
 /// Linux and macOS cap a file name at 255 bytes, and the chapter's file name adds
-/// " - Ch <n>.pdf.part" to the title.
+/// " - Vol <n> Ch <n>.epub.part" to the title.
 const MAX_NAME_BYTES: usize = 220;
 const PAGES_IN_FLIGHT: usize = 4;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -79,11 +104,12 @@ pub fn chapter_path(
     ch: ChapterNo,
     fmt: Format,
 ) -> PathBuf {
-    let stem = format!("{} - Ch {ch}", sanitize(series_title));
+    let stem = format!("{} - {}", sanitize(series_title), ch.short());
     let name = match fmt {
         Format::Pdf => format!("{stem}.pdf"),
         Format::Cbz => format!("{stem}.cbz"),
         Format::Images => stem,
+        Format::Epub => format!("{stem}.epub"),
     };
     series_dir(download_dir, series_title).join(name)
 }
@@ -103,17 +129,28 @@ pub fn chapter_of(download_dir: &Path, series_title: &str, path: &Path) -> Optio
         return None;
     }
     let name = path.file_name()?.to_str()?;
-    let stem = [".pdf", ".cbz"]
+    let stem = [".pdf", ".cbz", ".epub"]
         .iter()
         .find_map(|ext| name.strip_suffix(ext))
         .unwrap_or(name);
-    let number = stem.strip_prefix(&format!("{} - Ch ", sanitize(series_title)))?;
-    ChapterNo::parse(number)
+    let number = stem.strip_prefix(&format!("{} - ", sanitize(series_title)))?;
+    let parse = |n: &str| ChapterNo::parse(n);
+    match number.strip_prefix("Vol ") {
+        Some(rest) => {
+            let (volume, number) = rest.split_once(" Ch ")?;
+            Some(parse(number)?.in_volume(parse(volume)?))
+        }
+        None => parse(number.strip_prefix("Ch ")?),
+    }
 }
 
-/// Every downloaded chapter of `series_title`, in chapter order, with its file. A chapter
-/// on disk in more than one format is listed once.
-pub fn downloaded(download_dir: &Path, series_title: &str) -> Vec<(ChapterNo, PathBuf)> {
+/// Every downloaded chapter of the manga or novel `series_title`, in chapter order, with its
+/// file. A chapter on disk in more than one format is listed once.
+pub fn downloaded(
+    download_dir: &Path,
+    series_title: &str,
+    kind: Kind,
+) -> Vec<(ChapterNo, PathBuf)> {
     let Ok(entries) = fs::read_dir(series_dir(download_dir, series_title)) else {
         return Vec::new();
     };
@@ -121,6 +158,8 @@ pub fn downloaded(download_dir: &Path, series_title: &str) -> Vec<(ChapterNo, Pa
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.extension().is_none_or(|ext| ext != "part"))
+        // A novel and the manga made from it share a folder.
+        .filter(|p| p.extension().is_some_and(|ext| ext == "epub") == (kind == Kind::Novel))
         .filter_map(|p| Some((chapter_of(download_dir, series_title, &p)?, p)))
         .collect();
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -279,7 +318,8 @@ pub(crate) fn natural(name: &str) -> Vec<(String, u64)> {
     key
 }
 
-/// The chapter's file on disk in any format, preferring `preferred`.
+/// The chapter's file on disk in any format for the kind `preferred` is for, preferring that
+/// one.
 pub fn existing_download(
     download_dir: &Path,
     series_title: &str,
@@ -288,8 +328,27 @@ pub fn existing_download(
 ) -> Option<PathBuf> {
     [preferred, Format::Pdf, Format::Cbz, Format::Images]
         .into_iter()
+        .filter(|fmt| fmt.kind() == preferred.kind())
         .map(|fmt| chapter_path(download_dir, series_title, ch, fmt))
         .find(|path| path.exists())
+}
+
+/// Downloads `ch` of `series_title` from `source` into `dest`, in `fmt`.
+/// `on_progress(done, total)` runs after each page, or each image of a novel's text.
+pub async fn download_chapter(
+    source: &dyn Source,
+    series_title: &str,
+    ch: &ChapterRef,
+    fmt: Format,
+    dest: &Path,
+    on_progress: impl Fn(usize, usize),
+) -> anyhow::Result<()> {
+    if fmt == Format::Epub {
+        return epub::download(source, series_title, ch, dest, on_progress).await;
+    }
+    let pages = fetch_pages(source, ch, on_progress).await?;
+    let dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || write_chapter(&pages, fmt, &dest)).await?
 }
 
 /// Downloads every page of `ch` in order, a few at a time, retrying each page once.
@@ -344,6 +403,7 @@ pub fn write_chapter(pages: &[Vec<u8>], fmt: Format, dest: &Path) -> anyhow::Res
         Format::Pdf => pdf::write_pdf(pages, &part),
         Format::Cbz => cbz::write_cbz(pages, &part),
         Format::Images => write_images(pages, &part),
+        Format::Epub => anyhow::bail!("a novel's chapter has text, not pages"),
     }
     .and_then(|()| {
         if fmt == Format::Images && dest.is_dir() {
@@ -483,7 +543,7 @@ mod tests {
     fn chapter_of_inverts_chapter_path() {
         let dl = Path::new("/dl");
         for n in ["1", "10.5", "190"] {
-            for fmt in [Format::Pdf, Format::Cbz, Format::Images] {
+            for fmt in [Format::Pdf, Format::Cbz, Format::Images, Format::Epub] {
                 let path = chapter_path(dl, "Re:Zero", ch(n), fmt);
                 assert_eq!(chapter_of(dl, "Re:Zero", &path), Some(ch(n)), "{path:?}");
             }
@@ -581,6 +641,28 @@ mod tests {
         names.sort();
         assert_eq!(names, ["001.jpg", "002.png"]);
         assert_eq!(std::fs::read(dest.join("002.png")).unwrap(), pages[1]);
+    }
+
+    #[test]
+    fn a_novels_downloads_stay_apart_from_the_mangas() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = |n: &str| ChapterNo::parse_key(n).unwrap();
+        let path = |n: &str, fmt| chapter_path(dir.path(), "Overlord", key(n), fmt);
+        let novel = path("3:7.5", Format::Epub);
+        assert!(novel.ends_with("Overlord/Overlord - Vol 3 Ch 7.5.epub"));
+        std::fs::create_dir_all(novel.parent().unwrap()).unwrap();
+        for file in [&novel, &path("7", Format::Epub), &path("7", Format::Cbz)] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let found = |kind| -> Vec<ChapterNo> {
+            let all = downloaded(dir.path(), "Overlord", kind);
+            all.into_iter().map(|(n, _)| n).collect()
+        };
+        assert_eq!(found(Kind::Novel), [key("3:7.5"), key("7")]);
+        assert_eq!(found(Kind::Manga), [key("7")]);
+        let find = |fmt| existing_download(dir.path(), "Overlord", key("7"), fmt);
+        assert_eq!(find(Format::Epub), Some(path("7", Format::Epub)));
+        assert_eq!(find(Format::Pdf), Some(path("7", Format::Cbz)));
     }
 
     #[test]
@@ -721,12 +803,12 @@ mod tests {
         let series = series_dir(dir.path(), "T");
         fs::write(series.join("T - Ch 4.cbz.part"), b"half").unwrap();
         fs::write(series.join("notes.txt"), b"x").unwrap();
-        let found: Vec<String> = downloaded(dir.path(), "T")
+        let found: Vec<String> = downloaded(dir.path(), "T", Kind::Manga)
             .iter()
             .map(|(n, _)| n.to_string())
             .collect();
         assert_eq!(found, ["2", "2.5", "10"]);
-        assert!(downloaded(dir.path(), "Nothing").is_empty());
+        assert!(downloaded(dir.path(), "Nothing", Kind::Manga).is_empty());
     }
 
     #[test]

@@ -14,6 +14,7 @@ use roxmltree::{Document, Node, ParsingOptions};
 use scraper::{ElementRef, Selector};
 use zip::ZipArchive;
 
+use crate::download::CHAPTER_META;
 use crate::model::{ChapterNo, PageRef};
 use crate::plugins::host::html;
 use crate::plugins::runtime::display_text;
@@ -45,6 +46,8 @@ pub struct Book {
     /// The series it says it belongs to, and its number there.
     pub series: Option<String>,
     pub volume: Option<ChapterNo>,
+    /// Set in a file that's one chapter hon downloaded, not a whole book.
+    pub chapter: Option<ChapterNo>,
     /// In reading order.
     pub chapters: Vec<BookChapter>,
     /// The text files in reading order, by their names in the zip.
@@ -107,6 +110,7 @@ impl Book {
             authors: package.authors,
             series: package.series,
             volume: package.volume,
+            chapter: package.chapter,
             chapters,
             files,
             cover: package.cover,
@@ -354,6 +358,7 @@ struct Package {
     authors: Vec<String>,
     series: Option<String>,
     volume: Option<ChapterNo>,
+    chapter: Option<ChapterNo>,
     cover: Option<String>,
     items: Vec<Item>,
     /// The text files' names in reading order, and whether each is part of it or only linked to.
@@ -400,6 +405,7 @@ impl Package {
                 .and_then(|t| ChapterNo::parse(&t));
         }
         package.series = package.series.filter(|s| !s.is_empty());
+        package.chapter = named(CHAPTER_META).and_then(ChapterNo::parse_key);
 
         for item in elements("item") {
             let attribute = |name| item.attribute(name).unwrap_or_default().to_string();
