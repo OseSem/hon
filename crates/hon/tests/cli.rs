@@ -528,7 +528,7 @@ fn a_novel_plugin_can_be_tried_indexed_and_installed() {
     let repo = Repo::new();
     let novel = r#"return {
         id = "novel", name = "Novel", lang = "en", api = 2, kind = "novel",
-        search = function() return {} end,
+        search = function() return { { id = "t", title = "The Tale", url = "https://x.test/t" } } end,
         chapters = function()
             return { { id = "a", volume = 1, title = "Prologue" }, { id = "b", volume = 1, number = 1 } }
         end,
@@ -558,12 +558,8 @@ fn a_novel_plugin_can_be_tried_indexed_and_installed() {
     repo.sign();
     ok(home.path(), &["repo", "add", repo.path()]);
     ok(home.path(), &["source", "install", "novel"]);
-    let out = hon_in(home.path(), &["search", "x"]);
-    assert!(
-        stderr(&out).contains("No sources installed"),
-        "{}",
-        stderr(&out)
-    );
+    let found = ok(home.path(), &["search", "tale"]);
+    assert!(found.contains("The Tale"), "{found}");
 }
 
 #[test]
