@@ -16,6 +16,8 @@ use gpui::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div, px,
 };
+use hon_core::model::ChapterRef;
+use hon_core::novels;
 
 use super::common::{column, count_badge, row};
 use super::{SIDEBAR_W, TITLEBAR};
@@ -111,6 +113,16 @@ impl TopbarProps {
     }
 }
 
+/// Where in its series a tab is. The chapters of a book have only the names it gives them.
+fn place(ch: &ChapterRef) -> String {
+    match &ch.title {
+        Some(title) if ch.source.slug() == novels::SLUG && ch.number.volume().is_none() => {
+            title.clone()
+        }
+        _ => format!("{:#}", ch.number),
+    }
+}
+
 impl TabStripProps {
     fn of(app: &App) -> TabStripProps {
         let tabs = app
@@ -121,7 +133,7 @@ impl TabStripProps {
             .map(|(i, t)| {
                 let title = t.series.series.title.clone();
                 let label = match &t.reader {
-                    Some(reader) => format!("{title} · {:#}", reader.chapter().number),
+                    Some(reader) => format!("{title} · {}", place(reader.chapter())),
                     None => title.clone(),
                 };
                 let art = app.cover(t.series.series.kind(), &title);

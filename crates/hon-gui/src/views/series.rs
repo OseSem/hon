@@ -853,7 +853,7 @@ fn export_button(app: &App, view: &SeriesView) -> Option<AnyElement> {
         .source
         .as_ref()
         .is_some_and(|s| s.slug() != novels::SLUG);
-    let some = !view.downloads.is_empty() || view.chapters().iter().any(alone);
+    let some = !view.downloads.is_empty() || in_parts(view.chapters());
     if app.exporting.is_some() || !(online || some) {
         return None;
     }
@@ -878,9 +878,13 @@ fn export_button(app: &App, view: &SeriesView) -> Option<AnyElement> {
     )
 }
 
-/// Whether the chapter is in a file of its own, as hon downloads them.
-fn alone(ch: &ChapterRef) -> bool {
-    ch.source.slug() == novels::SLUG && ch.number.volume().is_none()
+/// Whether chapters are in files of their own, as hon downloads them. A book that isn't a
+/// numbered volume has all its chapters in one file.
+fn in_parts(chapters: &[ChapterRef]) -> bool {
+    let loose = chapters.iter().filter(|c| c.number.volume().is_none());
+    let mut files = loose.filter_map(novels::chapter_file);
+    let first = files.next();
+    files.any(|f| Some(&f) != first.as_ref())
 }
 
 /// The volume chapter `i` is in: its cover, and how much of it is read. Folds its chapters.
@@ -1537,6 +1541,23 @@ mod tests {
     use crate::local;
 
     static SIBLING_RENDERS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn a_book_in_one_file_has_no_parts() {
+        let chapter = |number: &str, id: &str| ChapterRef {
+            source: hon_core::model::SourceId::new(novels::SLUG, "On disk"),
+            id: id.into(),
+            number: ChapterNo::parse_key(number).unwrap(),
+            title: None,
+            published: None,
+        };
+        let book = [chapter("1", "1:/a.epub"), chapter("2", "2:/a.epub")];
+        assert!(!in_parts(&book));
+        let volumes = [chapter("1:1", "1:/a.epub"), chapter("2:1", "1:/b.epub")];
+        assert!(!in_parts(&volumes));
+        let downloaded = [chapter("1", "1:/a.epub"), chapter("2", "1:/b.epub")];
+        assert!(in_parts(&downloaded));
+    }
 
     /// Stands in for the shell's cached parts beside the page.
     struct Sibling;

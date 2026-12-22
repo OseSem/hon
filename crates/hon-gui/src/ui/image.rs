@@ -824,11 +824,18 @@ impl Cache {
     }
 }
 
+/// Goes by what's in the file: a novel's pictures are kept without an extension.
+fn open(path: &Path) -> image::ImageResult<image::DynamicImage> {
+    image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()
+}
+
 /// Decodes `picture` at the size it's drawn: the biggest of `asks`, each pixels wanted with a
 /// fit, or its own size when that's smaller. Says whether it's at its own size.
 fn decode(picture: &Picture, asks: &[(Size<u32>, Fit)]) -> Decoded {
     let decoded = match picture {
-        Picture::Path(p, _) => image::open(p).map_err(|e| format!("{}: {e}", p.display())),
+        Picture::Path(p, _) => open(p).map_err(|e| format!("{}: {e}", p.display())),
         Picture::Bytes(b) => image::load_from_memory(&b.data).map_err(|e| e.to_string()),
         Picture::Rgba(p) => return Ok((p.image.clone(), true)),
     }
@@ -895,6 +902,18 @@ mod tests {
         assert_eq!(first, Picture::from_path(&file));
         image::RgbaImage::new(3, 3).save(&file).unwrap();
         assert_ne!(first, Picture::from_path(&file));
+    }
+
+    #[test]
+    fn a_file_needs_no_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("7");
+        image::RgbaImage::new(3, 2)
+            .save_with_format(&file, image::ImageFormat::Png)
+            .unwrap();
+        let ask = (size(3, 2), Fit::Contain);
+        let (image, _) = decode(&Picture::from_path(&file), &[ask]).unwrap();
+        assert_eq!(image.size(0), size(DevicePixels(3), DevicePixels(2)));
     }
 
     fn image(side: u32) -> Arc<RenderImage> {
