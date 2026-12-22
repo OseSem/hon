@@ -216,6 +216,8 @@ pub fn speakable(text: &str) -> bool {
 
 /// Reads `paragraphs` aloud, each with a number to know it by. Dropping the stream stops
 /// it. Needs the tokio runtime.
+// Tests of the reader pretend instead, so only macOS's own test calls this.
+#[cfg_attr(test, allow(dead_code))]
 pub fn speak(paragraphs: Vec<(usize, String)>, voice: Voice) -> impl Stream<Item = Event> + Send {
     let (tx, rx): (_, Receiver<Event>) = channel(4);
     let work = async move {
