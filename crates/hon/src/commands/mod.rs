@@ -1038,7 +1038,7 @@ fn ambiguous(query: &str, groups: &[TitleGroup]) -> anyhow::Error {
     anyhow!(msg)
 }
 
-/// Downloads `chapters` from `source` into `folder`'s directory, skipping ones already on
+/// Downloads `chapters` from `source` into the directory of the series titled `folder`, skipping ones already on
 /// disk. A failed chapter is reported and skipped; returns how many failed. `live` shows
 /// `\rCh N  12/38` while each chapter downloads.
 async fn fetch_chapters(
@@ -1269,7 +1269,8 @@ pub(crate) mod tests {
         let (dir, mut ctx) = ctx(Vec::new());
         let folder = ctx.config.download_dir.join("Overlord");
         let manga = chapter_path(&ctx.config.download_dir, "Overlord", no("1"), Format::Cbz);
-        write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, &manga).unwrap();
+        let info = hon_core::comicinfo::NOTHING;
+        write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, &manga, &info).unwrap();
         for volume in 1..=2 {
             let metadata = format!("<dc:title>Overlord, Vol. {volume}</dc:title>");
             let path = folder.join(format!("Overlord v{volume}.epub"));
@@ -1603,7 +1604,13 @@ pub(crate) mod tests {
         let (_dir, ctx) = ctx(vec![md.clone(), mk.clone()]);
         let dl = ctx.config.download_dir.clone();
         let existing = chapter_path(&dl, "Solo Leveling", no("2"), Format::Cbz);
-        write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, &existing).unwrap();
+        write_chapter(
+            &[test_images::jpeg_rgb()],
+            Format::Cbz,
+            &existing,
+            &hon_core::comicinfo::NOTHING,
+        )
+        .unwrap();
 
         let range = parse_range("1-4").unwrap();
         let mut out = Vec::new();

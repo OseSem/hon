@@ -1,5 +1,7 @@
 pub mod app;
+mod kitty;
 mod novel;
+pub mod page;
 pub mod ui;
 
 use std::collections::BTreeSet;
@@ -11,10 +13,9 @@ use std::time::SystemTime;
 use anyhow::{Context, anyhow, bail};
 use crossterm::event::{Event, EventStream};
 use futures::StreamExt;
-use image::DynamicImage;
 use ratatui::DefaultTerminal;
 use ratatui_image::picker::Picker;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::MissedTickBehavior;
 
 use crate::commands::track::{self, Choice, Tracking};
@@ -30,7 +31,8 @@ use hon_core::search::{TitleGroup, search_all};
 use hon_core::sources::{Source, http_client};
 use hon_core::suggest::{ANILIST, MANGADEX, Suggester};
 use hon_core::track::{ANILIST as TRACKER, Unit};
-use ui::PageView;
+use page::Page;
+use ui::{Encoded, PageView};
 
 pub enum Start {
     Search,
@@ -57,7 +59,10 @@ pub async fn run(ctx: Ctx, start: Start) -> anyhow::Result<()> {
     // Asks the terminal which image protocol and font size it has; must happen before
     // the event stream starts reading stdin.
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-    let result = event_loop(&mut terminal, ctx, start, picker).await;
+    let (encoded_tx, encoded) = unbounded_channel();
+    let mut view = PageView::new(picker, encoded_tx);
+    let result = event_loop(&mut terminal, ctx, start, &mut view, encoded).await;
+    let _ = view.clear(terminal.backend_mut());
     ratatui::restore();
     // Queued progress goes out with the terminal back, so a slow AniList shows as a note
     // rather than a frozen screen.
@@ -73,7 +78,8 @@ async fn event_loop(
     terminal: &mut DefaultTerminal,
     ctx: Ctx,
     start: Start,
-    picker: Picker,
+    view: &mut PageView,
+    mut encoded: UnboundedReceiver<Encoded>,
 ) -> anyhow::Result<Option<Tracking>> {
     let reader_mode = ctx.config.reader;
     let viewer_reports_progress = opencomic::is_opencomic(ctx.config.viewer.as_deref());
@@ -88,8 +94,6 @@ async fn event_loop(
             std::mem::replace(&mut *taken, unbounded_channel().1)
         },
     );
-    let (encoded_tx, mut encoded) = unbounded_channel();
-    let mut view = PageView::new(picker, encoded_tx);
     let mut terminal_events = EventStream::new();
     let mut follow_tick = tokio::time::interval(FOLLOW_INTERVAL);
     follow_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -116,15 +120,17 @@ async fn event_loop(
                 effects.extend(app.update(ev));
             }
         }
-        terminal.draw(|f| ui::draw(f, &mut app, &mut view))?;
+        terminal.draw(|f| ui::draw(f, &mut app, view))?;
         let ev = tokio::select! {
             Some(done) = results.recv() => match runtime.current(done) {
                 Some(ev) => ev,
                 None => continue,
             },
             Some(page) = encoded.recv() => {
-                view.finished(page);
-                continue;
+                match view.finished(page, terminal.backend_mut())? {
+                    Some(ev) => ev,
+                    None => continue,
+                }
             }
             Some(note) = notes.recv() => AppEvent::Error(note),
             _ = follow_tick.tick(), if viewer_reports_progress => {
@@ -622,13 +628,10 @@ impl Runtime {
     }
 }
 
-/// Fetches a page and decodes it on a blocking thread.
-async fn fetch_image(src: Arc<dyn Source>, page: PageRef) -> anyhow::Result<Arc<DynamicImage>> {
+/// Fetches a page and reads its size.
+async fn fetch_image(src: Arc<dyn Source>, page: PageRef) -> anyhow::Result<Arc<Page>> {
     let bytes = novels::image(src.as_ref(), &page).await?;
-    tokio::task::spawn_blocking(move || image::load_from_memory(&bytes))
-        .await?
-        .map(Arc::new)
-        .context("not an image")
+    Page::new(bytes).map(Arc::new).context("not an image")
 }
 
 /// `Downloaded`, then `Opened` when asked to open the file in the viewer.
@@ -872,7 +875,7 @@ mod tests {
         runtime.execute(Effect::FetchPage(alpha(), 0, page("p")), &app);
         match runtime.current(next(&mut rx).await) {
             Some(AppEvent::PageLoaded(0, Ok(image))) => {
-                assert_eq!((image.width(), image.height()), (40, 60));
+                assert_eq!((image.width, image.height), (40, 60));
             }
             other => panic!("{other:?}"),
         }

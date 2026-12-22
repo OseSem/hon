@@ -15,6 +15,7 @@ use futures::{StreamExt, TryStreamExt};
 pub(crate) use epub::CHAPTER_META;
 pub use epub::{book_title, export};
 
+use crate::comicinfo::ComicInfo;
 use crate::model::{ChapterNo, ChapterRef, Kind};
 use crate::sources::Source;
 
@@ -347,8 +348,9 @@ pub async fn download_chapter(
         return epub::download(source, series_title, ch, dest, on_progress).await;
     }
     let pages = fetch_pages(source, ch, on_progress).await?;
+    let info = ComicInfo::of(series_title, ch, source);
     let dest = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || write_chapter(&pages, fmt, &dest)).await?
+    tokio::task::spawn_blocking(move || write_chapter(&pages, fmt, &dest, &info)).await?
 }
 
 /// Downloads every page of `ch` in order, a few at a time, retrying each page once.
@@ -391,8 +393,13 @@ pub async fn fetch_pages(
 }
 
 /// Writes to a `.part` sibling and renames it into place, so a failed write
-/// never leaves anything that looks downloaded.
-pub fn write_chapter(pages: &[Vec<u8>], fmt: Format, dest: &Path) -> anyhow::Result<()> {
+/// never leaves anything that looks downloaded. Only a cbz has a place for `info`.
+pub fn write_chapter(
+    pages: &[Vec<u8>],
+    fmt: Format,
+    dest: &Path,
+    info: &ComicInfo,
+) -> anyhow::Result<()> {
     ensure!(!pages.is_empty(), "chapter has no pages");
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -401,7 +408,7 @@ pub fn write_chapter(pages: &[Vec<u8>], fmt: Format, dest: &Path) -> anyhow::Res
     remove_path(&part);
     let result = match fmt {
         Format::Pdf => pdf::write_pdf(pages, &part),
-        Format::Cbz => cbz::write_cbz(pages, &part),
+        Format::Cbz => cbz::write_cbz(pages, info, &part),
         Format::Images => write_images(pages, &part),
         Format::Epub => anyhow::bail!("a novel's chapter has text, not pages"),
     }
@@ -492,6 +499,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::comicinfo::NOTHING;
     use crate::model::test_ids::*;
     use crate::model::{MangaRef, PageRef, SourceId};
 
@@ -535,7 +543,7 @@ mod tests {
         assert_eq!(read_chapter(&cbt).unwrap(), images, "in natural order");
 
         let cbz = dir.path().join("c.CBZ");
-        write_chapter(&images, Format::Cbz, &cbz).unwrap();
+        write_chapter(&images, Format::Cbz, &cbz, &NOTHING).unwrap();
         assert_eq!(read_chapter(&cbz).unwrap(), images);
     }
 
@@ -618,7 +626,10 @@ mod tests {
             (Format::Images, "c"),
         ] {
             let dest = dir.path().join("series").join(name);
-            assert!(write_chapter(&pages, fmt, &dest).is_err(), "{fmt:?}");
+            assert!(
+                write_chapter(&pages, fmt, &dest, &NOTHING).is_err(),
+                "{fmt:?}"
+            );
             assert!(!dest.exists(), "{fmt:?}");
         }
         let left: Vec<_> = std::fs::read_dir(dir.path().join("series"))
@@ -633,7 +644,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("s").join("s - Ch 1");
         let pages = vec![test_images::jpeg_rgb(), test_images::png()];
-        write_chapter(&pages, Format::Images, &dest).unwrap();
+        write_chapter(&pages, Format::Images, &dest, &NOTHING).unwrap();
         let mut names: Vec<_> = std::fs::read_dir(&dest)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -671,12 +682,12 @@ mod tests {
         let find = |n: &str, preferred| existing_download(dir.path(), "Re:Zero", ch(n), preferred);
         assert_eq!(find("3", Format::Pdf), None);
         let cbz = chapter_path(dir.path(), "Re:Zero", ch("3"), Format::Cbz);
-        write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, &cbz).unwrap();
+        write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, &cbz, &NOTHING).unwrap();
         assert_eq!(find("3", Format::Images), Some(cbz.clone()));
         assert_eq!(find("4", Format::Cbz), None);
 
         let pdf = chapter_path(dir.path(), "Re:Zero", ch("3"), Format::Pdf);
-        write_chapter(&[test_images::jpeg_rgb()], Format::Pdf, &pdf).unwrap();
+        write_chapter(&[test_images::jpeg_rgb()], Format::Pdf, &pdf, &NOTHING).unwrap();
         assert_eq!(find("3", Format::Cbz), Some(cbz));
         assert_eq!(find("3", Format::Images), Some(pdf));
     }
@@ -690,6 +701,9 @@ mod tests {
     impl Source for FakeSource {
         fn id(&self) -> SourceId {
             alpha()
+        }
+        fn language(&self) -> Option<&str> {
+            Some("en")
         }
         async fn search(&self, _: &str) -> anyhow::Result<Vec<MangaRef>> {
             unimplemented!()
@@ -752,7 +766,7 @@ mod tests {
         ];
         for fmt in [Format::Pdf, Format::Cbz, Format::Images] {
             let dest = chapter_path(dir.path(), "Some Title", ch("3"), fmt);
-            write_chapter(&pages, fmt, &dest).unwrap();
+            write_chapter(&pages, fmt, &dest, &NOTHING).unwrap();
             let back = read_chapter(&dest).unwrap();
             assert_eq!(back.len(), 3, "{fmt:?}");
             assert_eq!(
@@ -773,7 +787,7 @@ mod tests {
         let pages = vec![test_images::jpeg_rgb(), test_images::png()];
         for fmt in [Format::Pdf, Format::Cbz, Format::Images] {
             let dest = chapter_path(dir.path(), "T", ch("1"), fmt);
-            write_chapter(&pages, fmt, &dest).unwrap();
+            write_chapter(&pages, fmt, &dest, &NOTHING).unwrap();
             let mut chapter = Chapter::open(&dest).unwrap();
             assert_eq!(chapter.len(), 2, "{fmt:?}");
             assert!(chapter.page(2).is_err(), "{fmt:?}");
@@ -798,7 +812,13 @@ mod tests {
             ("2", Format::Cbz),
             ("2.5", Format::Images),
         ] {
-            write_chapter(&page, fmt, &chapter_path(dir.path(), "T", ch(n), fmt)).unwrap();
+            write_chapter(
+                &page,
+                fmt,
+                &chapter_path(dir.path(), "T", ch(n), fmt),
+                &NOTHING,
+            )
+            .unwrap();
         }
         let series = series_dir(dir.path(), "T");
         fs::write(series.join("T - Ch 4.cbz.part"), b"half").unwrap();
@@ -824,5 +844,33 @@ mod tests {
         let path = dir.path().join("x.txt");
         fs::write(&path, b"x").unwrap();
         assert!(read_chapter(&path).is_err());
+    }
+
+    /// What hon writes, hon's Local source reads.
+    #[tokio::test]
+    async fn a_downloaded_cbz_says_what_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = FakeSource {
+            pages: 1,
+            failed_once: AtomicBool::new(true),
+        };
+        let chapter = ChapterRef {
+            number: ch("10.5"),
+            title: Some("Rem & Ram".into()),
+            ..chapter_ref()
+        };
+        let info = ComicInfo::of("Re:Zero", &chapter, &source);
+        assert_eq!(info.language.as_deref(), Some("en"));
+        let path = chapter_path(dir.path(), "Re:Zero", chapter.number, Format::Cbz);
+        write_chapter(&[test_images::png()], Format::Cbz, &path, &info).unwrap();
+        assert_eq!(ComicInfo::read(&path), Some(info));
+
+        let local = crate::local::LocalSource::new(vec![dir.path().to_path_buf()]);
+        let found = local.search("re zero").await.unwrap();
+        assert_eq!(found[0].title, "Re:Zero");
+        let chapters = local.chapters(&found[0]).await.unwrap();
+        assert_eq!(chapters[0].number, chapter.number);
+        assert_eq!(chapters[0].title, chapter.title);
+        assert_eq!(local.pages(&chapters[0]).await.unwrap().len(), 1);
     }
 }

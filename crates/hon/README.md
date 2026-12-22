@@ -215,8 +215,22 @@ library folder:
 - `cover.jpg`, `folder.jpg` or `poster.jpg` in a series folder is its cover in hon-gui
 
 Chapter numbers come from file names like `Series - Ch 12`, `c012`, `Chapter 10.5`, `#7`,
-`Vol 3` or a bare `012`. When a name has no number, or two names share one, hon numbers the
-chapters in name order instead.
+`Vol 3` or a bare `012`. When a name has no number, or two names share one, hon takes the
+number from the `ComicInfo.xml` in that file. If that leaves any chapter without a number of
+its own, hon numbers them all in name order instead.
+
+hon reads `ComicInfo.xml` from `.cbz` and `.zip` files and from image folders:
+
+- `Number` only fills in for names that don't work, as above. Your reading progress is kept
+  by chapter number, so a number in the file name always wins.
+- `Title` is the chapter's title, unless the name already gives one, like `Vol 3`.
+- `Series` puts back characters a folder name can't hold, so `Re_Zero` shows as `Re:Zero`.
+  A series filed under a different title keeps its folder's name, and with it your progress.
+
+A missing, broken or oversized `ComicInfo.xml` changes nothing. The `.cbz` files hon
+downloads have one, with the series, chapter number, title and language, so Komga, Kavita
+and YACReader show them right. It doesn't state a reading direction, because sources don't
+tell hon. Files you downloaded with an older hon stay as they are.
 
 hon reads `.cbz`, `.zip`, `.pdf` and image folders itself. For `.cbr`, `.cb7` and `.cbt` it
 runs `bsdtar`, which ships with macOS and with Windows 10 and later. On Linux, install

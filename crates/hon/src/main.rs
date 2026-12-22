@@ -10,10 +10,25 @@ use hon::tui::{self, Start};
 use hon_core::db::Db;
 use hon_core::plugins::store::Store;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: hon_core::alloc::Alloc = hon_core::alloc::Alloc;
+
+fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    hon_core::alloc::map_big_blocks();
     abort_on_panic();
-    match run(Cli::parse()).await {
+    let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    if matches!(cli.command, None | Some(Command::Read { .. })) {
+        hon_core::alloc::space_efficient_malloc();
+    }
+    start(cli)
+}
+
+#[tokio::main]
+async fn start(cli: Cli) -> ExitCode {
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");

@@ -1,19 +1,26 @@
-use std::sync::{Arc, mpsc};
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use image::DynamicImage;
-use image::imageops::FilterType;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
-use ratatui_image::picker::Picker;
-use ratatui_image::protocol::StatefulProtocol;
-use ratatui_image::{FontSize, Resize, ResizeEncodeRender};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::Protocol;
+use ratatui_image::protocol::halfblocks::Halfblocks;
+use ratatui_image::protocol::iterm2::Iterm2;
+use ratatui_image::protocol::sixel::Sixel;
+use ratatui_image::{FontSize, Image};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::app::{App, Fit, PageImage, Screen, is_strip};
+use super::app::{App, AppEvent, Fit, PageImage, Screen};
+use super::kitty::{self, Upload};
 use super::novel::{RowKind, TextView};
+use super::page::{Page, Scaled};
 use crate::commands::{gaps_text, latest_text, novel_tag, track, updated_text};
 use crate::config::Reader;
 use hon_core::db::Progress;
@@ -41,8 +48,6 @@ const READER_HINTS: &str = "←/→ page  f fit  o viewer  q back";
 const HINTS_GAP: usize = 6;
 /// Fewest characters of the title kept to make room for the reader's key hints.
 const MIN_TITLE: usize = 4;
-/// Pages are scaled up or down to fill the area, smoothly.
-const RESIZE: Resize = Resize::Scale(Some(FilterType::Triangle));
 /// Width `Ch N  <title>` is padded or cut to, before the dim annotations.
 const LABEL_WIDTH: usize = 33;
 /// Rows kept visible above and below the chapter cursor.
@@ -663,6 +668,8 @@ fn draw_modal(f: &mut Frame, lines: Vec<Line>) {
         .border_type(BorderType::Rounded)
         .border_style(Color::Blue)
         .padding(Padding::horizontal(1));
+    // A novel's text is under its contents.
+    f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -685,24 +692,49 @@ struct ViewKey {
 /// A page scaled and encoded for the terminal by the view's worker thread.
 pub struct Encoded {
     key: ViewKey,
-    protocol: Result<StatefulProtocol, String>,
+    result: Result<Drawn, Failure>,
+}
+
+/// A page ready to be drawn.
+struct Drawn {
+    protocol: Protocol,
+    /// The page itself, when it's sent on its own rather than drawn into the cells.
+    upload: Option<Upload>,
+}
+
+enum Failure {
+    /// The image is broken; fetching it again may help.
+    Decode(String),
+    Encode(String),
 }
 
 struct Job {
     key: ViewKey,
-    image: Arc<DynamicImage>,
+    page: Arc<Page>,
     /// Source rows `(top, height)` to show, when fitting to width.
     rows: Option<(u32, u32)>,
 }
 
-/// Draws the current page. Scaling and encoding happen on a worker thread, so the event
-/// loop never waits on them: a page appears once its `Encoded` comes back through
+/// What's on screen, or why it couldn't be drawn.
+struct Shown {
+    key: ViewKey,
+    protocol: Result<Protocol, String>,
+    /// The image the terminal holds for it.
+    image: Option<u32>,
+}
+
+/// A page that scrolls is kept decoded this long after it was last drawn, so scrolling on
+/// doesn't decode it every time.
+const KEEP_DECODED: Duration = Duration::from_secs(1);
+
+/// Draws the current page. Decoding, scaling and encoding happen on a worker thread, so the
+/// event loop never waits on them: a page appears once its `Encoded` comes back through
 /// `finished`, and a resize asks for a new encoding.
 pub struct PageView {
     picker: Picker,
     jobs: mpsc::Sender<Job>,
     requested: Option<ViewKey>,
-    shown: Option<Encoded>,
+    shown: Option<Shown>,
 }
 
 impl PageView {
@@ -710,17 +742,7 @@ impl PageView {
         let (jobs, queue) = mpsc::channel::<Job>();
         let worker_picker = picker.clone();
         // Ends when the view (the only sender) is dropped.
-        std::thread::spawn(move || {
-            while let Ok(mut job) = queue.recv() {
-                // Only the newest request matters.
-                while let Ok(newer) = queue.try_recv() {
-                    job = newer;
-                }
-                if done.send(encode(&worker_picker, job)).is_err() {
-                    break;
-                }
-            }
-        });
+        std::thread::spawn(move || work(&worker_picker, &queue, &done));
         PageView {
             picker,
             jobs,
@@ -729,9 +751,46 @@ impl PageView {
         }
     }
 
-    pub fn finished(&mut self, encoded: Encoded) {
-        if self.requested.as_ref() == Some(&encoded.key) {
-            self.shown = Some(encoded);
+    /// Takes in an encoded page and sends the terminal its image, if it's still wanted. A
+    /// broken one comes back as an event.
+    pub fn finished(
+        &mut self,
+        encoded: Encoded,
+        out: &mut impl Write,
+    ) -> io::Result<Option<AppEvent>> {
+        let Encoded { key, result } = encoded;
+        if self.requested.as_ref() != Some(&key) {
+            return Ok(None);
+        }
+        self.clear(out)?;
+        let (protocol, image) = match result {
+            Ok(drawn) => {
+                let image = drawn.upload.as_ref().map(|u| u.id);
+                if let Some(upload) = drawn.upload {
+                    upload.send(out)?;
+                }
+                (Ok(drawn.protocol), image)
+            }
+            Err(Failure::Encode(e)) => (Err(e), None),
+            Err(Failure::Decode(e)) => {
+                // Fetched again, the page has the same key.
+                self.requested = None;
+                return Ok(Some(AppEvent::PageBroken(key.page.ch, key.page.page, e)));
+            }
+        };
+        self.shown = Some(Shown {
+            key,
+            protocol,
+            image,
+        });
+        Ok(None)
+    }
+
+    /// Forgets the page on screen, and has the terminal forget it.
+    pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
+        match self.shown.take().and_then(|shown| shown.image) {
+            Some(id) => kitty::delete(id, self.picker.tmux_detected(), out),
+            None => Ok(()),
         }
     }
 
@@ -739,8 +798,8 @@ impl PageView {
         &mut self,
         f: &mut Frame,
         area: Rect,
-        page: PageId,
-        image: &Arc<DynamicImage>,
+        id: PageId,
+        page: &Arc<Page>,
         fit: Fit,
         scroll: &mut u16,
     ) -> u16 {
@@ -754,17 +813,17 @@ impl PageView {
                 (area, None, 0)
             }
             Fit::Width => {
-                let area = if is_strip(image) {
+                let area = if page.is_strip() {
                     strip_area(area, font)
                 } else {
                     area
                 };
-                let (rows, max) = crop_rows(image.width(), image.height(), area, font, scroll);
+                let (rows, max) = crop_rows(page.width, page.height, area, font, scroll);
                 (area, Some(rows), max)
             }
         };
         let key = ViewKey {
-            page,
+            page: id,
             fit,
             scroll: *scroll,
             area: area.as_size(),
@@ -773,27 +832,29 @@ impl PageView {
             self.requested = Some(key.clone());
             let job = Job {
                 key: key.clone(),
-                image: Arc::clone(image),
+                page: Arc::clone(page),
                 rows,
             };
             // The worker only stops once this view is dropped.
             let _ = self.jobs.send(job);
         }
-        match &mut self.shown {
-            Some(Encoded {
+        match &self.shown {
+            Some(Shown {
                 key: shown,
                 protocol: Ok(protocol),
+                ..
             }) if *shown == key => {
-                let size = protocol.size_for(RESIZE, area.as_size());
+                let size = protocol.size();
                 let rect = area.centered(
                     Constraint::Length(size.width),
                     Constraint::Length(size.height),
                 );
-                protocol.render(rect, f.buffer_mut());
+                f.render_widget(Image::new(protocol), rect);
             }
-            Some(Encoded {
+            Some(Shown {
                 key: shown,
                 protocol: Err(e),
+                ..
             }) if *shown == key => {
                 let line = Line::raw(format!("couldn't draw page {}: {e}", key.page.page + 1));
                 draw_message(f, area, line);
@@ -818,22 +879,72 @@ fn strip_area(area: Rect, font: FontSize) -> Rect {
     area.centered_horizontally(Constraint::Length(columns))
 }
 
-fn encode(picker: &Picker, job: Job) -> Encoded {
-    let image = match job.rows {
-        Some((top, height)) => job.image.crop_imm(0, top, job.image.width(), height),
-        None => DynamicImage::clone(&job.image),
-    };
-    let mut protocol = picker.new_resize_protocol(image);
-    let size = protocol.size_for(RESIZE, job.key.area);
-    protocol.resize_encode(&RESIZE, size);
-    let protocol = match protocol.last_encoding_result() {
-        Some(Err(e)) => Err(e.to_string()),
-        _ => Ok(protocol),
-    };
-    Encoded {
-        key: job.key,
-        protocol,
+/// Encodes the jobs `queue` brings, until its sender is gone.
+fn work(picker: &Picker, queue: &mpsc::Receiver<Job>, done: &UnboundedSender<Encoded>) {
+    let mut kept: Option<(PageId, DynamicImage)> = None;
+    loop {
+        let job = if kept.is_some() {
+            queue.recv_timeout(KEEP_DECODED)
+        } else {
+            queue.recv().map_err(RecvTimeoutError::from)
+        };
+        // Only the newest request matters.
+        let job = match job {
+            Ok(job) => queue.try_iter().last().unwrap_or(job),
+            Err(RecvTimeoutError::Timeout) => {
+                kept = None;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let same_page = kept.take().filter(|(page, _)| *page == job.key.page);
+        let image = match same_page {
+            Some((_, image)) => Ok(image),
+            None => job.page.decode(),
+        };
+        let result = match image {
+            Ok(image) => {
+                let shown = match job.rows {
+                    Some((top, height)) if height < image.height() => {
+                        let rows = image.crop_imm(0, top, image.width(), height);
+                        kept = Some((job.key.page.clone(), image));
+                        rows
+                    }
+                    _ => image,
+                };
+                encode(picker, shown, job.key.area).map_err(|e| Failure::Encode(format!("{e:#}")))
+            }
+            Err(e) => Err(Failure::Decode(format!("not an image: {e}"))),
+        };
+        let encoded = Encoded {
+            key: job.key,
+            result,
+        };
+        if done.send(encoded).is_err() {
+            return;
+        }
     }
+}
+
+fn encode(picker: &Picker, image: DynamicImage, area: Size) -> anyhow::Result<Drawn> {
+    let page = Scaled::new(image, picker.font_size(), area)?;
+    let (size, tmux) = (page.size, picker.tmux_detected());
+    let protocol = match picker.protocol_type() {
+        ProtocolType::Kitty => {
+            let upload = Upload::new(page, tmux);
+            return Ok(Drawn {
+                protocol: upload.placeholders()?,
+                upload: Some(upload),
+            });
+        }
+        ProtocolType::Halfblocks => Protocol::Halfblocks(Halfblocks::new(page.into_image(), size)?),
+        ProtocolType::Sixel => Protocol::Sixel(Sixel::new(page.into_image(), size, tmux)?),
+        ProtocolType::Iterm2 => Protocol::ITerm2(Iterm2::new(page.into_image(), size, tmux)?),
+    };
+    Ok(Drawn {
+        protocol,
+        upload: None,
+    })
 }
 
 /// For a `width`×`height` px page fitted to the width of `area`: the source rows
@@ -911,8 +1022,6 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use std::sync::Arc;
-
     use ratatui::buffer::Buffer;
     use ratatui_image::FontSize;
     use ratatui_image::picker::Picker;
@@ -984,6 +1093,9 @@ mod tests {
         app.update(key(KeyCode::Char('t')));
         let screen = render(&mut app, 100, 14);
         assert_contains(&screen, "▸ ◐ Ch 2  Part 2");
+        let mut boxed = screen.iter().filter_map(|l| l.split('│').nth(1));
+        let last = boxed.next_back().unwrap().trim_end();
+        assert!(last.ends_with("Ch 3  Part 3"), "text shows through: {last}");
         app.update(key(KeyCode::Down));
         let effects = app.update(key(KeyCode::Enter));
         assert!(matches!(&effects[..], [Effect::GetText(_, ch)] if ch.number == n(3)));
@@ -1048,7 +1160,7 @@ mod tests {
         let (mut view, mut rx) = view();
         app.update(AppEvent::PageLoaded(0, Ok(page_image())));
         draw_buffer(&mut app, &mut view, 100, 30);
-        view.finished(encoded(&mut rx));
+        view.finished(encoded(&mut rx), &mut Vec::new()).unwrap();
         let buf = draw_buffer(&mut app, &mut view, 100, 30);
         assert!(!image_columns(&buf, 2).is_empty());
         let text = lines(&buf);
@@ -1078,6 +1190,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("page wasn't encoded");
+    }
+
+    fn finish(view: &mut PageView, rx: &mut UnboundedReceiver<Encoded>) {
+        let broken = view.finished(encoded(rx), &mut Vec::new()).unwrap();
+        assert!(broken.is_none(), "{broken:?}");
     }
 
     fn assert_has(screen: &[String], line: &str) {
@@ -1335,14 +1452,14 @@ mod tests {
         reading(&mut app, 1, 3);
         let image =
             image::RgbImage::from_fn(40, 60, |x, y| image::Rgb([x as u8 * 6, y as u8 * 4, 90]));
-        app.update(AppEvent::PageLoaded(0, Ok(Arc::new(image.into()))));
+        app.update(AppEvent::PageLoaded(0, Ok(page(image.into()))));
 
         let buf = draw_buffer(&mut app, &mut view, 40, 20);
         assert!(
             image_columns(&buf, 0).is_empty(),
             "drawn before it's encoded"
         );
-        view.finished(encoded(&mut rx));
+        finish(&mut view, &mut rx);
         let buf = draw_buffer(&mut app, &mut view, 40, 20);
         // 40×60 px scaled into 40×19 cells of 10×20 px: 26 columns wide, centered.
         assert_eq!(image_columns(&buf, 0), (7..33).collect::<Vec<_>>());
@@ -1353,13 +1470,13 @@ mod tests {
             image_columns(&buf, 0).is_empty(),
             "the old size isn't drawn after a resize"
         );
-        view.finished(encoded(&mut rx));
+        finish(&mut view, &mut rx);
         let buf = draw_buffer(&mut app, &mut view, 60, 30);
         assert_eq!(image_columns(&buf, 0).len(), 39);
 
         app.update(key(KeyCode::Char('f')));
         draw_buffer(&mut app, &mut view, 60, 30);
-        view.finished(encoded(&mut rx));
+        finish(&mut view, &mut rx);
         let buf = draw_buffer(&mut app, &mut view, 60, 30);
         assert_eq!(image_columns(&buf, 0).len(), 60, "fit to width");
     }
@@ -1370,12 +1487,12 @@ mod tests {
         let mut app = chapters(read([]));
         reading(&mut app, 1, 3);
         let image = image::RgbImage::from_pixel(40, 60, image::Rgb([200, 100, 50]));
-        app.update(AppEvent::PageLoaded(0, Ok(Arc::new(image.into()))));
+        app.update(AppEvent::PageLoaded(0, Ok(page(image.into()))));
 
         let screen = lines(&draw_buffer(&mut app, &mut view, 40, 20));
         assert_contains(&screen, "loading page 1…");
 
-        view.finished(encoded(&mut rx));
+        finish(&mut view, &mut rx);
         let screen = lines(&draw_buffer(&mut app, &mut view, 40, 20));
         assert!(
             !screen.iter().any(|l| l.contains("loading page")),
@@ -1392,10 +1509,10 @@ mod tests {
         let mut app = chapters(read([]));
         reading(&mut app, 1, 3);
         let strip = image::RgbImage::from_pixel(40, 400, image::Rgb([200, 100, 50]));
-        app.update(AppEvent::PageLoaded(0, Ok(Arc::new(strip.into()))));
+        app.update(AppEvent::PageLoaded(0, Ok(page(strip.into()))));
 
         draw_buffer(&mut app, &mut view, 60, 30);
-        view.finished(encoded(&mut rx));
+        finish(&mut view, &mut rx);
         let buf = draw_buffer(&mut app, &mut view, 60, 30);
         // 29 rows of 20 px make 435 px, so 43 columns of 10 px, centered.
         assert_eq!(image_columns(&buf, 0), (9..52).collect::<Vec<_>>());
@@ -1403,6 +1520,77 @@ mod tests {
         let reader = app.reader.as_ref().unwrap();
         assert!(reader.max_scroll > 0);
         assert_eq!(reader.view_rows, 29);
+    }
+
+    #[test]
+    fn a_new_page_takes_the_old_ones_place_in_a_kitty_terminal() {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let (tx, mut rx) = unbounded_channel();
+        let mut view = PageView::new(picker, tx);
+        let mut app = chapters(read([]));
+        reading(&mut app, 1, 3);
+        let mut send = |app: &mut App, view: &mut PageView| {
+            draw_buffer(app, view, 60, 30);
+            let mut out = Vec::new();
+            view.finished(encoded(&mut rx), &mut out).unwrap();
+            let buf = draw_buffer(app, view, 60, 30);
+            let drawn = buf
+                .content()
+                .iter()
+                .any(|c| c.symbol().starts_with('\u{10EEEE}'));
+            assert!(drawn, "the page's place is on screen");
+            (
+                view.shown.as_ref().unwrap().image.unwrap(),
+                String::from_utf8(out).unwrap(),
+            )
+        };
+        app.update(AppEvent::PageLoaded(0, Ok(page_image())));
+        app.update(AppEvent::PageLoaded(1, Ok(page_image())));
+        let (first, out) = send(&mut app, &mut view);
+        assert!(out.contains(&format!("i={first},a=T")) && !out.contains("a=d"));
+
+        app.update(key(KeyCode::Right));
+        let (second, out) = send(&mut app, &mut view);
+        assert!(out.contains(&format!("a=d,d=I,i={first}\x1b")));
+        assert!(out.contains(&format!("i={second},a=T")));
+
+        let mut out = Vec::new();
+        view.clear(&mut out).unwrap();
+        view.clear(&mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("\x1b_Gq=2,a=d,d=I,i={second}\x1b\\"),
+            "once"
+        );
+    }
+
+    #[test]
+    fn a_broken_page_can_be_fetched_again() {
+        let (mut view, mut rx) = view();
+        let mut app = chapters(read([]));
+        reading(&mut app, 1, 3);
+        let mut png = std::io::Cursor::new(Vec::new());
+        let image = image::RgbImage::from_fn(40, 60, |x, y| image::Rgb([x as u8, y as u8, 9]));
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut cut = png.into_inner();
+        cut.truncate(cut.len() / 2);
+        let cut = Arc::new(Page::new(cut).unwrap());
+        app.update(AppEvent::PageLoaded(0, Ok(cut)));
+        draw_buffer(&mut app, &mut view, 80, 24);
+        let broken = view.finished(encoded(&mut rx), &mut Vec::new()).unwrap();
+        app.update(broken.expect("the page is broken"));
+        let screen = lines(&draw_buffer(&mut app, &mut view, 80, 24));
+        assert_contains(&screen, "couldn't load page 1: not an image: ");
+        assert_contains(&screen, "(r to retry)");
+
+        app.update(key(KeyCode::Char('r')));
+        app.update(AppEvent::PagesListed(n(1), Ok(pages(3))));
+        app.update(AppEvent::PageLoaded(0, Ok(page(image.into()))));
+        draw_buffer(&mut app, &mut view, 80, 24);
+        finish(&mut view, &mut rx);
+        let buf = draw_buffer(&mut app, &mut view, 80, 24);
+        assert!(!image_columns(&buf, 0).is_empty(), "drawn after all");
     }
 
     #[test]
