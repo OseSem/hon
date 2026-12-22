@@ -101,6 +101,8 @@ pub async fn export(
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
+    // Also when it's stopped halfway, as this future is dropped.
+    let _unfinished = Unfinished(&part);
     let written = async {
         let mut book = Writer::create(&part)?;
         if let Some(cover) = cover {
@@ -122,10 +124,16 @@ pub async fn export(
         fs::rename(&part, dest).with_context(|| format!("moving into {}", dest.display()))
     }
     .await;
-    if written.is_err() {
-        remove_path(&part);
-    }
     written.with_context(|| format!("writing {}", dest.display()))
+}
+
+/// Deletes the file, unless it was moved to where it belongs.
+struct Unfinished<'a>(&'a Path);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        remove_path(self.0);
+    }
 }
 
 /// What a book of these chapters is called: `Overlord, Vol. 3`, `Overlord, Ch. 1-50`.

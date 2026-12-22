@@ -179,6 +179,42 @@ impl LocalNovels {
         let books = self.books.clone();
         Ok(tokio::task::spawn_blocking(move || books.scan(&roots)).await?)
     }
+
+    /// The series the EPUB at `file` is part of: with everything in the library folders when
+    /// it's in one, else with the files next to it.
+    pub async fn holding(&self, file: &Path) -> anyhow::Result<Option<NovelSeries>> {
+        let file = std::path::absolute(file)?;
+        let inside = {
+            let roots = self.roots.read().unwrap_or_else(PoisonError::into_inner);
+            roots.iter().any(|r| file.starts_with(r))
+        };
+        let all = match inside {
+            true => self.series().await?,
+            false => {
+                let file = file.clone();
+                tokio::task::spawn_blocking(move || beside(&file)).await?
+            }
+        };
+        let has = |s: &NovelSeries| {
+            let volumes = s.volumes.iter().map(|v| &v.path);
+            let mut files = volumes.chain(s.chapters.iter().map(|c| &c.path));
+            files.any(|p| *p == file)
+        };
+        Ok(all.into_iter().find(has))
+    }
+}
+
+/// The series in the EPUBs of `file`'s folder, not those in the folders inside it.
+fn beside(file: &Path) -> Vec<NovelSeries> {
+    let folder = file.parent().unwrap_or(Path::new("."));
+    let mut files = Vec::new();
+    find_files(folder, MAX_DEPTH, &mut files);
+    files.sort_by_cached_key(|p| natural(&p.to_string_lossy()));
+    let books = Books::default();
+    let found = files
+        .into_iter()
+        .map(|path| Found::new(books.open(&path), path, &[]));
+    group(found.collect())
 }
 
 #[async_trait::async_trait]
@@ -236,8 +272,13 @@ impl Source for LocalNovels {
 
 /// The EPUB a [`LocalNovels`] chapter is in.
 pub fn chapter_file(ch: &ChapterRef) -> Option<PathBuf> {
-    let (_, path) = ch.id.split_once(':').filter(|_| ch.source.slug() == SLUG)?;
-    Some(PathBuf::from(path))
+    Some(chapter_place(ch)?.0)
+}
+
+/// The EPUB a [`LocalNovels`] chapter is in, and which one of its chapters it is.
+pub fn chapter_place(ch: &ChapterRef) -> Option<(PathBuf, u32)> {
+    let (number, path) = ch.id.split_once(':').filter(|_| ch.source.slug() == SLUG)?;
+    Some((PathBuf::from(path), number.parse().ok()?))
 }
 
 /// The chapter's text: from `file`, the EPUB hon downloaded it as, when there is one that can
@@ -545,6 +586,22 @@ mod tests {
     fn series(title: &str, volumes: &[&str]) -> (String, Vec<String>) {
         let volumes = volumes.iter().map(|v| v.to_string()).collect();
         (title.to_string(), volumes)
+    }
+
+    #[tokio::test]
+    async fn a_file_is_found_with_its_series() {
+        let library = Library::new();
+        let inside = library.titled("a/Overlord 1.epub", "Overlord, Vol. 1");
+        library.titled("b/Overlord 2.epub", "Overlord, Vol. 2");
+        let found = library.source.holding(&inside).await.unwrap().unwrap();
+        assert_eq!(found.volumes.len(), 2, "wherever the others are");
+
+        let elsewhere = LocalNovels::new(Vec::new());
+        let found = elsewhere.holding(&inside).await.unwrap().unwrap();
+        assert_eq!(found.volumes.len(), 1, "only its own folder");
+        assert_eq!(found.volumes[0].path, inside);
+        let gone = library.dir.path().join("a/none.epub");
+        assert!(elsewhere.holding(&gone).await.unwrap().is_none());
     }
 
     #[test]
