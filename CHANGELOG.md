@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Light novels, in both apps. hon reads the EPUB files in your library folders, and source
+  plugins can offer novels (`kind = "novel"`, plugin API 2). A novel shows as text, its
+  chapters can sit in volumes (`3:7` is volume 3, chapter 7), and hon remembers the
+  paragraph you stopped at. AniList keeps track of novels too.
+- hon-gui scrolls a novel or turns its pages, with your font, size, spacing, margins and
+  paper colour. It has a contents list, bookmarks, search in the chapter and auto-scroll,
+  and reads aloud with your system's voices.
+- `hon read` shows novels in the terminal, `hon download` saves their chapters as EPUB, and
+  `hon export` joins them into one book. In hon-gui that's Export as EPUB on the series'
+  page. `text_width` in `config.toml` sets how wide the terminal shows the text.
+- `--novel` for `hon read` and `hon download`, for a novel with the same title as a manga.
+
 ## 0.2.2
 
 ### hon-gui

@@ -1,7 +1,7 @@
 <h1 align="center">hon for the terminal</h1>
 
 <p align="center">
-  Search, read and download manga without leaving the shell.
+  Search, read and download manga and light novels without leaving the shell.
 </p>
 
 <p align="center">
@@ -66,6 +66,23 @@ fetching them from that one. Outside a terminal it prints the command instead.
 Chapters land in `<download_dir>/<Title>/<Title> - Ch <N>.pdf`, or `.cbz`, or a folder of
 images.
 
+### Light novels
+
+```sh
+hon read "overlord" 3:7               # volume 3, chapter 7
+hon download "overlord" v3            # a whole volume; v1-4 takes four
+hon export "overlord" v3              # volume 3 as one EPUB
+hon export "overlord" -o overlord.epub
+```
+
+A novel shows as text, from a novel source or from the EPUB files in your `library`
+folders. Its chapters download as one EPUB each, whatever `format` says, and `export` joins
+them into one book. `export` takes the chapters you have on disk from there and fetches the
+rest, and it never overwrites a file.
+
+A novel and a manga can share a title. When they do, `--novel` picks the novel for `read`
+and `download`.
+
 `hon --help`, `hon <command> --help` and `man hon` list every option.
 
 ## Keys
@@ -115,6 +132,21 @@ At the end of a chapter, Enter reads the next one, ← or h goes back to the las
 Esc returns to the chapter list, and q quits. If the next chapter is only on another
 source, hon asks first. y reads it there and n goes back to the list.
 
+**Reading a novel**
+
+| Key | Action |
+| --- | --- |
+| ↓ ↑ j k | scroll a line |
+| Space PgDn, PgUp b | next or previous screen |
+| → l, ← h | next or previous chapter |
+| Home End | start or end of the chapter |
+| + − | wider or narrower text |
+| / | find in the chapter; Enter keeps the matches, n and N step through them |
+| t | contents; Enter opens a chapter |
+| o | open the chapter in your viewer as an EPUB |
+| r | retry a chapter that failed to load |
+| q Esc | back to the chapter list |
+
 ### Which terminals show sharp pages
 
 hon draws pages with the terminal's graphics protocol. That works in Kitty, Ghostty,
@@ -134,16 +166,17 @@ Everything works without a config file. To change the defaults, create `config.t
 | macOS | `~/Library/Application Support/hon/config.toml` |
 | Windows | `%APPDATA%\hon\config.toml` |
 
-All six keys are optional:
+All seven keys are optional:
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `format` | `"pdf"` | Download format: `"pdf"`, `"cbz"` or `"images"` |
+| `format` | `"pdf"` | Download format for manga: `"pdf"`, `"cbz"` or `"images"`. Novels are always EPUB |
 | `viewer` | the OS default app | Command that opens a downloaded chapter. hon adds the chapter's path as the last argument |
 | `reader` | `"terminal"` | What Enter and `hon read` do. `"terminal"` reads in hon, `"viewer"` downloads the chapter in `format` and opens it in `viewer` |
 | `download_dir` | `hon` in your Downloads folder | Where chapters go. `~/` is your home folder |
-| `library` | `[]` | Folders of comics you already have. See [Comics on disk](#comics-on-disk) |
+| `library` | `[]` | Folders of comics and EPUBs you already have. See [Comics on disk](#comics-on-disk) and [Novels on disk](#novels-on-disk) |
 | `suggestions` | `true` | Suggest titles from [AniList](https://anilist.co) and MangaDex as you type. `false` sends nothing until you press Enter |
+| `text_width` | `76` | How many characters wide a novel's text is |
 
 ```toml
 format = "cbz"
@@ -165,7 +198,8 @@ quotes) around a double-quoted path keeps it readable:
 viewer = '"C:\Program Files\SumatraPDF\SumatraPDF.exe"'
 ```
 
-hon keeps your progress in `hon.db` in its data folder. That's `~/.local/share/hon` on
+hon keeps your progress in `hon.db` in its data folder, and that of novels in `novels.db`
+next to it. That's `~/.local/share/hon` on
 Linux, and the config file's folder on macOS and Windows. Set `HON_HOME` to keep the
 config, database and downloads all under one folder instead.
 
@@ -191,6 +225,13 @@ runs `bsdtar`, which ships with macOS and with Windows 10 and later. On Linux, i
 Local series show up in search next to the other sources and keep their page like any
 other. A Local series with the same title as one on a source shares its progress.
 `hon download` never downloads from Local.
+
+### Novels on disk
+
+EPUB files in the same folders show up as light novels. Folders don't matter here: each file
+is a volume, and files join a series by the series name and number the book itself gives,
+or else by its title or file name, as in `Overlord, Vol. 3` or `Overlord v03`. Chapters come
+from the book's own table of contents. Books with DRM can't be opened.
 
 ### Reading in hon-gui
 

@@ -1,12 +1,14 @@
 <h1 align="center">hon for the desktop</h1>
 
 <p align="center">
-  A manga and comic reader with a library, a proper page reader and no browser engine inside.
+  A manga, comic and light novel reader with a library, a proper page reader and no browser
+  engine inside.
 </p>
 
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#reading">Reading</a> ·
+  <a href="#light-novels">Light novels</a> ·
   <a href="#opening-files-from-other-apps">Opening files</a> ·
   <a href="#looks">Looks</a> ·
   <a href="#anilist">AniList</a>
@@ -106,6 +108,27 @@ Library. hon reads CBZ, ZIP, PDF and folders of images, and CBR, CB7 and CBT thr
 `bsdtar`. The [terminal README](../hon#comics-on-disk) explains how folders and file names
 turn into series and chapters.
 
+### Light novels
+
+Light novels come from novel sources and from the EPUB files in your library folders. The
+library, Home and Discover show them next to manga, and the library's Manga and Novels
+buttons show one kind. The [terminal README](../hon#novels-on-disk) explains how EPUB files
+turn into series and volumes.
+
+- Scroll through the text or turn pages, one or two at a time. The next chapter follows by
+  itself in both.
+- Aa sets the font, size, line spacing, margins and paper colour, for every novel at once.
+- hon remembers the paragraph you stopped at, so making the text bigger doesn't lose it.
+  Bookmarks point at a paragraph too.
+- The headphones read the chapter aloud and go on to the next one, with the paragraph being
+  read marked. hon uses your system's voices: the ones macOS and Windows have, and on
+  Linux those of Speech Dispatcher (`speech-dispatcher`) or `espeak-ng`, one of which has
+  to be installed. The text goes to that program on your computer, and hon sends it nowhere
+  else.
+- `/` finds words in the chapter, and the contents list every volume.
+- Chapters from a source download as EPUB. Export as EPUB on the series' page joins what's
+  downloaded, or every chapter, into one book for an e-reader.
+
 ### Library and history
 
 As in Mihon, the library holds what you add with "Add to library" on a series' page, and
@@ -143,6 +166,7 @@ hon-gui                                  # the library
 hon-gui ~/Comics/Berserk/c012.cbz        # a file, with the files next to it as the other chapters
 hon-gui ~/Comics/Berserk/c012.cbz --page 5
 hon-gui ~/Comics/Berserk                 # a series folder
+hon-gui ~/Books/overlord-v03.epub        # a novel, where you stopped or from its start
 hon-gui "solo leveling"                  # search for a title
 hon-gui --read "solo leveling"           # carry on where you stopped
 hon-gui --read "solo leveling" --chapter 12
@@ -161,7 +185,7 @@ here, without downloading first. See
 [Reading in hon-gui](../hon#reading-in-hon-gui).
 
 On Linux, `hon-gui.desktop` adds hon to your launcher and to "Open with" for CBZ, CBR, CB7,
-CBT and PDF files. It's in the Linux download, and in the repo under
+CBT, PDF and EPUB files. It's in the Linux download, and in the repo under
 [packaging](../../packaging/hon-gui.desktop):
 
 ```sh
@@ -195,7 +219,7 @@ the reader shows AniList's matches as posters. Click one, or use ← → and Ent
 asks again after a restart, and the AniList button on a series' page changes the entry
 later.
 
-When hon-gui starts, manga on your AniList list join the library. Library series with an
+When hon-gui starts, manga and novels on your AniList list join the library. Library series with an
 entry go on your list as Planning, or as Reading once you've read some. An entry joins the
 library once, so one you take out stays out.
 

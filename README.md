@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">Read manga in your terminal or on your desktop</h3>
+<h3 align="center">Read manga and light novels in your terminal or on your desktop</h3>
 
 <p align="center">
   <a href="crates/hon">Terminal app</a> ·
@@ -42,7 +42,9 @@ desktop app is a Homebrew cask and on the releases page.
   left, with zoom, a magnifying glass and bookmarks.
 - Reads the comics already on your disk: CBZ, ZIP, PDF and image folders, plus CBR, CB7
   and CBT through `bsdtar`.
-- Downloads chapters as PDF, CBZ or images for any other reader.
+- Reads light novels as text, from your EPUB files and from novel sources, with your font,
+  size and paper colour. The desktop app can also read them aloud.
+- Downloads chapters as PDF, CBZ or images for any other reader, and novels as EPUB.
 - Keeps your progress in step with AniList, so Mihon on your phone carries on where hon
   stopped.
 - Hands chapters to OpenComic and follows your progress there.
