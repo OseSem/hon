@@ -91,6 +91,8 @@ pub struct Config {
     pub opencomic: Option<PathBuf>,
     /// Suggest titles from AniList and MangaDex while typing a search.
     pub suggestions: bool,
+    /// How many characters wide the terminal shows a novel's text.
+    pub text_width: u16,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +108,12 @@ struct ConfigFile {
     library: Vec<String>,
     #[serde(default = "yes")]
     suggestions: bool,
+    #[serde(default = "text_width")]
+    text_width: u16,
+}
+
+fn text_width() -> u16 {
+    76
 }
 
 fn yes() -> bool {
@@ -151,6 +159,7 @@ impl Config {
                 .map(|dir| expand_home(dir))
                 .collect::<anyhow::Result<_>>()?,
             suggestions: file.suggestions,
+            text_width: file.text_width,
         })
     }
 
@@ -194,6 +203,8 @@ impl Setting {
             Setting::Format(Format::Pdf) => text("pdf"),
             Setting::Format(Format::Cbz) => text("cbz"),
             Setting::Format(Format::Images) => text("images"),
+            // Never offered: it's what novels use whatever this says.
+            Setting::Format(Format::Epub) => None,
             Setting::Viewer(viewer) => viewer.as_deref().and_then(text),
             Setting::Reader(Reader::Terminal) => text("terminal"),
             Setting::Reader(Reader::Viewer) => text("viewer"),

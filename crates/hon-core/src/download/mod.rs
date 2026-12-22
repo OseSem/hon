@@ -104,7 +104,7 @@ pub fn chapter_path(
     ch: ChapterNo,
     fmt: Format,
 ) -> PathBuf {
-    let stem = format!("{} - {}", sanitize(series_title), ch.short());
+    let stem = format!("{} - {ch:#}", sanitize(series_title));
     let name = match fmt {
         Format::Pdf => format!("{stem}.pdf"),
         Format::Cbz => format!("{stem}.cbz"),

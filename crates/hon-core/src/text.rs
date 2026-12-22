@@ -2,6 +2,7 @@
 //! readers draw. Scripts, hidden text and nearly all styling are dropped.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 
@@ -91,6 +92,59 @@ impl ChapterText {
             .iter()
             .map(|b| b.text().split_whitespace().count())
             .sum()
+    }
+}
+
+/// How fast hon takes people to read, in words a minute.
+const READING_SPEED: usize = 240;
+
+/// About how many minutes `words` take to read, at least one.
+pub fn minutes(words: usize) -> usize {
+    ((words + READING_SPEED / 2) / READING_SPEED).max(1)
+}
+
+/// Where a search found something: a block and the bytes of its [`Block::text`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub block: usize,
+    pub range: Range<usize>,
+}
+
+impl ChapterText {
+    /// Every place that says `query`, ignoring case and which kind of quotes it has.
+    pub fn find(&self, query: &str) -> Vec<Found> {
+        let query: Vec<char> = query.trim().chars().map(fold).collect();
+        let mut found = Vec::new();
+        if query.is_empty() {
+            return found;
+        }
+        for (block, b) in self.blocks.iter().enumerate() {
+            let text = b.text();
+            let chars: Vec<(usize, char)> =
+                text.char_indices().map(|(i, c)| (i, fold(c))).collect();
+            let mut at = 0;
+            while at + query.len() <= chars.len() {
+                let end = at + query.len();
+                if !chars[at..end].iter().map(|(_, c)| c).eq(&query) {
+                    at += 1;
+                    continue;
+                }
+                let to = chars.get(end).map_or(text.len(), |(i, _)| *i);
+                let range = chars[at].0..to;
+                found.push(Found { block, range });
+                at = end;
+            }
+        }
+        found
+    }
+}
+
+fn fold(c: char) -> char {
+    match c {
+        '‘' | '’' => '\'',
+        '“' | '”' => '"',
+        '\n' | '\u{a0}' => ' ',
+        c => c.to_lowercase().next().unwrap_or(c),
     }
 }
 
@@ -561,6 +615,32 @@ mod tests {
 
     fn read(html: &str) -> Vec<String> {
         show(&page(html).blocks)
+    }
+
+    #[test]
+    fn find_ignores_case_and_quote_style() {
+        let html = "<p>Don’t “go”, É said</p><hr><p>don't don't</p>";
+        let text = ChapterText::from_html(html).unwrap();
+        let said = |query: &str| -> Vec<(usize, String)> {
+            let found = text.find(query);
+            let cut = |f: &Found| text.blocks[f.block].text()[f.range.clone()].to_string();
+            found.iter().map(|f| (f.block, cut(f))).collect()
+        };
+        assert_eq!(
+            said("DON'T"),
+            [
+                (0, "Don’t".into()),
+                (2, "don't".into()),
+                (2, "don't".into())
+            ]
+        );
+        assert_eq!(said("\"go\", é"), [(0, "“go”, É".to_string())]);
+        assert!(said("  ").is_empty() && said("gone").is_empty());
+    }
+
+    #[test]
+    fn minutes_are_never_none() {
+        assert_eq!([0, 100, 480, 4180].map(minutes), [1, 1, 2, 17]);
     }
 
     #[test]

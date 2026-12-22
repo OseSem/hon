@@ -202,6 +202,17 @@ pub struct Progress {
     pub updated_at: i64,
 }
 
+impl Progress {
+    /// How far into the chapter reading got, 0 to 100. A novel shows this for its pages.
+    pub fn percent(&self) -> u32 {
+        match (self.read, self.last_page, self.page_count) {
+            (true, ..) => 100,
+            (false, Some(at), Some(of)) if of > 0 => (at * 100 / of).min(99),
+            _ => 0,
+        }
+    }
+}
+
 /// A series in the library: one with any reading progress, and where reading last was.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LibraryEntry {
@@ -1054,6 +1065,20 @@ pub fn resume_page(p: Option<&Progress>, source: &SourceId) -> u32 {
     }
 }
 
+/// The paragraph to resume a novel's chapter of `count` paragraphs at. Unlike a page it holds
+/// for every source: when another one splits the text differently, about as far in.
+pub fn resume_paragraph(p: Option<&Progress>, count: usize) -> usize {
+    let Some(p) = p.filter(|p| !p.read) else {
+        return 0;
+    };
+    let (at, of) = (p.last_page.unwrap_or(0) as usize, p.page_count);
+    let at = match of {
+        Some(of) if of as usize != count && of > 0 => at * count / of as usize,
+        _ => at,
+    };
+    at.min(count.saturating_sub(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1069,6 +1094,31 @@ mod tests {
 
     fn sid(db: &Db, key: &str) -> i64 {
         db.series(&keys(&[key]), &key.to_uppercase()).unwrap().id
+    }
+
+    #[test]
+    fn a_paragraph_is_resumed_on_any_source() {
+        let at = |read, last_page, page_count| Progress {
+            read,
+            last_page,
+            page_count,
+            source: Some("alpha".into()),
+            updated_at: 0,
+        };
+        let half = at(false, Some(50), Some(100));
+        assert_eq!(resume_paragraph(Some(&half), 100), 50);
+        assert_eq!(resume_paragraph(Some(&half), 30), 15);
+        assert_eq!(resume_paragraph(Some(&half), 0), 0);
+        assert_eq!(half.percent(), 50);
+        let last = at(false, Some(99), Some(100));
+        assert_eq!(resume_paragraph(Some(&last), 100), 99);
+        let read = at(true, Some(99), Some(100));
+        assert_eq!(
+            (resume_paragraph(Some(&read), 100), read.percent()),
+            (0, 100)
+        );
+        assert_eq!(resume_paragraph(None, 10), 0);
+        assert_eq!(at(false, None, None).percent(), 0);
     }
 
     #[test]

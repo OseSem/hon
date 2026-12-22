@@ -130,18 +130,17 @@ impl ChapterNo {
     pub fn volume(self) -> Option<f64> {
         self.volume
     }
-
-    /// `Ch 7`, or `Vol 3 Ch 7`.
-    pub fn short(self) -> String {
-        match self.volume {
-            Some(volume) => format!("Vol {volume} Ch {}", self.number),
-            None => format!("Ch {}", self.number),
-        }
-    }
 }
 
+/// `12` or `3:7`; with `{:#}` for people: `Ch 12`, `Vol 3 Ch 7`.
 impl fmt::Display for ChapterNo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            if let Some(volume) = self.volume {
+                write!(f, "Vol {volume} ")?;
+            }
+            return write!(f, "Ch {}", self.number);
+        }
         if let Some(volume) = self.volume {
             write!(f, "{volume}:")?;
         }

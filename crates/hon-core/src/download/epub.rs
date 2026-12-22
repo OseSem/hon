@@ -139,7 +139,9 @@ pub fn book_title(series: &str, chapters: &[ChapterNo]) -> String {
     };
     match (first.volume(), last.volume()) {
         (Some(a), Some(b)) => format!("{series}, Vol. {}", range(a, b)),
-        _ => format!("{series}, Ch. {}", range(first.value(), last.value())),
+        (None, None) => format!("{series}, Ch. {}", range(first.value(), last.value())),
+        // Volumes and the chapters after them have no one range.
+        _ => series.to_string(),
     }
 }
 
@@ -523,6 +525,7 @@ mod tests {
         assert_eq!(title(&["1", "50"]), "X, Ch. 1-50");
         assert_eq!(title(&["7"]), "X, Ch. 7");
         assert_eq!(title(&["1:2", "3:4"]), "X, Vol. 1-3");
+        assert_eq!(title(&["1:2", "120"]), "X");
         assert_eq!(title(&[]), "X");
     }
 }

@@ -7,7 +7,11 @@ use hon_core::download::Format;
 use hon_core::model::ChapterNo;
 
 #[derive(Parser)]
-#[command(name = "hon", version, about = "Read manga in your terminal")]
+#[command(
+    name = "hon",
+    version,
+    about = "Read manga and light novels in your terminal"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -24,25 +28,46 @@ pub enum Command {
     Download {
         /// Title; must match one series exactly, or be the only search result
         title: String,
-        /// Chapters: `112`, `1-10`, `1-10,15,20.5` or `45-` (to the latest)
+        /// Chapters: `112`, `1-10`, `1-10,15,20.5` or `45-` (to the latest); in a novel with
+        /// volumes also `3:7`, `v3` or `v1-4`
         #[arg(value_parser = parse_range)]
         chapters: ChapterRange,
         /// Source to download from (default: the one with the newest chapter)
         #[arg(long)]
         source: Option<String>,
+        /// Only look for novels, for one with the same title as a manga
+        #[arg(long)]
+        novel: bool,
         /// File format (default: `format` from the config file, else pdf)
         #[arg(long)]
         format: Option<Format>,
+    },
+    /// Join a novel's chapters into one EPUB, e.g. `hon export "overlord" v3`
+    Export {
+        /// Title; must match one series exactly, or be the only search result
+        title: String,
+        /// Chapters: `1-50`, `v3`, `v1-4` or `3:1-3:7` (default: all of them)
+        #[arg(value_parser = parse_range)]
+        chapters: Option<ChapterRange>,
+        /// Source for chapters that aren't on disk (default: the one with the newest chapter)
+        #[arg(long)]
+        source: Option<String>,
+        /// The file to write (default: named after the book, in the current folder)
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
     },
     /// Open the reader at a chapter (default: where you left off)
     Read {
         /// Title; must match one series exactly, or be the only search result
         title: String,
-        /// Chapter number, e.g. `112` or `10.5`
+        /// Chapter number, e.g. `112` or `10.5`, or `3:7` for volume 3, chapter 7
         chapter: Option<String>,
         /// Source to read from (default: the one with the newest chapter)
         #[arg(long)]
         source: Option<String>,
+        /// Only look for novels, for one with the same title as a manga
+        #[arg(long)]
+        novel: bool,
     },
     /// Log in to AniList, so reading progress stays in step with it (and Mihon)
     Login {
@@ -61,6 +86,9 @@ pub enum Command {
         /// Source to search on (default: all of them)
         #[arg(long)]
         source: Option<String>,
+        /// Only look for novels, for one with the same title as a manga
+        #[arg(long)]
+        novel: bool,
     },
     /// Add, list or remove the repos sources are installed from
     Repo {
@@ -179,12 +207,32 @@ impl ChapterRange {
     }
 }
 
+/// `v3`, `v1-4` and `v5-`: whole volumes.
+fn parse_volumes(part: &str) -> Option<(ChapterNo, Option<ChapterNo>)> {
+    let volumes = part.trim().strip_prefix(['v', 'V'])?;
+    let (from, to) = match volumes.split_once('-') {
+        Some((from, "")) => (from, None),
+        Some((from, to)) => (from, Some(to.trim_start_matches(['v', 'V']))),
+        None => (volumes, Some(volumes)),
+    };
+    let first = ChapterNo::parse("0")?.in_volume(ChapterNo::parse(from)?);
+    let Some(to) = to else {
+        return Some((first, None));
+    };
+    let last = ChapterNo::parse("999999999")?.in_volume(ChapterNo::parse(to)?);
+    (first <= last).then_some((first, Some(last)))
+}
+
 pub fn parse_range(s: &str) -> Result<ChapterRange, String> {
     let chapter = |part: &str| {
-        ChapterNo::parse(part).ok_or_else(|| format!("{part:?} isn't a chapter number"))
+        ChapterNo::parse_key(part).ok_or_else(|| format!("{part:?} isn't a chapter number"))
     };
     let mut ranges = Vec::new();
     for part in s.split(',') {
+        if let Some(volumes) = parse_volumes(part) {
+            ranges.push(volumes);
+            continue;
+        }
         let range = match part.split_once('-') {
             None => {
                 let n = chapter(part)?;
@@ -296,9 +344,23 @@ mod tests {
         assert!(parse_range("45-").unwrap().contains(n("9999")));
         assert!(!parse_range("45-").unwrap().contains(n("44.5")));
         assert!(parse_range(" 112 ").unwrap().contains(n("112")));
-        for bad in ["", "a-b", "10-1", "1--2", "1,,2", "-5"] {
+        for bad in ["", "a-b", "10-1", "1--2", "1,,2", "-5", "v", "v4-1", "vx"] {
             assert!(parse_range(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn ranges_of_volumes() {
+        let key = |s: &str| ChapterNo::parse_key(s).unwrap();
+        let has = |range: &str, chapter: &str| parse_range(range).unwrap().contains(key(chapter));
+        assert!(has("3:2-3:9", "3:7") && !has("3:2-3:9", "4:3"));
+        assert!(has("v3", "3:0") && has("v3", "3:120") && !has("v3", "4:1") && !has("v3", "3"));
+        assert!(has("v1-3", "2:5") && has("v1-v3", "3:5") && !has("v1-3", "4:1"));
+        assert!(has("v5-", "9:1") && !has("v5-", "4:9"));
+        assert!(
+            has("3:1-", "120"),
+            "chapters not in a volume yet come after them all"
+        );
     }
 
     #[test]
@@ -309,6 +371,7 @@ mod tests {
             ".SS \"hon search\"",
             ".SS \"hon download\"",
             ".SS \"hon read\"",
+            ".SS \"hon export\"",
             ".SS \"hon repo\"",
             ".SS \"hon source\"",
             ".SS \"hon repo add\"",

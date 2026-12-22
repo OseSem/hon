@@ -187,6 +187,11 @@ impl Book {
     }
 }
 
+/// Whether [`fetch`] is what gets this image.
+pub fn holds(page: &PageRef) -> bool {
+    page.url.starts_with(SCHEME)
+}
+
 /// The bytes of an image in a chapter [`Book::text`] returned.
 pub fn fetch(page: &PageRef) -> anyhow::Result<Vec<u8>> {
     let (index, path) = page

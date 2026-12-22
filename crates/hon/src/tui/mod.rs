@@ -1,4 +1,5 @@
 pub mod app;
+mod novel;
 pub mod ui;
 
 use std::collections::BTreeSet;
@@ -21,13 +22,14 @@ use crate::commands::{Ctx, FOLLOW_INTERVAL, all_chapters, import_opencomic, sour
 use crate::config::Config;
 use crate::viewer::{is_hon_gui, open_chapter, open_in_hon_gui, opencomic};
 use app::{App, AppEvent, Effect};
-use hon_core::db::{Db, Series};
-use hon_core::download::{chapter_path, existing_download, fetch_pages, write_chapter};
-use hon_core::model::{ChapterNo, ChapterRef, PageRef, SourceId};
+use hon_core::db::{Db, Series, kind_of};
+use hon_core::download::{Format, chapter_path, download_chapter, existing_download};
+use hon_core::model::{ChapterNo, ChapterRef, Kind, PageRef, SourceId};
+use hon_core::novels;
 use hon_core::search::{TitleGroup, search_all};
 use hon_core::sources::{Source, http_client};
 use hon_core::suggest::{ANILIST, MANGADEX, Suggester};
-use hon_core::track::ANILIST as TRACKER;
+use hon_core::track::{ANILIST as TRACKER, Unit};
 use ui::PageView;
 
 pub enum Start {
@@ -94,6 +96,7 @@ async fn event_loop(
     let (mut app, mut effects) = App::new(start, reader_mode);
     app.viewer_reports_progress = viewer_reports_progress;
     app.viewer_is_gui = viewer_is_gui;
+    app.text_width = runtime.config.text_width;
     app.suggest = runtime.config.suggestions;
     app.source_name_width = source_name_width(&runtime.sources);
     app.has_sources = !runtime.sources.is_empty();
@@ -285,6 +288,17 @@ impl Runtime {
                 })
                 .map_or_else(|e| vec![AppEvent::PagesListed(n, Err(e))], |()| Vec::new())
             }
+            Effect::GetText(source, ch) => {
+                self.reading += 1;
+                let n = ch.number;
+                let file = self.series.as_ref().and_then(|(_, title)| {
+                    existing_download(&self.config.download_dir, title, n, Format::Epub)
+                });
+                self.reading_task(source, |src| async move {
+                    AppEvent::TextLoaded(n, novels::text(src.as_ref(), &ch, file).await)
+                })
+                .map_or_else(|e| vec![AppEvent::TextLoaded(n, Err(e))], |()| Vec::new())
+            }
             Effect::FetchPage(source, index, page) => self
                 .reading_task(source, |src| async move {
                     AppEvent::PageLoaded(index, fetch_image(src, page).await)
@@ -299,10 +313,13 @@ impl Runtime {
                 then_open,
             } => self.download(source, ch, then_open),
             Effect::OpenInGui(n) => {
-                let (Some((_, title)), Some(viewer)) = (&self.series, &self.config.viewer) else {
+                let (Some((id, title)), Some(viewer)) = (&self.series, &self.config.viewer) else {
                     return vec![AppEvent::Opened(n, Err(anyhow!("no series open")))];
                 };
-                vec![AppEvent::Opened(n, open_in_hon_gui(viewer, title, n))]
+                vec![AppEvent::Opened(
+                    n,
+                    open_in_hon_gui(viewer, title, n, kind_of(*id)),
+                )]
             }
             Effect::SearchLink => self.ask_link(false, app),
             Effect::Link(choice) => self.link(choice),
@@ -324,8 +341,9 @@ impl Runtime {
             return Vec::new();
         };
         let (tracker, title, tx) = (t.tracker.clone(), group.title.clone(), self.tx.clone());
+        let kind = group.kind;
         tokio::spawn(async move {
-            let found = track::with_timeout(tracker.search(&title))
+            let found = track::with_timeout(tracker.search(&title, kind))
                 .await
                 .map_err(|e| track::note(&e));
             let _ = tx.send(Done {
@@ -345,9 +363,13 @@ impl Runtime {
         let Some(id) = link.remote_id else {
             return Vec::new();
         };
+        let unit = match Unit::of(&self.db, series) {
+            Ok(unit) => unit,
+            Err(e) => return vec![AppEvent::Pulled(id, Err(format!("{e:#}")))],
+        };
         let (tracker, tx) = (t.tracker.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let pulled = track::with_timeout(tracker.entry(id))
+            let pulled = track::with_timeout(tracker.entry(id, unit))
                 .await
                 .map(|e| Some(e.progress.unwrap_or(0)))
                 .map_err(|e| track::note(&e));
@@ -440,10 +462,17 @@ impl Runtime {
         // Until this one loads no series is open, so progress is never saved to the old one.
         self.series = None;
         self.following = None;
-        let loaded = self.db.series(keys, title).and_then(|series| {
+        let kind = app.chosen.as_ref().map_or(Kind::Manga, |(g, _)| g.kind);
+        let loaded = self.db.series_of(kind, keys, title).and_then(|series| {
+            // Whether AniList counts a novel in volumes goes by the chapters it has.
+            if let Some((group, _)) = app.chosen.as_ref().filter(|_| kind == Kind::Novel) {
+                let sources = group.sources.iter();
+                let chapters: Vec<ChapterRef> = sources.flat_map(|s| s.chapters.clone()).collect();
+                self.db.record_chapters(series.id, &chapters)?;
+            }
             // What was read in OpenComic since; a bad progress file doesn't stop the rest.
             let imported = match (&self.config.opencomic, &app.chosen) {
-                (Some(storage), Some((_, source))) => {
+                (Some(storage), Some((_, source))) if kind == Kind::Manga => {
                     let dl = &self.config.download_dir;
                     import_opencomic(&self.db, storage, dl, &series, source).err()
                 }
@@ -481,9 +510,9 @@ impl Runtime {
                 .iter()
                 .flat_map(|s| s.chapters.iter().map(|c| c.number))
                 .collect();
+            let fmt = self.config.format.for_kind(kind);
             events.extend(numbers.into_iter().filter_map(|n| {
-                let path =
-                    existing_download(&self.config.download_dir, &title, n, self.config.format)?;
+                let path = existing_download(&self.config.download_dir, &title, n, fmt)?;
                 Some(AppEvent::Downloaded(n, Ok(path)))
             }));
         }
@@ -495,7 +524,10 @@ impl Runtime {
         let Some((series, title)) = &self.series else {
             return vec![AppEvent::Downloaded(n, Err(anyhow!("no series open")))];
         };
-        if then_open && opencomic::is_opencomic(self.config.viewer.as_deref()) {
+        let kind = kind_of(*series);
+        // The configured viewer is one for comics: a novel opens in the system's own app.
+        let viewer = self.config.viewer.clone().filter(|_| kind == Kind::Manga);
+        if then_open && opencomic::is_opencomic(viewer.as_deref()) {
             self.following = Some(Following {
                 series: *series,
                 since_ms: jiff::Timestamp::now().as_millisecond(),
@@ -504,12 +536,13 @@ impl Runtime {
             });
         }
         let series = Some(*series);
-        let (dir, fmt) = (&self.config.download_dir, self.config.format);
-        let viewer = self.config.viewer.clone();
+        let dir = &self.config.download_dir;
+        let fmt = self.config.format.for_kind(kind);
         let storage = self.config.opencomic.clone();
         // A comic on disk opens as it is, not copied into the download folder.
-        if let Some(path) =
-            hon_core::local::chapter_file(&ch).or_else(|| existing_download(dir, title, n, fmt))
+        if let Some(path) = hon_core::local::chapter_file(&ch)
+            .or_else(|| novels::chapter_file(&ch))
+            .or_else(|| existing_download(dir, title, n, fmt))
         {
             return finished(n, path, then_open, viewer.as_deref(), storage.as_deref());
         }
@@ -518,15 +551,14 @@ impl Runtime {
             Err(e) => return vec![AppEvent::Downloaded(n, Err(e))],
         };
         let path = chapter_path(dir, title, n, fmt);
+        let title = title.clone();
         let tx = self.tx.clone();
         let runtime = tokio::runtime::Handle::current();
-        // A blocking thread: the fetch_pages future isn't `Send` (so it can't go into
+        // A blocking thread: the download's future isn't `Send` (so it can't go into
         // `tokio::spawn`), and writing a PDF is CPU-bound anyway.
         tokio::task::spawn_blocking(move || {
-            let saved = runtime
-                .block_on(fetch_pages(src.as_ref(), &ch, |_, _| {}))
-                .and_then(|pages| write_chapter(&pages, fmt, &path))
-                .map(|()| path);
+            let download = download_chapter(src.as_ref(), &title, &ch, fmt, &path, |_, _| {});
+            let saved = runtime.block_on(download).map(|()| path);
             let events = match saved {
                 Ok(path) => finished(n, path, then_open, viewer.as_deref(), storage.as_deref()),
                 Err(e) => vec![AppEvent::Downloaded(n, Err(e))],
@@ -592,7 +624,7 @@ impl Runtime {
 
 /// Fetches a page and decodes it on a blocking thread.
 async fn fetch_image(src: Arc<dyn Source>, page: PageRef) -> anyhow::Result<Arc<DynamicImage>> {
-    let bytes = src.fetch_page(&page).await?;
+    let bytes = novels::image(src.as_ref(), &page).await?;
     tokio::task::spawn_blocking(move || image::load_from_memory(&bytes))
         .await?
         .map(Arc::new)
@@ -1068,6 +1100,7 @@ mod tests {
         let (app, effects) = App::new(
             Start::Read {
                 group: TitleGroup {
+                    kind: Kind::Manga,
                     keys: vec!["solo leveling".into()],
                     title: "Solo Leveling".into(),
                     sources: searched().groups[0].sources.clone(),
@@ -1192,6 +1225,7 @@ mod tests {
             format: None,
             year: None,
             chapters: None,
+            volumes: None,
             cover: None,
         };
         let tracker = Arc::new(FakeTracker {

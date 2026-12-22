@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::SystemTime;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow, bail, ensure};
 use regex::Regex;
 
 use crate::download::natural;
@@ -229,9 +229,40 @@ impl Source for LocalNovels {
     }
 
     async fn fetch_page(&self, page: &PageRef) -> anyhow::Result<Vec<u8>> {
-        let page = page.clone();
-        tokio::task::spawn_blocking(move || epub::fetch(&page)).await?
+        ensure!(epub::holds(page), "not an image in an EPUB");
+        image(self, page).await
     }
+}
+
+/// The EPUB a [`LocalNovels`] chapter is in.
+pub fn chapter_file(ch: &ChapterRef) -> Option<PathBuf> {
+    let (_, path) = ch.id.split_once(':').filter(|_| ch.source.slug() == SLUG)?;
+    Some(PathBuf::from(path))
+}
+
+/// The chapter's text: from `file`, the EPUB hon downloaded it as, when there is one that can
+/// be read, else from its source. Its images come from [`image`].
+pub async fn text(
+    source: &dyn Source,
+    ch: &ChapterRef,
+    file: Option<PathBuf>,
+) -> anyhow::Result<ChapterText> {
+    if let Some(file) = file {
+        let saved = tokio::task::spawn_blocking(move || Book::open(&file)?.text(1)).await?;
+        if let Ok(text) = saved {
+            return Ok(text);
+        }
+    }
+    source.text(ch).await
+}
+
+/// An image in a chapter's text, from the EPUB it's in or from its source.
+pub async fn image(source: &dyn Source, page: &PageRef) -> anyhow::Result<Vec<u8>> {
+    if !epub::holds(page) {
+        return source.fetch_page(page).await;
+    }
+    let page = page.clone();
+    tokio::task::spawn_blocking(move || epub::fetch(&page)).await?
 }
 
 /// A file's modification time and length, which tell whether it changed.
