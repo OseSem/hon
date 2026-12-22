@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use hon_core::model::ChapterNo;
 use serde::{Deserialize, Serialize};
 
 use crate::look::Look;
@@ -161,8 +162,8 @@ pub struct Bookmark {
 }
 
 impl Bookmark {
-    fn key(&self) -> (f64, u32) {
-        (self.chapter.parse().unwrap_or(f64::MAX), self.page)
+    fn key(&self) -> (Option<ChapterNo>, u32) {
+        (ChapterNo::parse_key(&self.chapter), self.page)
     }
 }
 
@@ -173,10 +174,9 @@ pub fn toggle_bookmark(marks: &mut Vec<Bookmark>, mark: Bookmark) {
         return;
     }
     marks.push(mark);
-    marks.sort_by(|a, b| {
-        a.key()
-            .partial_cmp(&b.key())
-            .unwrap_or(std::cmp::Ordering::Equal)
+    marks.sort_by_key(|m| {
+        let (chapter, page) = m.key();
+        (chapter.is_none(), chapter, page)
     });
 }
 
@@ -187,6 +187,16 @@ pub enum Sort {
     Recent,
     Title,
     Progress,
+}
+
+/// What the library shows of each shelf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shows {
+    #[default]
+    All,
+    Manga,
+    Novels,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -202,6 +212,7 @@ pub enum View {
 pub struct Prefs {
     pub reader: Settings,
     pub sort: Sort,
+    pub shows: Shows,
     pub view: View,
     /// Look covers up on AniList.
     pub covers: bool,
@@ -258,6 +269,7 @@ impl Default for Prefs {
         Prefs {
             reader: Settings::default(),
             sort: Sort::Recent,
+            shows: Shows::All,
             view: View::Covers,
             covers: true,
             bookmarks: BTreeMap::new(),

@@ -1061,7 +1061,7 @@ fn snapshots() {
         .app
         .local_series()
         .iter()
-        .map(|l| l.series.path.clone())
+        .map(|l| l.series.path().to_path_buf())
         .collect();
     if let [first, second, ..] = paths.as_slice() {
         // Tabs are for reading: the series read gets one, a series page only looked at doesn't.
@@ -1094,12 +1094,12 @@ fn snapshots() {
         assert!(h.app.tabs().is_empty());
     }
     // Another app hands over a file: it reads, at the page asked for, with its neighbours.
-    let harbor = h
-        .app
-        .local_series()
-        .iter()
-        .find(|l| l.series.chapters.len() > 1 && l.series.title != "Field Notes")
-        .map(|l| l.series.chapters[1].path.clone());
+    let harbor = h.app.local_series().iter().find_map(|l| match &l.series {
+        crate::on_disk::OnDisk::Comic(s) if s.title != "Field Notes" => {
+            Some(s.chapters.get(1)?.path.clone())
+        }
+        _ => None,
+    });
     if let Some(file) = harbor {
         let args = [
             file.to_string_lossy().into_owned(),
@@ -1544,6 +1544,7 @@ fn tracking() {
         format: Some("MANGA".into()),
         year: Some(year),
         chapters: None,
+        volumes: None,
         cover: None,
     };
     let series = h.app.saved.first().cloned();
@@ -1561,7 +1562,10 @@ fn tracking() {
             m(6, &format!("{title} (Official Anthology)"), 2023),
         ];
         // The series' own cover stands in for AniList's posters, but one, still coming.
-        let poster = h.app.cover(&title).and_then(|c| c.image.clone());
+        let poster = h
+            .app
+            .cover(series.kind(), &title)
+            .and_then(|c| c.image.clone());
         let picking = |selected| {
             let mut p = Picking::new(series.id, title.clone());
             p.matches = Some(Ok(matches.clone()));
@@ -1613,7 +1617,7 @@ fn readme() {
         panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
     };
     let mut h = Harness::boot(&out, Launch::default());
-    let path = h.app.local_series()[0].series.path.clone();
+    let path = h.app.local_series()[0].series.path().to_path_buf();
     h.send(Message::OpenLocal(path));
     let view = &h.app.tab().unwrap().series;
     let id = view.series.id;
@@ -1651,7 +1655,7 @@ fn continuous() {
         panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
     };
     let mut h = Harness::boot(&out, Launch::default());
-    let path = h.app.local_series()[0].series.path.clone();
+    let path = h.app.local_series()[0].series.path().to_path_buf();
     h.send(Message::OpenLocal(path));
     h.send(Message::Continue);
     let tab = h.app.tab().unwrap().id;
@@ -1782,7 +1786,7 @@ fn downloads() {
         h.app.downloads.failed
     );
     let dir = h.app.config().unwrap().download_dir.clone();
-    let on_disk = hon_core::download::downloaded(&dir, &title);
+    let on_disk = hon_core::download::downloaded(&dir, &title, hon_core::model::Kind::Manga);
     let numbers: Vec<_> = on_disk.iter().map(|(n, _)| *n).collect();
     assert_eq!(numbers, wanted, "the three chapters are on disk");
     for (n, path) in &on_disk {
@@ -1793,7 +1797,7 @@ fn downloads() {
     h.send(Message::OpenEntry { id, read: false });
     h.shot("series-downloaded");
     h.send(Message::DeleteDownload(wanted[0]));
-    let left = hon_core::download::downloaded(&dir, &title);
+    let left = hon_core::download::downloaded(&dir, &title, hon_core::model::Kind::Manga);
     assert_eq!(left.len(), 2, "one deleted");
     assert!(!h.app.series().unwrap().downloaded(wanted[0]));
 

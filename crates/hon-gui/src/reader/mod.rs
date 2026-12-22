@@ -1685,6 +1685,7 @@ mod tests {
                 library: Vec::new(),
                 opencomic: None,
                 suggestions: false,
+                text_width: 76,
             },
             tracking: None,
         }

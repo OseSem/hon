@@ -326,7 +326,7 @@ fn library(app: &App) -> AnyElement {
         let found = app
             .shelf_local
             .iter()
-            .filter(|l| l.series.path.starts_with(dir))
+            .filter(|l| l.series.path().starts_with(dir))
             .count();
         let found = match found {
             0 => "Nothing found yet".to_string(),

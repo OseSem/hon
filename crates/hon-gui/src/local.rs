@@ -4,10 +4,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
+use hon_core::epub::{self, Book};
 use hon_core::local::{ChapterFiles, on_disk};
 use hon_core::model::{ChapterNo, ChapterRef, MangaRef, PageRef, SourceId};
+use hon_core::novels;
 use hon_core::sources::Source;
+use hon_core::text::ChapterText;
 
 /// What chapters read from disk count as being on, when there's no source.
 pub fn id() -> SourceId {
@@ -70,7 +73,22 @@ impl Source for Downloads {
         }
     }
 
+    async fn text(&self, chapter: &ChapterRef) -> anyhow::Result<ChapterText> {
+        let file = self.paths.get(&chapter.number).cloned();
+        match (&self.online, file) {
+            (Some(online), file) => novels::text(online.as_ref(), chapter, file).await,
+            (None, Some(file)) => {
+                tokio::task::spawn_blocking(move || Book::open(&file)?.text(1)).await?
+            }
+            (None, None) => bail!("this chapter isn't downloaded, and no source has the series"),
+        }
+    }
+
     async fn fetch_page(&self, page: &PageRef) -> anyhow::Result<Vec<u8>> {
+        if epub::holds(page) {
+            let page = page.clone();
+            return tokio::task::spawn_blocking(move || epub::fetch(&page)).await?;
+        }
         if on_disk(page) {
             self.files.fetch(page).await
         } else {

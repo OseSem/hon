@@ -124,7 +124,7 @@ impl TabStripProps {
                     Some(reader) => format!("{title} · Ch {}", reader.chapter().number),
                     None => title.clone(),
                 };
-                let art = app.cover(&title);
+                let art = app.cover(t.series.series.kind(), &title);
                 TabProps {
                     index: i,
                     label,

@@ -173,13 +173,15 @@ impl<'a> Stamp<'a> {
                     .map(|(j, _)| (j.chapter.number, j.id, DownloadState::Failed)),
             )
             .collect();
-        let art = app.cover(&view.series.title).map(|c| Art {
-            image: c.image.clone(),
-            banner: c.banner.clone(),
-            backdrop: c.backdrop.clone(),
-            color: c.color,
-            info: Cow::Borrowed(&c.info),
-        });
+        let art = app
+            .cover(view.series.kind(), &view.series.title)
+            .map(|c| Art {
+                image: c.image.clone(),
+                banner: c.banner.clone(),
+                backdrop: c.backdrop.clone(),
+                color: c.color,
+                info: Cow::Borrowed(&c.info),
+            });
         Some(Stamp {
             palette: colors(),
             glass: theme::glass(),
@@ -351,7 +353,11 @@ impl Render for Page {
 /// The list's item `i`: the header, a chapter, or the bottom margin.
 fn item(app: &App, tab: &Tab, order: &[usize], i: usize) -> AnyElement {
     let view = &tab.series;
-    let color = theme::vivid(super::common::cover_color(app, &view.series.title));
+    let color = theme::vivid(super::common::cover_color(
+        app,
+        view.series.kind(),
+        &view.series.title,
+    ));
     if i == 0 {
         return header(app, tab, color);
     }
@@ -386,8 +392,8 @@ fn band(content: impl IntoElement) -> gpui::Div {
 /// bookmarks and the chapters' heading.
 fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
     let view = &tab.series;
-    let title = &view.series.title;
-    let art = app.cover(title);
+    let (kind, title) = (view.series.kind(), &view.series.title);
+    let art = app.cover(kind, title);
     let c = colors();
     let chapters = view.chapters();
 
@@ -531,7 +537,7 @@ fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
                 .items_end()
                 .child(
                     theme::shadow(10.).on(div()).flex_none().child(
-                        cover(app, title, 64., 10.)
+                        cover(app, kind, title, 64., 10.)
                             .w(px(196.))
                             .h(px(196. * COVER_RATIO)),
                     ),
@@ -609,7 +615,7 @@ fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
         .flex()
         .flex_col()
         .w_full()
-        .child(backdrop(app, title, top))
+        .child(backdrop(app, kind, title, top))
         .child(band(body))
         .into_any_element()
 }

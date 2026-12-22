@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::task::Task;
-use hon_core::download::{Format, chapter_path, fetch_pages, write_chapter};
+use hon_core::db::kind_of;
+use hon_core::download::{Format, chapter_path, download_chapter};
 use hon_core::model::{ChapterNo, ChapterRef};
 use hon_core::sources::Source;
 use tokio::runtime::Handle;
@@ -171,22 +172,19 @@ impl Queue {
             return self.start(rt, sources, dir, format);
         };
         let id = job.id;
+        let format = format.for_kind(kind_of(job.series));
         let path = chapter_path(&dir, &job.title, job.chapter.number, format);
-        let chapter = job.chapter.clone();
+        let (title, chapter) = (job.title.clone(), job.chapter.clone());
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let task = rt.spawn(async move {
             let progress = tx.clone();
-            let result = async {
-                let pages = fetch_pages(source.as_ref(), &chapter, |done, total| {
-                    let _ = progress.unbounded_send(Event::Progress(done, total));
-                })
-                .await?;
-                tokio::task::spawn_blocking(move || {
-                    write_chapter(&pages, format, &path).map(|()| path)
-                })
-                .await?
-            }
-            .await;
+            let said = |done, total| {
+                let _ = progress.unbounded_send(Event::Progress(done, total));
+            };
+            let source = source.as_ref();
+            let result = download_chapter(source, &title, &chapter, format, &path, said)
+                .await
+                .map(|()| path);
             let _ = tx.unbounded_send(Event::Done(result.map_err(|e| format!("{e:#}"))));
         });
         self.running = Some(Running {

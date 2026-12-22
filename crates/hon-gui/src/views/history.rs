@@ -69,7 +69,7 @@ pub fn history(app: &App) -> AnyElement {
             title: e.series.title.clone(),
             status: entry_status(e),
             time: time_of(e.progress.updated_at),
-            art: Art::of(app, &e.series.title),
+            art: Art::of(app, e.series.kind(), &e.series.title),
             last: i + 1 == app.library.len(),
         }));
     }

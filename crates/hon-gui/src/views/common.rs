@@ -10,10 +10,11 @@ use gpui::{
 
 use super::{CARD_W, CONTENT_MAX, COVER_RATIO, GLASS_BLEND, HERO_H, SIDEBAR_W, SYNOPSIS};
 use crate::covers::Cover;
-use crate::theme::{self, Color, alpha, colors, icon};
+use crate::theme::{self, Color, Palette, alpha, colors, icon};
 use crate::ui::{self, Handler, ValueHandler};
 use crate::{App, Message, send};
-use hon_core::db::LibraryEntry;
+use hon_core::db::{LibraryEntry, Progress};
+use hon_core::model::{ChapterNo, Kind};
 
 /// The width a page's content gets inside the shell: the window less the sidebar, kept
 /// to [`CONTENT_MAX`], less the page's margins.
@@ -256,7 +257,7 @@ pub fn entry_card(app: &App, e: &LibraryEntry) -> AnyElement {
     card(
         app,
         ("entry", e.series.id as u64),
-        &e.series.title,
+        (e.series.kind(), &e.series.title),
         entry_status(e),
         entry_progress(e),
         Message::OpenEntry {
@@ -277,10 +278,69 @@ pub fn entry_progress(e: &LibraryEntry) -> Option<(u32, u32)> {
 
 pub fn entry_status(e: &LibraryEntry) -> String {
     match (e.progress.read, e.progress.last_page, e.progress.page_count) {
-        (true, ..) => format!("Read chapter {}", e.chapter),
-        (false, Some(p), Some(n)) => format!("Chapter {}, page {} of {n}", e.chapter, p + 1),
-        _ => format!("Chapter {}", e.chapter),
+        (true, ..) => format!("{} read", place(e.chapter)),
+        _ => place_in(e.series.kind(), e.chapter, &e.progress),
     }
+}
+
+/// "Chapter 98", or "Vol 3, chapter 7" for a novel's.
+pub fn place(n: ChapterNo) -> String {
+    match n.volume() {
+        Some(volume) => format!("Vol {volume}, chapter {}", n.value()),
+        None => format!("Chapter {n}"),
+    }
+}
+
+/// [`place`] inside a sentence: "chapter 98", "vol 3, chapter 7".
+pub fn place_mid(n: ChapterNo) -> String {
+    let mut place = place(n);
+    place[..1].make_ascii_lowercase();
+    place
+}
+
+/// A chapter and how far into it reading is: "Chapter 98, page 4 of 19", or
+/// "Vol 3, chapter 7 · 62%", as a novel has no pages to count.
+pub fn place_in(kind: Kind, n: ChapterNo, progress: &Progress) -> String {
+    let at = match (kind, progress.last_page, progress.page_count) {
+        (Kind::Manga, Some(p), Some(n)) => format!(", page {} of {n}", p + 1),
+        (Kind::Novel, Some(_), _) => format!(" · {}%", progress.percent()),
+        _ => String::new(),
+    };
+    place(n) + &at
+}
+
+/// The tag on a novel's cover, telling it from the manga of the same name.
+pub fn novel_tag() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .px(px(7.))
+        .py(px(3.))
+        .rounded(px(5.))
+        .bg(alpha(Color::BLACK, 0.72))
+        .child(ui::icon(icon::BOOK, 11.).text_color(Palette::DARK.accent))
+        .child(ui::text("Novel", 11., theme::BOLD).text_color(Color::WHITE))
+}
+
+/// What sits on a cover: the Novel tag, and how many chapters are unread.
+pub fn on_cover(kind: Kind, unread: Option<u32>) -> [Option<Div>; 2] {
+    let tag = (kind == Kind::Novel).then(|| {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .p(px(7.))
+            .child(novel_tag())
+    });
+    let badge = unread.filter(|&n| n > 0).map(|n| {
+        div().absolute().top_0().right_0().p(px(7.)).child(tip(
+            div().id("unread").child(count_badge(n as usize)),
+            "Unread chapters",
+        ))
+    });
+    [tag, badge]
 }
 
 /// A cover with the series' name and a line about it, and a meter under the cover when a
@@ -288,7 +348,7 @@ pub fn entry_status(e: &LibraryEntry) -> String {
 pub fn card(
     app: &App,
     id: impl Into<gpui::ElementId>,
-    title: &str,
+    (kind, title): (Kind, &str),
     note: String,
     progress: Option<(u32, u32)>,
     msg: Message,
@@ -300,16 +360,11 @@ pub fn card(
         .flex_1()
         .min_h_0()
         .w_full()
-        .child(cover(app, title, 34., 8.).size_full())
-        .when_some(unread.filter(|&n| n > 0), |p, n| {
-            p.child(div().absolute().top_0().left_0().p(px(7.)).child(tip(
-                div().id("unread").child(count_badge(n as usize)),
-                "Unread chapters",
-            )))
-        });
+        .child(cover(app, kind, title, 34., 8.).size_full())
+        .children(on_cover(kind, unread).into_iter().flatten());
     let line = match progress {
         Some((done, total)) => {
-            meter(done, total, theme::vivid(cover_color(app, title)), 3.).into_any_element()
+            meter(done, total, theme::vivid(cover_color(app, kind, title)), 3.).into_any_element()
         }
         None => div().h(px(3.)).flex_none().into_any_element(),
     };
@@ -341,13 +396,13 @@ pub fn card(
 }
 
 /// A series' cover, or its initial on its color while there's none. Size it as a div.
-pub fn cover(app: &App, title: &str, initial: f32, radius: f32) -> Div {
+pub fn cover(app: &App, kind: Kind, title: &str, initial: f32, radius: f32) -> Div {
     let frame = div()
         .relative()
         .overflow_hidden()
         .rounded(px(radius))
         .flex_none();
-    if let Some(image) = app.cover(title).and_then(|c| c.image.as_ref()) {
+    if let Some(image) = app.cover(kind, title).and_then(|c| c.image.as_ref()) {
         return frame.child(art(image, radius));
     }
     let letter: String = title
@@ -355,7 +410,7 @@ pub fn cover(app: &App, title: &str, initial: f32, radius: f32) -> Div {
         .find(|c| c.is_alphanumeric())
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_default();
-    theme::fill(theme::deep(cover_color(app, title)), radius)
+    theme::fill(theme::deep(cover_color(app, kind, title)), radius)
         .on(frame)
         .flex()
         .items_center()
@@ -374,8 +429,8 @@ pub fn art(picture: &ui::Picture, radius: f32) -> impl IntoElement {
         .object_fit(ObjectFit::Cover)
 }
 
-pub fn cover_color(app: &App, title: &str) -> Option<Color> {
-    app.cover(title).and_then(|c| c.color)
+pub fn cover_color(app: &App, kind: Kind, title: &str) -> Option<Color> {
+    app.cover(kind, title).and_then(|c| c.color)
 }
 
 /// How far along a chapter or series is, as a line.
@@ -443,8 +498,8 @@ pub fn library_button(app: &App, id: i64) -> AnyElement {
 
 /// A header over the series' artwork (its banner, else its cover blurred, else its
 /// color), fading into the background below. `content` sits along its bottom.
-pub fn backdrop(app: &App, title: &str, content: impl IntoElement) -> Div {
-    let art_of = app.cover(title);
+pub fn backdrop(app: &App, kind: Kind, title: &str, content: impl IntoElement) -> Div {
+    let art_of = app.cover(kind, title);
     let layer = || div().absolute().top_0().left_0().size_full();
     let wash = match art_of {
         Some(Cover {
@@ -594,6 +649,25 @@ pub fn chapter_count(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_name_the_volume_and_say_how_far() {
+        let no = |s: &str| ChapterNo::parse_key(s).unwrap();
+        assert_eq!(place(no("98")), "Chapter 98");
+        assert_eq!(place(no("3:7")), "Vol 3, chapter 7");
+        assert_eq!(place_mid(no("3:7")), "vol 3, chapter 7");
+        let at = Progress {
+            read: false,
+            last_page: Some(3),
+            page_count: Some(19),
+            source: None,
+            updated_at: 0,
+        };
+        let manga = place_in(Kind::Manga, no("98"), &at);
+        assert_eq!(manga, "Chapter 98, page 4 of 19");
+        let novel = place_in(Kind::Novel, no("3:7"), &at);
+        assert_eq!(novel, "Vol 3, chapter 7 · 15%");
+    }
 
     #[test]
     fn relative_times_read_naturally() {

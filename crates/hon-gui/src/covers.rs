@@ -1,15 +1,17 @@
 //! What AniList knows about a series, kept on disk so each is asked for once: cover and
 //! banner art, a dominant color, and the facts a series page shows. Sources give none of
-//! this. Also AniList's trending manga, for the Discover screen.
+//! this. Also AniList's trending manga and novels, for the Discover screen.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::cover_key;
+use crate::on_disk::OnDisk;
 use crate::theme::Color;
 use crate::ui::Picture;
 use anyhow::Context;
 use hon_core::local::LocalSeries;
-use hon_core::model::normalize_title;
+use hon_core::model::{Kind, normalize_title};
 use hon_core::search::TitleGroup;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,10 +34,15 @@ const FIELDS: &str = "fragment m on Media { id title { english romaji } descript
                       genres averageScore status startDate { year } bannerImage \
                       coverImage { extraLarge color } }";
 const BY_ID: &str = "query ($id: Int) { Media(id: $id, type: MANGA) { ...m } }";
-const BY_TITLE: &str = "query ($q: String) { Media(search: $q, type: MANGA, isAdult: false, \
-                        sort: SEARCH_MATCH) { ...m } }";
+/// AniList keeps novels among the manga, by their format.
+const MANGA_BY_TITLE: &str = "query ($q: String) { Media(search: $q, type: MANGA, isAdult: false, \
+                              format_not_in: [NOVEL], sort: SEARCH_MATCH) { ...m } }";
+const NOVEL_BY_TITLE: &str = "query ($q: String) { Media(search: $q, type: MANGA, isAdult: false, \
+                              format_in: [NOVEL], sort: SEARCH_MATCH) { ...m } }";
 const TRENDING: &str = "query { Page(perPage: 24) { media(type: MANGA, sort: TRENDING_DESC, \
                         isAdult: false, format_in: [MANGA], countryOfOrigin: \"JP\") { ...m } } }";
+const TRENDING_NOVELS: &str = "query { Page(perPage: 24) { media(type: MANGA, sort: TRENDING_DESC, \
+                               isAdult: false, format_in: [NOVEL]) { ...m } } }";
 
 /// The facts about a series.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -93,7 +100,7 @@ pub struct Header {
     pub backdrop: Option<Picture>,
 }
 
-/// A trending manga: its title and the key its cover is cached under.
+/// A trending manga or novel: its title and the key its cover is cached under.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Trend {
     pub title: String,
@@ -122,7 +129,7 @@ impl Covers {
 
     /// What's known about the series under `key`: from disk, else from AniList by its
     /// linked entry or by `title`. Empty on network errors, so it's tried again later.
-    pub async fn get(&self, key: &str, title: &str, anilist_id: Option<i64>) -> Cover {
+    pub async fn get(&self, key: &str, kind: Kind, title: &str, anilist_id: Option<i64>) -> Cover {
         let base = self.base(key);
         if let Some(cover) = load(base.clone()).await {
             return cover;
@@ -130,7 +137,10 @@ impl Covers {
         let _turn = self.gate.acquire().await;
         let body = match anilist_id {
             Some(id) => json!({ "query": format!("{BY_ID} {FIELDS}"), "variables": { "id": id } }),
-            None => json!({ "query": format!("{BY_TITLE} {FIELDS}"), "variables": { "q": title } }),
+            None => {
+                let query = by_title(kind);
+                json!({ "query": format!("{query} {FIELDS}"), "variables": { "q": title } })
+            }
         };
         let media = match self.ask(body).await {
             Ok(value) => value["data"]["Media"].clone(),
@@ -146,7 +156,13 @@ impl Covers {
 
     /// AniList's names for the series under `key`: from disk, else asked by its linked entry
     /// or by `title`. `None` on network errors, so it's asked again later.
-    pub async fn names(&self, key: &str, title: &str, anilist_id: Option<i64>) -> Option<Names> {
+    pub async fn names(
+        &self,
+        key: &str,
+        kind: Kind,
+        title: &str,
+        anilist_id: Option<i64>,
+    ) -> Option<Names> {
         let path = self.base(key).with_extension("names");
         if let Ok(bytes) = tokio::fs::read(&path).await
             && let Ok(names) = serde_json::from_slice(&bytes)
@@ -156,7 +172,10 @@ impl Covers {
         let _turn = self.gate.acquire().await;
         let body = match anilist_id {
             Some(id) => json!({ "query": format!("{BY_ID} {NAMES}"), "variables": { "id": id } }),
-            None => json!({ "query": format!("{BY_TITLE} {NAMES}"), "variables": { "q": title } }),
+            None => {
+                let query = by_title(kind);
+                json!({ "query": format!("{query} {NAMES}"), "variables": { "q": title } })
+            }
         };
         let media = self.ask(body).await.ok()?["data"]["Media"].clone();
         let found = Names {
@@ -168,30 +187,55 @@ impl Covers {
         Some(found)
     }
 
-    /// The cover of a series in the library folders: the cover image in its folder, else
-    /// AniList's when `anilist`, else its first page.
-    pub async fn local(&self, key: &str, series: &LocalSeries, anilist: bool) -> Cover {
+    /// The cover of a series in the library folders: the cover image in its folder or its
+    /// first book's, else AniList's when `anilist`, else its first page.
+    pub async fn local(&self, key: &str, series: &OnDisk, anilist: bool) -> Cover {
         let mut cover = if anilist {
-            self.get(key, &series.title, None).await
+            self.get(key, series.kind(), series.title(), None).await
         } else {
             Cover::default()
         };
-        let art = match &series.cover {
-            Some(file) => self.own_cover(key, file).await,
-            None if cover.image.is_none() => self.first_page(key, series).await,
-            None => None,
+        let (art, own) = match series {
+            OnDisk::Comic(series) => match &series.cover {
+                Some(file) => (self.own_cover(key, file).await, true),
+                None if cover.image.is_none() => (self.first_page(key, series).await, false),
+                None => (None, false),
+            },
+            OnDisk::Novel(novel) => match novel.books().next() {
+                Some(book) => (self.book_cover(key, &book.path).await, true),
+                None => (None, false),
+            },
         };
         if let Some(file) = art {
             cover.image = Some(Picture::from_path(&file));
             cover.file = Some(file);
-            cover.own = series.cover.is_some();
+            cover.own = own;
         }
         cover
+    }
+
+    /// The cover in the EPUB at `file`, kept under `key` until the file changes.
+    pub async fn book_cover(&self, key: &str, file: &Path) -> Option<PathBuf> {
+        self.kept_small(key, file, |file| {
+            hon_core::epub::Book::open(file).ok()?.cover().ok()?
+        })
+        .await
     }
 
     /// A series folder's cover image at the size covers are drawn, kept on disk until the
     /// image changes.
     async fn own_cover(&self, key: &str, file: &Path) -> Option<PathBuf> {
+        self.kept_small(key, file, |file| std::fs::read(file).ok())
+            .await
+    }
+
+    /// The image `read` takes from `file`, at the size covers are drawn.
+    async fn kept_small(
+        &self,
+        key: &str,
+        file: &Path,
+        read: fn(&Path) -> Option<Vec<u8>>,
+    ) -> Option<PathBuf> {
         let small = named(&self.base(key), "own.jpg");
         let (from, to) = (file.to_path_buf(), small.clone());
         let made = tokio::task::spawn_blocking(move || {
@@ -199,7 +243,7 @@ impl Covers {
             if changed(&to).is_some_and(|at| Some(at) >= changed(&from)) {
                 return Some(());
             }
-            let img = ::image::load_from_memory(&std::fs::read(&from).ok()?).ok()?;
+            let img = ::image::load_from_memory(&read(&from)?).ok()?;
             write_jpeg(&to, &img.thumbnail(COVER_SIZE.0, COVER_SIZE.1))
         });
         made.await.ok()?.map(|()| small)
@@ -260,21 +304,32 @@ impl Covers {
         write_art(base, Some("banner"), &bytes)
     }
 
-    /// AniList's trending manga as last fetched, and whether that's under `TRENDING_FOR`
-    /// seconds old.
-    pub async fn saved_trending(&self) -> Option<(Vec<Trend>, bool)> {
-        let bytes = tokio::fs::read(self.dir.join("trending.json")).await.ok()?;
+    fn trending_file(&self, kind: Kind) -> PathBuf {
+        self.dir.join(match kind {
+            Kind::Manga => "trending.json",
+            Kind::Novel => "trending-novels.json",
+        })
+    }
+
+    /// AniList's trending manga or novels as last fetched, and whether that's under
+    /// `TRENDING_FOR` seconds old.
+    pub async fn saved_trending(&self, kind: Kind) -> Option<(Vec<Trend>, bool)> {
+        let bytes = tokio::fs::read(self.trending_file(kind)).await.ok()?;
         let (at, trends) = serde_json::from_slice::<(i64, Vec<Trend>)>(&bytes).ok()?;
         Some((trends, hon_core::db::now() - at < TRENDING_FOR))
     }
 
-    /// AniList's trending manga, fetched now and saved. Their covers are cached as a side
+    /// AniList's trending manga or novels, fetched now and saved. Their covers are cached as a side
     /// effect, so `get` finds them on disk. Empty when AniList can't be reached.
-    pub async fn trending(&self) -> Vec<Trend> {
-        let path = self.dir.join("trending.json");
+    pub async fn trending(&self, kind: Kind) -> Vec<Trend> {
+        let path = self.trending_file(kind);
         let now = hon_core::db::now();
+        let query = match kind {
+            Kind::Manga => TRENDING,
+            Kind::Novel => TRENDING_NOVELS,
+        };
         let Ok(value) = self
-            .ask(json!({ "query": format!("{TRENDING} {FIELDS}") }))
+            .ask(json!({ "query": format!("{query} {FIELDS}") }))
             .await
         else {
             return Vec::new();
@@ -289,7 +344,7 @@ impl Covers {
             let Some(title) = title["english"].as_str().or(title["romaji"].as_str()) else {
                 continue;
             };
-            let key = hon_core::model::normalize_title(title);
+            let key = cover_key(kind, title);
             let base = self.base(&key);
             if !base.with_extension("json").exists() {
                 self.store(&base, media).await;
@@ -360,6 +415,13 @@ impl Covers {
             banner_url: media["bannerImage"].as_str().map(str::to_string),
         };
         let _ = save(base, &info, Some(&bytes));
+    }
+}
+
+fn by_title(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Manga => MANGA_BY_TITLE,
+        Kind::Novel => NOVEL_BY_TITLE,
     }
 }
 
@@ -574,10 +636,13 @@ mod tests {
             chapters: Vec::new(),
             cover: Some(file),
         };
-        let cover = covers.local("t", &series, false).await;
+        let cover = covers
+            .local("t", &OnDisk::Comic(series.clone()), false)
+            .await;
         assert!(cover.image.is_some() && cover.own);
         series.cover = None;
-        assert!(!covers.local("t", &series, false).await.own);
+        let without = OnDisk::Comic(series);
+        assert!(!covers.local("t", &without, false).await.own);
     }
 
     /// A saved trending list comes back whatever its age, with whether it's still fresh.
@@ -585,7 +650,7 @@ mod tests {
     async fn saved_trending_comes_back_old_or_new() {
         let dir = tempfile::tempdir().unwrap();
         let covers = Covers::new(dir.path().to_path_buf());
-        assert_eq!(covers.saved_trending().await, None);
+        assert_eq!(covers.saved_trending(Kind::Manga).await, None);
         let trends = vec![Trend {
             title: "Blue Box".into(),
             key: "blue-box".into(),
@@ -594,7 +659,9 @@ mod tests {
         for (at, fresh) in [(now - 60, true), (now - TRENDING_FOR - 60, false)] {
             let bytes = serde_json::to_vec(&(at, &trends)).unwrap();
             std::fs::write(dir.path().join("trending.json"), bytes).unwrap();
-            assert_eq!(covers.saved_trending().await, Some((trends.clone(), fresh)));
+            let saved = covers.saved_trending(Kind::Manga).await;
+            assert_eq!(saved, Some((trends.clone(), fresh)));
+            assert_eq!(covers.saved_trending(Kind::Novel).await, None);
         }
     }
 
@@ -705,6 +772,7 @@ pub fn join_same_series(
                 theirs
                     .as_ref()
                     .is_some_and(|t| t.anilist_id == i.anilist_id)
+                    && o.kind == g.kind
                     && named(o, i)
                     && named(g, i)
                     && o.sources
@@ -762,6 +830,7 @@ mod join_tests {
             published: None,
         };
         TitleGroup {
+            kind: Kind::Manga,
             keys: vec![normalize_title(title)],
             title: title.into(),
             sources: vec![SourceSummary::new(manga, vec![chapter])],
