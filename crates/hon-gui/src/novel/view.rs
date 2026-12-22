@@ -11,13 +11,14 @@ use gpui::{
     list, px, relative,
 };
 use hon_core::model::ChapterRef;
-use hon_core::novels::chapter_name;
+use hon_core::novels::{self, chapter_name};
 use hon_core::text::{Align, Block};
 
 use super::layout::{self, Part, Piece, QUOTE, Set, Type, fit, page_of, paginate};
 use super::{Art, FIND_INPUT, Load, Msg, Section, Side, Text, TextReader};
 use crate::Message;
 use crate::books::volume_name;
+use crate::fonts;
 use crate::reader::view::{LIGHTS, Responsive, centered, column, round, row, seg, segments};
 use crate::reader::{BAR_H, BOTTOM_H, LINE_H};
 use crate::settings::{
@@ -105,6 +106,8 @@ pub fn title(c: &ChapterRef) -> Title {
     };
     let rest = bare(&number).or_else(|| bare(&c.number.value().to_string()));
     let volume = c.number.volume().map(|v| format!("Volume {v}"));
+    // A book's chapters are counted by hon: the book itself may number them differently.
+    let counted = c.source.slug() == novels::SLUG;
     match rest {
         Some(rest) if !rest.is_empty() => Title {
             over: Some(match volume {
@@ -114,8 +117,7 @@ pub fn title(c: &ChapterRef) -> Title {
             name: rest,
         },
         None if !name.is_empty() => Title {
-            // A volume's chapters are counted by hon: the book itself may not number them.
-            over: Some(volume.unwrap_or(number)),
+            over: volume.or((!counted).then_some(number)),
             name: name.to_string(),
         },
         _ => Title {
@@ -409,6 +411,12 @@ impl TextReader {
             )
             .child(content)
             .children(self.speech_bar())
+            .when(self.speaking.is_none(), |d| {
+                d.child(AskFont {
+                    font: self.settings.font.clone(),
+                    bottom: self.above_bottom(),
+                })
+            })
     }
 
     fn failed(&self, error: &str) -> AnyElement {
@@ -1199,6 +1207,14 @@ impl TextReader {
     }
 
     /// The controls for reading aloud, over the bottom of the text while it does.
+    /// Where what floats over the text sits: in pages, clear of their numbers.
+    fn above_bottom(&self) -> f32 {
+        match self.mode() {
+            Mode::Pages => 44.,
+            Mode::Strip => 22.,
+        }
+    }
+
     fn speech_bar(&self) -> Option<Div> {
         let speaking = self.speaking.as_ref()?;
         let c = colors();
@@ -1260,7 +1276,7 @@ impl TextReader {
         Some(
             div()
                 .absolute()
-                .bottom(px(if self.mode() == Mode::Pages { 44. } else { 22. }))
+                .bottom(px(self.above_bottom()))
                 .left_0()
                 .w_full()
                 .flex()
@@ -1717,6 +1733,80 @@ fn with_reader<R>(
     })?
 }
 
+/// Asks once whether to download Literata or read in a font the system has.
+#[derive(IntoElement)]
+struct AskFont {
+    /// The font set for novels: a question only for who hasn't picked another.
+    font: String,
+    bottom: f32,
+}
+
+impl RenderOnce for AskFont {
+    fn render(self, _: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let here = layout::family(fonts::FAMILY, cx);
+        let state = crate::read_app(cx, |app| (app.prefs().asked_font, app.getting_font));
+        let (asked, getting) = state.unwrap_or((true, false));
+        if asked || self.font != fonts::FAMILY || here == fonts::FAMILY {
+            return div();
+        }
+        let c = colors();
+        let button = |id, style: fn(Status) -> Look, label: String, message| {
+            ui::button(id, style, (!getting).then(|| crate::send(message)))
+                .px(px(16.))
+                .py(px(8.))
+                .child(ui::text(label, 13., theme::SEMI))
+        };
+        let get = match getting {
+            true => "Downloading…".to_string(),
+            false => format!("Download, {}", fonts::SIZE),
+        };
+        let card = theme::floating()
+            .on(column(14.))
+            .occlude()
+            .max_w(px(430.))
+            .mx(px(16.))
+            .p(px(20.))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .child(
+                column(6.)
+                    .child(
+                        ui::text("Download a font for novels?", 16., theme::BOLD)
+                            .text_color(c.text),
+                    )
+                    .child(
+                        ui::text(
+                            format!(
+                                "{} is made for reading books. Without it, novels are in {here}. \
+                                 You can change this under Aa.",
+                                fonts::FAMILY
+                            ),
+                            13.,
+                            theme::BODY,
+                        )
+                        .text_color(c.muted),
+                    ),
+            )
+            .child(
+                row(10.)
+                    .child(button("font-get", theme::primary, get, Message::GetFont))
+                    .child(button(
+                        "font-system",
+                        theme::secondary,
+                        format!("Use {here}"),
+                        Message::SystemFont,
+                    )),
+            );
+        div()
+            .absolute()
+            .bottom(px(self.bottom))
+            .left_0()
+            .w_full()
+            .flex()
+            .justify_center()
+            .child(card)
+    }
+}
+
 /// The fonts to choose from: hon's own, the one in use, and every one installed.
 #[derive(IntoElement)]
 struct Fonts {
@@ -1728,7 +1818,9 @@ impl RenderOnce for Fonts {
     fn render(self, _: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
         let c = colors();
         let current = layout::family(&self.settings.font, cx);
-        let serif = layout::family("Literata", cx);
+        let serif = layout::family(fonts::FAMILY, cx);
+        let missing = serif != fonts::FAMILY;
+        let getting = crate::read_app(cx, |app| app.getting_font).unwrap_or(false);
         let mut names = vec![SharedString::from("Figtree"), serif];
         if !names.contains(&current) {
             names.push(current.clone());
@@ -1760,7 +1852,21 @@ impl RenderOnce for Fonts {
         let every: Vec<SharedString> =
             layout::installed(cx, |all| all.iter().map(|n| n.clone().into()).collect());
         let choose = every.clone();
-        column(2.).children(rows).child(
+        // Not set in the font itself: gpui would remember that it isn't there.
+        let get = missing.then(|| {
+            let note = match getting {
+                true => "Downloading…".to_string(),
+                false => format!("Download, {}", fonts::SIZE),
+            };
+            let get = (!getting).then(|| crate::send(Message::GetFont));
+            ui::button("font-download", theme::nav(false), get)
+                .w_full()
+                .px(px(12.))
+                .py(px(8.))
+                .child(ui::text(fonts::FAMILY, 15., theme::BODY).flex_1())
+                .child(ui::text(note, 12., theme::BODY).text_color(c.faint))
+        });
+        column(2.).children(rows).children(get).child(
             div().pt(px(6.)).child(
                 ui::dropdown(
                     "text-fonts",
@@ -1784,9 +1890,9 @@ mod tests {
 
     #[test]
     fn a_title_says_the_number_once() {
-        let of = |number: &str, name: Option<&str>| {
+        let from = |source: &str, number: &str, name: Option<&str>| {
             let t = title(&ChapterRef {
-                source: SourceId::new("s", "S"),
+                source: SourceId::new(source, "S"),
                 id: "1".into(),
                 number: ChapterNo::parse_key(number).unwrap(),
                 title: name.map(String::from),
@@ -1794,6 +1900,7 @@ mod tests {
             });
             (t.over.unwrap_or_default(), t.name)
         };
+        let of = |number: &str, name: Option<&str>| from("s", number, name);
         let two = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(of("7", None), two("", "Chapter 7"));
         assert_eq!(of("7", Some("Chapter 7")), two("", "Chapter 7"));
@@ -1804,5 +1911,9 @@ mod tests {
         assert_eq!(of("7", Some("70 Years")), two("Chapter 7", "70 Years"));
         assert_eq!(of("3:1", Some("Prologue")), two("Volume 3", "Prologue"));
         assert_eq!(of("3:7", None), two("Volume 3", "Chapter 7"));
+        let book = |name: &str| from(novels::SLUG, "4", Some(name));
+        let hole = "CHAPTER I. Down the Rabbit-Hole";
+        assert_eq!(book(hole), two("", hole), "4 is only its place in the file");
+        assert_eq!(book("Chapter 4: Tea"), two("Chapter 4", "Tea"));
     }
 }

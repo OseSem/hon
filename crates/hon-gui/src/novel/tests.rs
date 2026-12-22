@@ -336,6 +336,24 @@ fn every_novel_open_looks_the_same() {
 }
 
 #[test]
+fn the_font_question_is_answered_once() {
+    let mut l = library();
+    l.open(1);
+    assert!(!l.h.app.prefs().asked_font);
+    l.h.app.getting_font = true;
+    l.h.send(Message::GotFont(Err("no network".into())));
+    assert!(!l.h.app.getting_font, "it can be tried again");
+    assert!(!l.h.app.prefs().asked_font);
+    let note = l.h.app.notes.last().unwrap();
+    assert_eq!(note, "Literata didn't download: no network");
+    l.h.send(Message::SystemFont);
+    let saved = std::fs::read_to_string(l.dir.path().join("gui.json")).unwrap();
+    assert!(saved.contains(r#""asked_font": true"#), "{saved}");
+    l.h.send(Message::FontAdded);
+    assert_eq!(l.reader().settings().font, "Literata");
+}
+
+#[test]
 fn reading_aloud_goes_on_to_the_last_chapter() {
     let mut l = library();
     l.open(2);

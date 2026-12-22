@@ -10,7 +10,8 @@
   paragraph you stopped at. AniList keeps track of novels too.
 - hon-gui scrolls a novel or turns its pages, with your font, size, spacing, margins and
   paper colour. It has a contents list, bookmarks, search in the chapter and auto-scroll,
-  and reads aloud with your system's voices.
+  and reads aloud with your system's voices. The first novel you open asks whether to use
+  your system's serif font or download Literata (1.3 MB).
 - `hon read` shows novels in the terminal, `hon download` saves their chapters as EPUB, and
   `hon export` joins them into one book. In hon-gui that's Export as EPUB on the series'
   page. `text_width` in `config.toml` sets how wide the terminal shows the text.

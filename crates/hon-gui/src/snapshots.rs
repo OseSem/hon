@@ -32,6 +32,11 @@ fn headless() -> HeadlessAppContext {
         gpui_platform::current_headless_renderer()
     });
     cx.update(|cx| crate::theme::load_fonts(cx)).unwrap();
+    // As the app does when it starts.
+    let home = std::env::var_os("HON_HOME").map(PathBuf::from);
+    if let Some(saved) = home.and_then(|home| crate::fonts::saved(&home)) {
+        cx.update(|cx| crate::fonts::add(saved, cx)).unwrap();
+    }
     crate::ui::image::decode_now(true);
     cx
 }
@@ -283,6 +288,8 @@ fn novels() {
         h.send(Message::Text(id, N::Set(Box::new(new))));
     };
     set(&mut h, &|s| *s = TextSettings::default());
+    h.shot("novel-font");
+    h.send(Message::SystemFont);
     h.shot("novel-strip-top");
     for _ in 0..3 {
         text(&mut h, N::Screen(true));

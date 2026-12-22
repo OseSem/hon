@@ -12,6 +12,7 @@ mod covers;
 mod downloads;
 #[cfg(target_os = "macos")]
 mod drawables;
+mod fonts;
 #[cfg(target_os = "macos")]
 mod glass;
 mod instance;
@@ -156,6 +157,15 @@ fn main() {
     gpui_platform::application().run(move |cx: &mut gpui::App| {
         if let Err(e) = theme::load_fonts(cx) {
             eprintln!("warning: hon's fonts didn't load: {e:#}");
+        }
+        let data = started
+            .as_ref()
+            .ok()
+            .and_then(|s| s.settings.path().parent());
+        if let Some(saved) = data.and_then(fonts::saved)
+            && let Err(e) = fonts::add(saved, cx)
+        {
+            eprintln!("warning: the book font didn't load: {e:#}");
         }
         let (app, boot) = App::boot(started, launch, boot_handle);
         let opening = cx.open_window(window_options(cx), move |window, cx| {
@@ -564,6 +574,13 @@ pub enum Message {
     ExportTo(i64, views::Batch, Option<PathBuf>),
     Exported(ExportStep),
     StopExport,
+    /// Downloads Literata, for novels.
+    GetFont,
+    GotFont(Result<fonts::Fonts, String>),
+    /// gpui has it now.
+    FontAdded,
+    /// Reads novels in a font that's there already.
+    SystemFont,
     Back,
     /// The mouse's back button: what Esc does.
     MouseBack,
@@ -739,6 +756,8 @@ pub struct App {
     /// What novels' files say, by series id.
     facts: HashMap<i64, books::Facts>,
     pub exporting: Option<Exporting>,
+    /// Literata is on its way.
+    pub getting_font: bool,
     pub downloads: downloads::Queue,
     /// Unread chapters of each series the sources have listed, by series id.
     pub unread: HashMap<i64, u32>,
@@ -1246,6 +1265,7 @@ impl App {
             novels_newest_first: false,
             facts: HashMap::new(),
             exporting: None,
+            getting_font: false,
             downloads: downloads::Queue::default(),
             unread: HashMap::new(),
             updates: Vec::new(),
@@ -2420,6 +2440,45 @@ impl App {
             }
             Message::StopExport => {
                 self.exporting = None;
+                Task::none()
+            }
+            Message::GetFont => {
+                let data = self.data_dir().map(std::path::Path::to_path_buf);
+                let Some(data) = data.filter(|_| !self.getting_font) else {
+                    return Task::none();
+                };
+                self.getting_font = true;
+                let http = hon_core::sources::http_client();
+                let job = self.rt.spawn(fonts::download(http, data));
+                Task::perform(job, |got| {
+                    let got = got.map_err(anyhow::Error::from).flatten();
+                    Message::GotFont(got.map_err(|e| format!("{e:#}")))
+                })
+            }
+            Message::GotFont(Ok(fonts)) => Task::op(
+                task::Op::Run(Box::new(move |_, cx| {
+                    if let Err(e) = fonts::add(fonts, cx) {
+                        eprintln!("warning: the book font didn't load: {e:#}");
+                    }
+                })),
+                |_| Some(Message::FontAdded),
+            ),
+            Message::GotFont(Err(e)) => {
+                self.getting_font = false;
+                self.notes
+                    .push(format!("{} didn't download: {e}", fonts::FAMILY));
+                Task::none()
+            }
+            Message::FontAdded => {
+                self.getting_font = false;
+                self.prefs.asked_font = true;
+                self.prefs.text.font = fonts::FAMILY.into();
+                self.save_prefs();
+                self.restyle(&ctx, None)
+            }
+            Message::SystemFont => {
+                self.prefs.asked_font = true;
+                self.save_prefs();
                 Task::none()
             }
             Message::Back => self.back(),

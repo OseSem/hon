@@ -118,6 +118,9 @@ turn into series and volumes.
 - Scroll through the text or turn pages, one or two at a time. The next chapter follows by
   itself in both.
 - Aa sets the font, size, line spacing, margins and paper colour, for every novel at once.
+- The first novel you open asks which font to use: a serif your system has, or Literata,
+  which hon downloads from its designers' repo on GitHub (1.3 MB). hon downloads no font
+  unless you ask, and you can change your mind under Aa.
 - hon remembers the paragraph you stopped at, so making the text bigger doesn't lose it.
   Bookmarks point at a paragraph too.
 - The headphones read the chapter aloud and go on to the next one, with the paragraph being

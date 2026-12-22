@@ -12,6 +12,8 @@ mod layout;
 mod tests;
 mod view;
 
+pub use layout::fonts_changed;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;

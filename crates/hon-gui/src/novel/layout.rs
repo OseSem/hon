@@ -43,6 +43,11 @@ pub fn installed<R>(cx: &gpui::App, f: impl FnOnce(&BTreeSet<String>) -> R) -> R
     })
 }
 
+/// Looks again which families there are, the next time that's asked.
+pub fn fonts_changed() {
+    INSTALLED.set(None);
+}
+
 /// The family `name` is set in: itself, or a serif that's here.
 pub fn family(name: &str, cx: &gpui::App) -> SharedString {
     installed(cx, |known| {
@@ -99,8 +104,10 @@ pub struct Set {
 
 /// A quote's text starts and ends this far in.
 pub const QUOTE: f32 = 28.0;
-/// One em, twice: the indent of a paragraph's first line.
-const INDENT: &str = "\u{2003}\u{2002}";
+/// The indent of a paragraph's first line, about 1.5 em in [`INDENT_FONT`]. Few book fonts
+/// have the wide spaces, and the one a system takes them from may make them any width.
+const INDENT: &str = "\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}";
+const INDENT_FONT: &str = "Figtree";
 
 /// `block` as text; `None` for images and rules. `first` is a paragraph with none before it
 /// to be told from, as after a heading, which has no indent.
@@ -127,7 +134,9 @@ pub fn set(block: &Block, t: &Type, first: bool, ink: Color) -> Option<Set> {
     let mut runs = Vec::with_capacity(spans.len() + 1);
     if indent {
         text.push_str(INDENT);
-        runs.push(run(shift, t, false, false, ink));
+        let mut indent = run(shift, t, false, false, ink);
+        indent.font = gpui::font(INDENT_FONT);
+        runs.push(indent);
     }
     for Span {
         text: words,

@@ -311,6 +311,8 @@ pub struct Prefs {
     pub reader: Settings,
     /// How novels are read.
     pub text: TextSettings,
+    /// Whether to download Literata was answered.
+    pub asked_font: bool,
     pub sort: Sort,
     pub shows: Shows,
     pub view: View,
@@ -369,6 +371,7 @@ impl Default for Prefs {
         Prefs {
             reader: Settings::default(),
             text: TextSettings::default(),
+            asked_font: false,
             sort: Sort::Recent,
             shows: Shows::All,
             view: View::Covers,
