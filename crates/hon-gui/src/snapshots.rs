@@ -170,6 +170,7 @@ impl Harness {
             tracking: None,
         });
         let started = crate::Started {
+            in_use: crate::InUse::mark_or_warn(&paths),
             latest: Rc::new(RefCell::new(ctx.clone())),
             ctx,
             sources: Vec::new(),
@@ -1723,6 +1724,36 @@ fn settings_short() {
     h.shot("settings-short");
     h.send(Message::SettingsPane(crate::views::Pane::Reading));
     h.shot("settings-short-reading");
+}
+
+/// Settings → Backup: as it opens, with the backup at `HON_BACKUP` chosen, and once it's
+/// restored into the copy.
+#[test]
+#[ignore = "needs HON_HOME, HON_SNAPSHOTS and HON_BACKUP"]
+fn backup() {
+    use crate::backup::Msg;
+    let (Some(out), Some(file)) = (out_dir(), std::env::var_os("HON_BACKUP")) else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to, and HON_BACKUP to a backup");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    h.app.welcome = None;
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::SettingsPane(crate::views::Pane::Backup));
+    h.shot("backup");
+    h.send(Message::Backup(Msg::Chosen(Some(file.into()))));
+    h.shot("backup-chosen");
+    h.send(Message::Backup(Msg::Settings(true)));
+    h.shot("backup-settings");
+    let full = std::mem::replace(&mut h.size, Size::new(940.0, 620.0));
+    h.shot("backup-short");
+    h.size = full;
+    h.send(Message::Backup(Msg::Replace(true)));
+    h.shot("backup-replace");
+    h.send(Message::Backup(Msg::Repo(0, true)));
+    h.send(Message::Backup(Msg::Restore));
+    h.shot("backup-restored");
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.shot("backup-library");
 }
 
 /// Settings → Tracking logged out, pasting a token, then logged in with a made-up login (in

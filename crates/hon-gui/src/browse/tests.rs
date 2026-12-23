@@ -264,6 +264,7 @@ fn start(out: &Path, home: &Path, repo: Option<&Path>) -> Harness {
         tracking: None,
     });
     let started = Started {
+        in_use: crate::InUse::mark_or_warn(&paths),
         latest: Rc::new(RefCell::new(ctx.clone())),
         ctx,
         sources: loaded,

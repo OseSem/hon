@@ -137,13 +137,14 @@ pub fn apply_remote(
 }
 
 /// Queues hon's number for the series when it's linked under `account` and ahead of the
-/// tracker's number as last seen. Returns whether something was queued.
+/// tracker's number as last seen. A restored series waits until a chapter of it is read
+/// here. Returns whether something was queued.
 pub fn queue_local(db: &Db, tracker: &str, account: &str, series: i64) -> anyhow::Result<bool> {
     let Some(link) = db.link(series, tracker, account)? else {
         return Ok(false);
     };
     let number = local_number(&db.progress(series)?);
-    if link.remote_id.is_none() || number <= link.synced.unwrap_or(0) {
+    if link.remote_id.is_none() || number <= link.synced.unwrap_or(0) || db.tracking_held(series)? {
         return Ok(false);
     }
     db.queue_progress(series, tracker, account, number)?;

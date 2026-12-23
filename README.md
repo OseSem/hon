@@ -47,6 +47,8 @@ desktop app is a Homebrew cask and on the releases page.
 - Downloads chapters as PDF, CBZ or images for any other reader.
 - Keeps your progress in step with AniList, so Mihon on your phone carries on where hon
   stopped.
+- Backs up your library, progress and settings to one file, and restores it on another
+  computer.
 - Hands chapters to OpenComic and follows your progress there.
 
 <p>

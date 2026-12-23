@@ -9,7 +9,8 @@
   <a href="#reading">Reading</a> ·
   <a href="#opening-files-from-other-apps">Opening files</a> ·
   <a href="#looks">Looks</a> ·
-  <a href="#anilist">AniList</a>
+  <a href="#anilist">AniList</a> ·
+  <a href="#backup">Backup</a>
 </p>
 
 ![hon-gui's home screen, continuing Pepper&Carrot chapter 4](../../docs/images/desktop-home.jpg)
@@ -225,6 +226,17 @@ Banners, scores, genres and synopses come from AniList too, whether you're logge
 and so do covers unless a series folder has its own `cover.jpg`. A series opened from a
 source's list shows that source's cover where AniList has none. A switch in Settings turns
 every AniList lookup off, and covers then come from the source or the first page.
+
+## Backup
+
+Settings → Backup saves your library, categories, progress, bookmarks and settings to a zip,
+and restores one from this computer or another. Pick Merge to add the backup to what's here,
+or Replace to swap it in. A backup's source repos and viewer command stay off until you turn
+them on. [Backup in hon for the terminal](../hon#backup) uses the same files and lists what
+goes in them.
+
+hon-gui backs up what you have before it restores. It waits for downloads and for the look
+for new chapters to finish, and every other hon has to be closed.
 
 ## Rendering screens without a window
 

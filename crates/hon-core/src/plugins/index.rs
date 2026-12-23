@@ -76,6 +76,11 @@ pub fn pubkey_from_file(key_pub: &str) -> anyhow::Result<String> {
     Ok(line.to_string())
 }
 
+/// Whether `key` is a base64 minisign public key, as `repo add` pins it.
+pub(crate) fn valid_pubkey(key: &str) -> bool {
+    key.trim() == key && PublicKey::from_base64(key).is_ok()
+}
+
 fn check_fields(index: &mut Index) -> anyhow::Result<()> {
     index.name = display_text(&index.name);
     if index.name.is_empty() {

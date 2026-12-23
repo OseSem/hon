@@ -72,6 +72,34 @@ pub enum Command {
         #[command(subcommand)]
         command: SourceCommand,
     },
+    /// Save the library, reading progress, settings and list of sources to a file
+    ///
+    /// The AniList login and downloaded chapters aren't in it. Unzip it to read what is.
+    Backup {
+        /// The file to write, or a folder to put it in (default:
+        /// hon-backup-<date>.zip here)
+        file: Option<PathBuf>,
+    },
+    /// Restore a backup made with `hon backup` or in hon-gui
+    ///
+    /// What's in the backup is added to what's here, and nothing is removed: a chapter read
+    /// on either side is read. hon first backs up what's here, and says where. Other hons
+    /// have to be closed.
+    Restore {
+        /// The backup
+        file: PathBuf,
+        /// Make the library, categories, progress, bookmarks, AniList links and settings what
+        /// the backup has, instead of adding to them
+        #[arg(long)]
+        replace: bool,
+        /// Take the backup's settings even when this hon has its own
+        #[arg(long)]
+        settings: bool,
+        /// Don't ask before replacing. New repos and a `viewer` command are still asked
+        /// about, and left out when there's no terminal to ask on
+        #[arg(long)]
+        yes: bool,
+    },
     #[command(hide = true)]
     Man,
 }
@@ -343,6 +371,8 @@ mod tests {
             ".SS \"hon source index\"",
             ".SS \"hon login\"",
             ".SS \"hon track\"",
+            ".SS \"hon backup\"",
+            ".SS \"hon restore\"",
         ] {
             assert!(page.contains(heading), "{heading} missing:\n{page}");
         }
