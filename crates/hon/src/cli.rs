@@ -88,8 +88,8 @@ pub enum Command {
     Restore {
         /// The backup
         file: PathBuf,
-        /// Make the library, progress, bookmarks, AniList links and settings what the
-        /// backup has, instead of adding to them
+        /// Make the library, categories, progress, bookmarks, AniList links and settings what
+        /// the backup has, instead of adding to them
         #[arg(long)]
         replace: bool,
         /// Take the backup's settings even when this hon has its own

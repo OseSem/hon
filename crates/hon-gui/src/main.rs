@@ -4467,6 +4467,12 @@ mod tests {
         };
         let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let theirs = in_library(old.path(), "Theirs");
+        let file_under = |home: &Path, series: i64, name: &str| {
+            let db = Db::open(&Paths::under(home).db_file).unwrap();
+            let category = db.create_category(name).unwrap().id;
+            db.set_series_categories(series, &[category]).unwrap();
+        };
+        file_under(old.path(), theirs, "Weekly");
         let prefs = Prefs {
             covers: false,
             sort: Sort::Title,
@@ -4484,12 +4490,14 @@ mod tests {
             location: "https://repo.invalid/index.json".into(),
             pubkey: "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3".into(),
             sources: vec!["alpha".into()],
+            settings: None,
         });
         let bytes = hon_core::backup::encode(&contents).unwrap();
         hon_core::backup::write(&file, &bytes, true).unwrap();
 
         let mine = in_library(new.path(), "Mine");
         in_library(new.path(), "Mine too");
+        file_under(new.path(), mine, "Done");
         let prefs = Prefs {
             covers: false,
             bookmarks: [(mine, vec![mark(2)])].into(),
@@ -4530,6 +4538,14 @@ mod tests {
         let (tab, generation) = (h.app.next_tab, h.app.generation);
         h.send(Message::Backup(Msg::Restore));
         assert_eq!(titles(&h), ["Mine", "Mine too", "Theirs"]);
+        let categories = |h: &crate::snapshots::Harness| {
+            let all = h.app.categories.all.iter();
+            (
+                all.map(|c| c.name.clone()).collect::<Vec<_>>(),
+                h.app.categories.of.len(),
+            )
+        };
+        assert_eq!(categories(&h), (vec!["Done".into(), "Weekly".into()], 2));
         assert_eq!(h.app.prefs.bookmarks.len(), 2);
         assert_eq!(h.app.prefs.sort, Prefs::default().sort, "settings stay");
         assert_eq!(h.app.screen, Screen::Settings);
@@ -4544,6 +4560,7 @@ mod tests {
         h.send(Message::Backup(Msg::Replace(true)));
         h.send(Message::Backup(Msg::Restore));
         assert_eq!(titles(&h), ["Theirs"]);
+        assert_eq!(categories(&h), (vec!["Weekly".into()], 1));
         assert!(h.app.tabs.is_empty());
         let id = h.app.saved[0].id;
         let restored = Prefs {

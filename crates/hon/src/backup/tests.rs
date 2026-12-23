@@ -1,4 +1,4 @@
-use hon_core::db::now;
+use hon_core::db::{NewSeries, now};
 use hon_core::model::{ChapterNo, SourceId};
 use hon_core::track::ANILIST;
 use tempfile::TempDir;
@@ -118,6 +118,9 @@ fn used() -> Hon {
     });
     let login = r#"{"token":"SECRET-TOKEN","user_id":8,"name":"reader"}"#;
     fs::write(&hon.paths.tracking_file, login).unwrap();
+    let weekly = hon.db.create_category("Weekly").unwrap().id;
+    hon.db.set_series_categories(a, &[weekly]).unwrap();
+    hon.db.set_new_series(NewSeries::Category(weekly)).unwrap();
     hon
 }
 
@@ -140,6 +143,9 @@ fn a_new_hon_gets_the_library_bookmarks_and_settings() {
         assert_eq!(prefs.series_modes[&id], Reading::Pages);
         assert!(prefs.tracked_lists["anilist:8"].contains(&2));
         assert!(prefs.open_tabs.is_empty(), "tabs stay behind");
+        let weekly = new.db.categories().unwrap()[0].id;
+        assert_eq!(new.db.series_categories(id).unwrap(), [weekly]);
+        assert_eq!(new.db.new_series().unwrap(), NewSeries::Category(weekly));
         assert_eq!((prefs.onboarded, prefs.checked_at), (0, None));
         assert!(!new.paths.tracking_file.exists());
     }
@@ -181,6 +187,21 @@ fn a_merge_keeps_settings_unless_asked() {
     let new = Hon::new();
     assert!(!new.restore(&file, &with(Settings::No)).settings);
     assert_eq!(new.config_text(), "");
+}
+
+#[test]
+fn a_merge_says_when_only_part_of_the_settings_was_taken() {
+    let old = used();
+    let file = old.save();
+    let hon = Hon::new();
+    hon.db.set_new_series(NewSeries::Uncategorized).unwrap();
+    assert!(!hon.plan(&file, &Choices::default()).settings_unset);
+    let report = hon.restore(&file, &Choices::default());
+    assert!(!report.settings);
+    assert_eq!(hon.db.new_series().unwrap(), NewSeries::Uncategorized);
+    assert!(hon.restore(&file, &with(Settings::Yes)).settings);
+    let weekly = hon.db.categories().unwrap()[0].id;
+    assert_eq!(hon.db.new_series().unwrap(), NewSeries::Category(weekly));
 }
 
 #[test]
@@ -315,7 +336,9 @@ fn a_restore_that_fails_partway_leaves_everything_as_it_was() {
     let old = used();
     let file = old.save();
     let hon = Hon::new();
-    hon.series("Mine");
+    let mine = hon.series("Mine");
+    let category = hon.db.create_category("Mine too").unwrap().id;
+    hon.db.set_series_categories(mine, &[category]).unwrap();
     hon.config("format = \"images\"\n");
     hon.set_prefs(|p| p.tabs = false);
     let before = hon.state();
@@ -335,6 +358,8 @@ fn a_restore_can_be_taken_back() {
     let file = old.save();
     let hon = Hon::new();
     let mine = hon.series("Mine");
+    let category = hon.db.create_category("Mine too").unwrap().id;
+    hon.db.set_series_categories(mine, &[category]).unwrap();
     hon.config("format = \"images\"\nviewer = \"mine\"\n");
     hon.set_prefs(|p| {
         p.bookmarks.insert(mine, vec![mark("1", 1)]);

@@ -74,8 +74,8 @@ pub async fn restore(
     drop(in_use.alone()?);
 
     if options.replace && !options.yes {
-        let question = "Replace this hon's library, progress, bookmarks, AniList links and \
-             settings with the backup's? Progress still waiting to go to AniList is dropped.";
+        let question = "Replace this hon's library, categories, progress, bookmarks, AniList \
+             links and settings with the backup's? Progress still waiting to go to AniList is dropped.";
         match ask(question)? {
             Some(true) => {}
             Some(false) => {
@@ -120,7 +120,10 @@ pub async fn restore(
     drop(alone);
     writeln!(out, "Restored {}", restored(&backup, options.replace))?;
     if backup.has_settings() && !report.settings {
-        writeln!(out, "Your settings stay; --settings takes the backup's")?;
+        writeln!(
+            out,
+            "Settings you changed here stay; --settings takes the backup's"
+        )?;
     }
     for line in &report.skipped {
         writeln!(out, "Left out: {line}")?;

@@ -237,6 +237,12 @@ fn name(t: &Table, at: &str) -> anyhow::Result<String> {
     Ok(name)
 }
 
+/// Whether a backup's `setting` and `value` could be saved here. They're only ids, a choice's
+/// option or `on`/`off`, so nothing the user typed.
+pub(crate) fn valid_saved(setting: &str, value: &str) -> bool {
+    valid_key(setting) && valid_id(value)
+}
+
 /// `^[a-z][a-z0-9_]{0,63}$`: what `hon.settings.<id>` can name.
 fn valid_key(id: &str) -> bool {
     id.len() <= MAX_KEY

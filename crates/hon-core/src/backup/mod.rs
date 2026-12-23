@@ -3,15 +3,16 @@
 //! made by a newer hon, or tampered with. Series are named by their title keys, never by
 //! database id, so a backup fits any hon.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::db::now;
+use crate::db::{now, tidy};
 use crate::model::ChapterNo;
 use crate::plugins::index::valid_pubkey;
 use crate::plugins::runtime::display_text;
+use crate::plugins::settings::valid_saved;
 use crate::plugins::source::valid_id;
 
 mod file;
@@ -54,6 +55,28 @@ pub struct Library {
     pub series: Vec<SavedSeries>,
     #[serde(default)]
     pub repos: Vec<SavedRepo>,
+    /// `None` in a backup from before hon had categories, which says nothing about them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<SavedCategories>,
+}
+
+/// The user's categories, by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCategories {
+    /// In the user's order.
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub new_series: SavedNewSeries,
+}
+
+/// Where series added to the library go.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedNewSeries {
+    #[default]
+    Ask,
+    Uncategorized,
+    Category(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -78,6 +101,9 @@ pub struct SavedSeries {
     /// Its tracker entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<SavedLink>,
+    /// The names of the categories it's in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
 }
 
 impl SavedSeries {
@@ -144,9 +170,25 @@ pub struct SavedRepo {
     /// The ids of the sources installed from it.
     #[serde(default)]
     pub sources: Vec<String>,
+    /// What the user set for each of them: source to setting to value. A source left as it
+    /// comes isn't in it. `None` in a backup from before sources had settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 impl Library {
+    /// Whether it has settings: where new series go, or a source's.
+    pub fn has_settings(&self) -> bool {
+        self.categories
+            .as_ref()
+            .is_some_and(|c| c.new_series != SavedNewSeries::Ask)
+            || self
+                .repos
+                .iter()
+                .flat_map(|r| &r.settings)
+                .any(|s| !s.is_empty())
+    }
+
     /// Checks everything a restore relies on, and makes what gets shown safe to print. Times
     /// in the future become now, or they'd win every merge from then on.
     fn check(&mut self) -> anyhow::Result<()> {
@@ -178,6 +220,7 @@ impl Library {
                 link.title = link.title.as_deref().map(display_text);
             }
         }
+        self.check_categories()?;
         let mut locations = HashSet::new();
         for repo in &mut self.repos {
             repo.name = display_text(&repo.name);
@@ -194,6 +237,54 @@ impl Library {
             if let Some(id) = repo.sources.iter().find(|id| !valid_id(id)) {
                 bail!("{id:?} is not a valid source id");
             }
+            for (id, saved) in repo.settings.iter().flatten() {
+                if !repo.sources.contains(id) {
+                    bail!("it has settings for {id:?}, which isn't one of its sources");
+                }
+                if !saved
+                    .iter()
+                    .all(|(setting, value)| valid_saved(setting, value))
+                {
+                    bail!("a setting of the source {id} is invalid");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Spells every category as `categories` first does, whatever its case elsewhere.
+    fn check_categories(&mut self) -> anyhow::Result<()> {
+        let mut names: Vec<String> = Vec::new();
+        let mut spelled: HashMap<String, String> = HashMap::new();
+        if let Some(categories) = &self.categories {
+            for name in &categories.names {
+                let name = tidy(&display_text(name));
+                if name.is_empty() {
+                    bail!("a category has no name");
+                }
+                spelled.entry(name.to_lowercase()).or_insert_with(|| {
+                    names.push(name.clone());
+                    name
+                });
+            }
+        }
+        let known = |name: &str| {
+            let name = tidy(&display_text(name));
+            spelled
+                .get(&name.to_lowercase())
+                .cloned()
+                .with_context(|| format!("it has no category {name:?}, but uses it"))
+        };
+        for s in &mut self.series {
+            for name in &mut s.categories {
+                *name = known(name)?;
+            }
+        }
+        if let Some(categories) = &mut self.categories {
+            if let SavedNewSeries::Category(name) = &mut categories.new_series {
+                *name = known(name)?;
+            }
+            categories.names = names;
         }
         Ok(())
     }

@@ -337,8 +337,8 @@ pub fn pane(app: &App) -> Vec<AnyElement> {
             vec![
                 setting(
                     "Back up",
-                    "Your library, progress, bookmarks, settings, sources and AniList links, in \
-                     one file. Downloads and your AniList login stay out.",
+                    "Your library, categories, progress, bookmarks, settings, sources and \
+                     AniList links, in one file. Downloads and your AniList login stay out.",
                     button(
                         "backup-save",
                         if page.busy == Some(Busy::Saving) {
@@ -397,8 +397,8 @@ fn restoring(r: &Restoring, waits_for: Option<&'static str>) -> AnyElement {
         setting(
             "What's here now",
             if r.replace {
-                "Your library, progress, bookmarks, AniList links and settings become the \
-                 backup's. Progress still waiting to go to AniList is dropped. Installed \
+                "Your library, categories, progress, bookmarks, AniList links and settings \
+                 become the backup's. Progress still waiting to go to AniList is dropped. Installed \
                  sources stay."
             } else {
                 "Stays, with the backup's added to it. Chapters read in either are read."
@@ -414,7 +414,7 @@ fn restoring(r: &Restoring, waits_for: Option<&'static str>) -> AnyElement {
         rows.push(
             setting(
                 "Restore settings too",
-                "In place of the ones here.",
+                "In place of the ones here, those of your sources included.",
                 switch(
                     "restore-settings",
                     r.settings,

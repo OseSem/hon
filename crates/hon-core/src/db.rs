@@ -10,7 +10,8 @@ use crate::model::{ChapterNo, ChapterRef, MangaRef, SourceId};
 mod backup;
 mod categories;
 
-pub use backup::{Mode, Restore};
+pub use backup::{Mode, Restore, Settings};
+pub(crate) use categories::tidy;
 pub use categories::{Category, NewSeries};
 
 const MIGRATIONS: &[&str] = &[

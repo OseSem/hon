@@ -30,7 +30,7 @@ fn at(db: &Db, series: i64, chapter: &str, updated_at: i64) {
 }
 
 fn restore(db: &Db, library: &Library, mode: Mode) {
-    db.restore_library(library, mode, &[])
+    db.restore_library(library, mode, Settings::default(), &[])
         .unwrap()
         .commit()
         .unwrap();
@@ -72,7 +72,43 @@ fn full() -> Db {
     let b = add(&db, "Untracked");
     db.set_read(b, ch("1"), true).unwrap();
     db.set_link(b, ANILIST, "8", None, None).unwrap();
+    let weekly = db.create_category("Weekly").unwrap().id;
+    let done = db.create_category("Done").unwrap().id;
+    db.create_category("Empty").unwrap();
+    db.move_category(done, 0).unwrap();
+    db.set_series_categories(a, &[weekly, done]).unwrap();
+    // It isn't in the library, so this waits out of sight.
+    db.set_series_categories(b, &[weekly]).unwrap();
+    db.set_new_series(NewSeries::Category(weekly)).unwrap();
     db
+}
+
+fn category_names(db: &Db) -> Vec<String> {
+    let all = db.categories().unwrap();
+    all.into_iter().map(|c| c.name).collect()
+}
+
+/// The names of the categories `series` is in.
+fn categories_of(db: &Db, series: i64) -> Vec<String> {
+    let all = db.categories().unwrap();
+    let of = db.series_categories(series).unwrap();
+    all.into_iter()
+        .filter(|c| of.contains(&c.id))
+        .map(|c| c.name)
+        .collect()
+}
+
+/// As a hon from before categories and source settings saved it.
+fn before_categories(db: &Db) -> Library {
+    let mut library = db.save_library().unwrap();
+    library.categories = None;
+    for s in &mut library.series {
+        s.categories.clear();
+    }
+    for repo in &mut library.repos {
+        repo.settings = None;
+    }
+    library
 }
 
 #[test]
@@ -92,6 +128,10 @@ fn a_backup_restored_into_an_empty_hon_is_the_same_library() {
         assert_eq!(new.series_by_id(id).unwrap().unwrap().title, "Berserk");
         let page = &new.progress(id).unwrap()[&ch("10.5")];
         assert_eq!((page.last_page, page.page_count), (Some(4), Some(20)));
+        assert_eq!(category_names(&new), ["Done", "Weekly", "Empty"]);
+        assert_eq!(categories_of(&new, id), ["Done", "Weekly"]);
+        let weekly = new.categories().unwrap()[1].id;
+        assert_eq!(new.new_series().unwrap(), NewSeries::Category(weekly));
         assert_eq!(new.new_chapters(9).unwrap().len(), 1, "the update stays");
         assert!(
             new.queued(ANILIST, "8").unwrap().is_empty(),
@@ -178,10 +218,83 @@ fn replacing_leaves_what_the_backup_has_under_the_same_ids() {
             title: "New".into(),
             ..SavedSeries::default()
         }],
-        repos: Vec::new(),
+        ..Library::default()
     };
     restore(&here, &new, Mode::Replace);
     assert!(find(&here, "new").unwrap() > berserk, "old ids stay unused");
+}
+
+/// A hon with categories of its own: Berserk is in "Mine", and "weekly" is spelled its way.
+fn with_categories() -> (Db, i64) {
+    let db = Db::open_in_memory().unwrap();
+    let berserk = add(&db, "Berserk");
+    db.add_to_library(berserk).unwrap();
+    db.create_category("weekly").unwrap();
+    let mine = db.create_category("Mine").unwrap().id;
+    db.set_series_categories(berserk, &[mine]).unwrap();
+    (db, berserk)
+}
+
+#[test]
+fn merging_adds_categories_after_the_ones_here() {
+    let saved = full().save_library().unwrap();
+    let (here, berserk) = with_categories();
+    let ids = |db: &Db| -> Vec<i64> { db.categories().unwrap().iter().map(|c| c.id).collect() };
+    let before = ids(&here);
+    for _ in 0..2 {
+        restore(&here, &saved, Mode::Merge);
+        assert_eq!(category_names(&here), ["weekly", "Mine", "Done", "Empty"]);
+        assert_eq!(ids(&here)[..2], before);
+        assert_eq!(categories_of(&here, berserk), ["weekly", "Mine", "Done"]);
+        assert_eq!(here.new_series().unwrap(), NewSeries::Ask, "a setting");
+    }
+    here.restore_library(&saved, Mode::Merge, Settings::Yes, &[])
+        .unwrap()
+        .commit()
+        .unwrap();
+    let weekly = NewSeries::Category(before[0]);
+    assert_eq!(here.new_series().unwrap(), weekly);
+}
+
+#[test]
+fn replacing_leaves_only_the_backups_categories() {
+    let saved = full().save_library().unwrap();
+    let (here, berserk) = with_categories();
+    let old = here.categories().unwrap();
+    here.set_new_series(NewSeries::Category(old[1].id)).unwrap();
+    restore(&here, &saved, Mode::Replace);
+    let now = here.categories().unwrap();
+    assert_eq!(category_names(&here), ["Done", "Weekly", "Empty"]);
+    assert_eq!(categories_of(&here, berserk), ["Done", "Weekly"]);
+    assert_eq!(now[1].id, old[0].id, "the same category keeps its id");
+    assert!(now[0].id > old[1].id && now[2].id > old[1].id);
+    let weekly = NewSeries::Category(now[1].id);
+    assert_eq!(here.new_series().unwrap(), weekly);
+
+    // One made without any categories takes them all away.
+    let none = Db::open_in_memory().unwrap().save_library().unwrap();
+    restore(&here, &none, Mode::Replace);
+    assert!(category_names(&here).is_empty());
+    assert_eq!(here.new_series().unwrap(), NewSeries::Ask);
+}
+
+#[test]
+fn a_backup_from_before_categories_leaves_the_ones_here() {
+    let saved = before_categories(&full());
+    for mode in [Mode::Merge, Mode::Replace] {
+        let (here, berserk) = with_categories();
+        let mine = here.categories().unwrap()[1].id;
+        here.set_new_series(NewSeries::Category(mine)).unwrap();
+        let gone = add(&here, "Not in the backup");
+        here.set_series_categories(gone, &[mine]).unwrap();
+        restore(&here, &saved, mode);
+        assert_eq!(category_names(&here), ["weekly", "Mine"]);
+        assert_eq!(categories_of(&here, berserk), ["Mine"]);
+        assert_eq!(here.new_series().unwrap(), NewSeries::Category(mine));
+        assert_eq!(here.progress(berserk).unwrap().len(), 2);
+        let left = categories_of(&here, gone).len();
+        assert_eq!(left, usize::from(mode == Mode::Merge));
+    }
 }
 
 #[test]
@@ -189,7 +302,7 @@ fn a_restore_not_committed_changes_nothing() {
     let db = full();
     let before = db.save_library().unwrap();
     let pending = db
-        .restore_library(&Library::default(), Mode::Replace, &[])
+        .restore_library(&Library::default(), Mode::Replace, Settings::default(), &[])
         .unwrap();
     drop(pending);
     assert_eq!(db.save_library().unwrap(), before);
@@ -254,10 +367,10 @@ fn files_on_disk_are_only_taken_from_this_hons_folders() {
                 .collect(),
             ..SavedSeries::default()
         }],
-        repos: Vec::new(),
+        ..Library::default()
     };
     let db = Db::open_in_memory().unwrap();
-    db.restore_library(&library, Mode::Merge, &[root])
+    db.restore_library(&library, Mode::Merge, Settings::default(), &[root])
         .unwrap()
         .commit()
         .unwrap();
@@ -274,7 +387,9 @@ fn another_hon_can_have_the_database_open() {
     let (one, two) = (Db::open(&path).unwrap(), Db::open(&path).unwrap());
     let id = add(&one, "A");
     let saved = one.save_library().unwrap();
-    let pending = one.restore_library(&saved, Mode::Replace, &[]).unwrap();
+    let pending = one
+        .restore_library(&saved, Mode::Replace, Settings::default(), &[])
+        .unwrap();
     assert_eq!(two.save_library().unwrap(), saved, "sees it as it was");
     two.conn
         .busy_timeout(std::time::Duration::from_millis(20))

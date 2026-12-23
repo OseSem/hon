@@ -227,7 +227,8 @@ impl<'a> Store<'a> {
 
     /// Adds the backup's repo `saved` with the key it has there, unless it's here already,
     /// and installs its sources. Everything is fetched and checked as `repo add` and `source
-    /// install` do. Ask the user first: see [`Wanted::Install`].
+    /// install` do. Each then gets the settings it has in the backup; one its plugin doesn't
+    /// take reads as the default. Ask the user first: see [`Wanted::Install`].
     pub async fn install_saved(&self, saved: &SavedRepo) -> Installed {
         let mut done = Installed::default();
         let line = |e: anyhow::Error| display_text(&format!("{e:#}"));
@@ -247,7 +248,15 @@ impl<'a> Store<'a> {
             return done;
         }
         for id in &saved.sources {
-            match self.install_from(id, Some(&saved.location)).await {
+            let set = saved.settings.as_ref().and_then(|s| s.get(id));
+            let installed = async {
+                self.install_from(id, Some(&saved.location)).await?;
+                for (setting, value) in set.into_iter().flatten() {
+                    self.db.set_plugin_setting(id, setting, Some(value))?;
+                }
+                anyhow::Ok(())
+            };
+            match installed.await {
                 Ok(()) => done.sources.push(id.clone()),
                 Err(e) => done.failed.push((id.clone(), line(e))),
             }

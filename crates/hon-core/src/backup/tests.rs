@@ -34,7 +34,7 @@ fn contents(library: Library) -> Contents {
 fn library() -> Library {
     Library {
         series: vec![series("a"), series("b")],
-        repos: Vec::new(),
+        ..Library::default()
     }
 }
 
@@ -147,6 +147,103 @@ fn fields_a_later_hon_adds_are_ignored() {
     assert!(read.files.is_empty());
 }
 
+/// `library.json` as hon wrote it before it had categories and source settings.
+#[test]
+fn a_backup_from_before_categories_still_reads() {
+    let key = minisign::KeyPair::generate_unencrypted_keypair()
+        .unwrap()
+        .pk
+        .to_base64();
+    let library = format!(
+        r#"{{
+          "series": [{{ "key": "a", "title": "A", "added_at": 5,
+            "progress": [{{ "chapter": "1", "read": true, "updated_at": 7 }}] }}],
+          "repos": [{{ "name": "R", "location": "https://r/index.json", "pubkey": "{key}",
+            "sources": ["alpha"] }}]
+        }}"#
+    );
+    let bytes = zip_of(&[
+        (
+            "manifest.json",
+            br#"{"format":1,"hon":"0.2.2","created_at":1}"#,
+        ),
+        ("library.json", library.as_bytes()),
+    ]);
+    let library = reading(&bytes).unwrap().library;
+    assert_eq!(library.series[0].progress.len(), 1);
+    assert!(library.series[0].categories.is_empty());
+    assert_eq!(library.categories, None, "not the same as having none");
+    assert_eq!(library.repos[0].sources, ["alpha"]);
+    assert_eq!(library.repos[0].settings, None);
+    assert!(!library.has_settings());
+}
+
+#[test]
+fn categories_and_source_settings_are_checked() {
+    let with = |names: &[&str], used: &str, new_series: SavedNewSeries| {
+        let mut library = library();
+        library.series[0].categories = vec![used.into()];
+        library.categories = Some(SavedCategories {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            new_series,
+        });
+        encode(&contents(library)).unwrap()
+    };
+    let to = |name: &str| SavedNewSeries::Category(name.into());
+
+    let odd = with(
+        &[" To\u{1b}  read", "TO READ", "Émile"],
+        "to read",
+        to("ÉMILE"),
+    );
+    let library = reading(&odd).unwrap().library;
+    let categories = library.categories.unwrap();
+    assert_eq!(categories.names, ["To read", "Émile"]);
+    assert_eq!(categories.new_series, to("Émile"));
+    assert_eq!(library.series[0].categories, ["To read"]);
+
+    for (bytes, why) in [
+        (with(&["A", " \u{7}"], "A", to("A")), "has no name"),
+        (with(&["A"], "B", to("A")), "no category \"B\""),
+        (with(&["A"], "A", to("C")), "no category \"C\""),
+    ] {
+        let e = error(&bytes);
+        assert!(e.contains("damaged") && e.contains(why), "{e}");
+    }
+
+    let key = minisign::KeyPair::generate_unencrypted_keypair()
+        .unwrap()
+        .pk
+        .to_base64();
+    let set = |source: &str, setting: &str, value: &str| {
+        let mut library = self::library();
+        let settings = BTreeMap::from([(setting.to_string(), value.to_string())]);
+        library.repos = vec![SavedRepo {
+            name: "R".into(),
+            location: "https://r/index.json".into(),
+            pubkey: key.clone(),
+            sources: vec!["alpha".into()],
+            settings: Some(BTreeMap::from([(source.to_string(), settings)])),
+        }];
+        encode(&contents(library)).unwrap()
+    };
+    assert!(
+        reading(&set("alpha", "server", "eu-1"))
+            .unwrap()
+            .library
+            .has_settings()
+    );
+    for (bytes, why) in [
+        (set("beta", "server", "eu-1"), "isn't one of its sources"),
+        (set("alpha", "Server", "eu-1"), "is invalid"),
+        (set("alpha", "server", "my password"), "is invalid"),
+        (set("alpha", "server", &"x".repeat(65)), "is invalid"),
+    ] {
+        let e = error(&bytes);
+        assert!(e.contains(why), "{e}");
+    }
+}
+
 #[test]
 fn whats_in_the_library_is_checked() {
     let fails = |change: fn(&mut Library), why: &str| {
@@ -165,6 +262,7 @@ fn whats_in_the_library_is_checked() {
         location: location.into(),
         pubkey: key.into(),
         sources: vec![source.into()],
+        settings: None,
     };
     let key = minisign::KeyPair::generate_unencrypted_keypair()
         .unwrap()

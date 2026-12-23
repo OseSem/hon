@@ -229,9 +229,9 @@ every AniList lookup off, and covers then come from the source or the first page
 
 ## Backup
 
-Settings → Backup saves your library, progress, bookmarks and settings to a zip, and
-restores one from this computer or another. Pick Merge to add the backup to what's here, or
-Replace to swap it in. A backup's source repos and viewer command stay off until you turn
+Settings → Backup saves your library, categories, progress, bookmarks and settings to a zip,
+and restores one from this computer or another. Pick Merge to add the backup to what's here,
+or Replace to swap it in. A backup's source repos and viewer command stay off until you turn
 them on. [Backup in hon for the terminal](../hon#backup) uses the same files and lists what
 goes in them.
 

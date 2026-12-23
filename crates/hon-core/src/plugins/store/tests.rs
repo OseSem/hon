@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 
@@ -8,6 +9,8 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
+use crate::backup::Library;
+use crate::db::{Mode, Settings};
 use crate::plugins::repo::canonical_dir;
 use crate::plugins::runtime::sha256_hex;
 
@@ -1149,7 +1152,96 @@ fn saved(repo: &Repo, sources: &[&str]) -> SavedRepo {
             .to_string(),
         pubkey: repo.pubkey(),
         sources: sources.iter().map(|s| s.to_string()).collect(),
+        settings: None,
     }
+}
+
+/// Restores `library`'s side of the database, as both apps do.
+fn restored(env: &Env, library: &Library, mode: Mode, settings: Settings) {
+    env.db
+        .restore_library(library, mode, settings, &[])
+        .unwrap()
+        .commit()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_backup_brings_the_settings_of_its_sources() {
+    let mut repo = Repo::new("R");
+    let api = json!({ "api": 2 });
+    for id in ["t", "other"] {
+        let code = with_settings(id, &["main", "backup"]);
+        repo.source(id, 1, &code, api.clone());
+    }
+    repo.publish();
+    let old = Env::new();
+    let store = old.store();
+    store.add_repo(repo.path(), false, None).await.unwrap();
+    store.install("t").await.unwrap();
+    store.install("other").await.unwrap();
+    store.set_setting("t", "server", Some("backup")).unwrap();
+    store.set_setting("t", "small", Some("on")).unwrap();
+    let library = old.db.save_library().unwrap();
+    assert!(library.has_settings());
+
+    // On a hon without the sources: they come with their settings, once agreed to.
+    let new = Env::new();
+    let store = new.store();
+    restored(&new, &library, Mode::Merge, Settings::No);
+    let Wanted::Install { repo: wanted, .. } = store.wanted(&library.repos[0]).unwrap() else {
+        panic!("it should ask for the repo");
+    };
+    let done = store.install_saved(&wanted).await;
+    assert!(done.failed.is_empty(), "{done:?}");
+    assert_eq!(new.db.save_library().unwrap().repos, library.repos);
+    let found = store.load_source("t").unwrap().search("").await.unwrap();
+    assert_eq!(found[0].title, "backup true");
+
+    // On one that has them, set another way.
+    let set = |id: &str| new.db.plugin_settings(id).unwrap();
+    let mine = || {
+        store.set_setting("t", "server", Some("main")).unwrap();
+        store.set_setting("t", "small", None).unwrap();
+        store.set_setting("other", "small", Some("on")).unwrap();
+    };
+    let theirs = HashMap::from([
+        ("server".to_string(), "backup".to_string()),
+        ("small".to_string(), "on".to_string()),
+    ]);
+    for settings in [Settings::IfUnset, Settings::No] {
+        mine();
+        restored(&new, &library, Mode::Merge, settings);
+        assert_eq!(set("t")["server"], "main", "{settings:?}");
+        assert_eq!((set("t").len(), set("other").len()), (1, 1));
+    }
+    for (mode, settings) in [
+        (Mode::Merge, Settings::Yes),
+        (Mode::Replace, Settings::IfUnset),
+    ] {
+        mine();
+        restored(&new, &library, mode, settings);
+        assert_eq!(set("t"), theirs, "{mode:?}");
+        assert!(set("other").is_empty(), "as the backup has it");
+    }
+    // Where nothing is set, a merge takes the backup's unless told not to.
+    for (settings, taken) in [(Settings::No, 0), (Settings::IfUnset, 2)] {
+        store.set_setting("t", "server", None).unwrap();
+        store.set_setting("t", "small", None).unwrap();
+        restored(&new, &library, Mode::Merge, settings);
+        assert_eq!(set("t").len(), taken, "{settings:?}");
+    }
+
+    // A backup from before settings says nothing about them, and one of another repo that
+    // has a source by the same name isn't about this one.
+    let mut before = library.clone();
+    before.repos[0].settings = None;
+    restored(&new, &before, Mode::Replace, Settings::Yes);
+    assert_eq!(set("t"), theirs);
+    let mut elsewhere = library.clone();
+    elsewhere.repos[0].location = "https://elsewhere.invalid/index.json".into();
+    elsewhere.repos[0].settings = Some(Default::default());
+    restored(&new, &elsewhere, Mode::Replace, Settings::Yes);
+    assert_eq!(set("t"), theirs);
 }
 
 #[tokio::test]
@@ -1230,6 +1322,7 @@ fn a_backups_repo_must_be_reachable_here() {
             location: location.into(),
             pubkey: key.to_base64(),
             sources: Vec::new(),
+            settings: None,
         };
         let wanted = store.wanted(&repo).unwrap();
         assert!(

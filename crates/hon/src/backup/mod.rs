@@ -23,6 +23,7 @@ use crate::prefs::{self, Bookmark, Mode as Reading, Prefs, Source as Theme, sort
 
 mod lock;
 
+pub use hon_core::db::Settings;
 pub use lock::{Alone, InUse};
 
 /// Backups made before a restore that are kept.
@@ -57,16 +58,6 @@ pub struct Backup {
     gui: Option<Gui>,
 }
 
-/// Whether a merge takes the backup's settings. Replacing always does.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Settings {
-    /// Only where this hon has none of its own.
-    #[default]
-    IfUnset,
-    Yes,
-    No,
-}
-
 /// What the user picked for a restore.
 #[derive(Debug, Clone, Default)]
 pub struct Choices {
@@ -78,12 +69,7 @@ pub struct Choices {
 
 impl Choices {
     fn takes(&self, unset: bool) -> bool {
-        match self.settings {
-            _ if self.mode == Mode::Replace => true,
-            Settings::IfUnset => unset,
-            Settings::Yes => true,
-            Settings::No => false,
-        }
+        self.settings.takes(self.mode, unset)
     }
 }
 
@@ -111,7 +97,7 @@ pub struct RepoAsk {
 pub struct Report {
     /// The backup of how things were.
     pub before: PathBuf,
-    /// Whether the backup's settings, if it has any, were taken.
+    /// Whether all the settings the backup has were taken, not kept as they were here.
     pub settings: bool,
     /// What was left out, a line each.
     pub skipped: Vec<String>,
@@ -301,13 +287,13 @@ impl Backup {
 
     /// Whether it has any settings to restore.
     pub fn has_settings(&self) -> bool {
-        self.config.is_some() || self.gui.is_some()
+        self.config.is_some() || self.gui.is_some() || self.library.has_settings()
     }
 
     /// What to ask before restoring with `choices`. Changes nothing, and fetches nothing.
     pub fn plan(&self, paths: &Paths, db: &Db, choices: &Choices) -> anyhow::Result<Plan> {
         let mut plan = Plan {
-            settings_unset: config_unset(paths) && gui_unset(paths),
+            settings_unset: config_unset(paths) && gui_unset(paths) && !db.has_settings()?,
             ..Plan::default()
         };
         if choices.takes(config_unset(paths)) {
@@ -363,11 +349,14 @@ impl Backup {
             });
         }
         let takes_gui = choices.takes(gui_unset(paths));
+        let settings = (takes_config || self.config.is_none())
+            && (takes_gui || self.gui.is_none())
+            && (choices.takes(!db.has_settings()?) || !self.library.has_settings());
 
         let roots = Config::load(paths)
             .map(|c| c.local_roots())
             .unwrap_or_default();
-        let restore = db.restore_library(&self.library, choices.mode, &roots)?;
+        let restore = db.restore_library(&self.library, choices.mode, choices.settings, &roots)?;
         let ours = store(paths).read();
         let damaged = ours.is_err();
         let ours = ours.ok().flatten();
@@ -397,7 +386,7 @@ impl Backup {
         prune(paths, from);
         Ok(Report {
             before,
-            settings: takes_config || takes_gui,
+            settings,
             skipped,
         })
     }
