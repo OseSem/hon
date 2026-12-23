@@ -336,7 +336,7 @@ async fn install_refuses_non_en_and_newer_api() {
         "new",
         1,
         &plugin("new", "http://unused"),
-        json!({ "api": 2 }),
+        json!({ "api": 3 }),
     );
     repo.publish();
     store.add_repo(repo.path(), false, None).await.unwrap();
@@ -446,7 +446,7 @@ async fn update_available_shows_after_refresh() {
     store.install("t").await.unwrap();
 
     // An update that needs a newer hon keeps the installed version.
-    repo.source("t", 2, &format!("--\n{code}"), json!({ "api": 2 }));
+    repo.source("t", 2, &format!("--\n{code}"), json!({ "api": 3 }));
     repo.publish();
     assert!(updated(&store, None).await.is_empty());
     let rows = store.list_sources(false).unwrap();
@@ -1137,4 +1137,163 @@ fn installed_paths_come_from_ids_not_index_files() {
     ] {
         assert_eq!(lib_name(bad), None, "{bad}");
     }
+}
+
+/// Plugin `t` for api 2 with a switch `small` and a choice `server` out of `servers`, whose
+/// search returns one result titled by their values.
+fn with_settings(id: &str, servers: &[&str]) -> String {
+    let options: String = servers
+        .iter()
+        .map(|s| format!(r#"{{ id = "{s}", name = "{s}" }},"#))
+        .collect();
+    format!(
+        r#"return {{
+            id = "{id}", name = "{id}", lang = "en", api = 2,
+            settings = {{
+                {{ id = "server", type = "choice", name = "Server", options = {{ {options} }},
+                  default = "{}" }},
+                {{ id = "small", type = "switch", name = "Small", default = false }},
+            }},
+            search = function()
+                local s = hon.settings
+                return {{ {{ id = "a", url = "u", title = s.server .. " " .. tostring(s.small) }} }}
+            end,
+            chapters = function(manga) return {{}} end,
+            pages = function(chapter) return {{}} end,
+        }}"#,
+        servers[0],
+    )
+}
+
+#[tokio::test]
+async fn settings_survive_updates_and_go_with_the_source() {
+    let env = Env::new();
+    let store = env.store();
+    let mut repo = Repo::new("R");
+    let api = json!({ "api": 2 });
+    repo.source(
+        "t",
+        1,
+        &with_settings("t", &["main", "backup"]),
+        api.clone(),
+    )
+    .source(
+        "other",
+        1,
+        &with_settings("other", &["main", "backup"]),
+        api.clone(),
+    );
+    repo.publish();
+    store.add_repo(repo.path(), false, None).await.unwrap();
+    store.install("t").await.unwrap();
+    store.install("other").await.unwrap();
+    let title = async |id: &str| {
+        let found = store.load_source(id).unwrap().search("").await.unwrap();
+        found[0].title.clone()
+    };
+    assert_eq!(title("t").await, "main false");
+
+    store.set_setting("t", "server", Some("backup")).unwrap();
+    store.set_setting("t", "small", Some("on")).unwrap();
+    assert_eq!(title("t").await, "backup true");
+    assert_eq!(
+        title("other").await,
+        "main false",
+        "another source's settings"
+    );
+
+    // An update that keeps the option keeps the choice.
+    let v2 = with_settings("t", &["main", "third", "backup"]);
+    repo.source("t", 2, &v2, api.clone()).publish();
+    assert_eq!(updated(&store, None).await, ["t"]);
+    assert_eq!(title("t").await, "backup true");
+
+    // One that drops it falls back to the default, and one that brings it back finds it.
+    let v3 = with_settings("t", &["third", "main"]);
+    repo.source("t", 3, &v3, api.clone()).publish();
+    updated(&store, None).await;
+    assert_eq!(title("t").await, "third true");
+    let values = store.settings("t").unwrap();
+    assert_eq!(values[0].value.to_string(), "third");
+    repo.source("t", 4, &v2, api.clone()).publish();
+    updated(&store, None).await;
+    assert_eq!(title("t").await, "backup true");
+
+    store.set_setting("t", "server", None).unwrap();
+    assert_eq!(title("t").await, "main true");
+
+    store.remove("t").unwrap();
+    assert!(env.db.plugin_settings("t").unwrap().is_empty());
+    store.install("t").await.unwrap();
+    assert_eq!(title("t").await, "main false");
+
+    store.set_setting("other", "small", Some("on")).unwrap();
+    store.remove_repo(repo.path()).unwrap();
+    assert!(env.db.plugin_settings("other").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn set_setting_takes_only_what_the_source_declares() {
+    let env = Env::new();
+    let store = env.store();
+    let mut repo = Repo::new("R");
+    repo.source(
+        "t",
+        1,
+        &with_settings("t", &["main", "backup"]),
+        json!({ "api": 2 }),
+    )
+    .source(
+        "old",
+        1,
+        &plugin("old", "http://unused"),
+        json!({ "libs": ["lib/util.lua"] }),
+    )
+    .lib("util", &util("v1"));
+    repo.publish();
+    store.add_repo(repo.path(), false, None).await.unwrap();
+    store.install("t").await.unwrap();
+    store.install("old").await.unwrap();
+    let err = |id: &str, setting: &str, value: &str| {
+        store
+            .set_setting(id, setting, Some(value))
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        err("t", "server", "x"),
+        "`server` can be main, backup, not `x`"
+    );
+    assert_eq!(
+        err("t", "small", "true"),
+        "`small` can be on, off, not `true`"
+    );
+    assert_eq!(
+        err("t", "sever", "x"),
+        "t has no setting `sever`; it has server, small"
+    );
+    assert_eq!(err("old", "server", "x"), "old has no settings");
+    assert_eq!(err("gone", "server", "x"), "gone is not installed");
+    assert!(env.db.plugin_settings("t").unwrap().is_empty());
+}
+
+/// What an older hon does with a source that moved to an `api` it doesn't have, seen from
+/// this one: the installed version stays and works.
+#[tokio::test]
+async fn a_source_that_needs_a_newer_hon_keeps_its_installed_version() {
+    let server = site().await;
+    let env = Env::new();
+    let store = env.store();
+    let mut repo = repo_with_t(&server.uri());
+    store.add_repo(repo.path(), false, None).await.unwrap();
+    store.install("t").await.unwrap();
+    let extra = json!({ "api": API_VERSION + 1, "libs": ["lib/util.lua"] });
+    repo.source("t", 2, "return { api = 99 }", extra).publish();
+    assert!(updated(&store, None).await.is_empty());
+    assert_eq!(status_of(&store, "t"), "needs a newer hon");
+    assert_eq!(env.row("t").version, 1);
+    assert_eq!(
+        first_title(&store.load_installed().unwrap()).await.unwrap(),
+        "v1"
+    );
 }

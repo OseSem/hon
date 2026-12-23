@@ -47,6 +47,15 @@ const PLUGIN_TABLES: &str = "
       name TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (repo_id, name));
 ";
 
+/// The values set for installed plugins' settings, as text: an option's id, or `on`/`off`. Only
+/// what the user changed has a row. They go with the plugin, and an update keeps them. Not a
+/// migration, for the same reason as `PLUGIN_TABLES`.
+const PLUGIN_SETTING_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS plugin_setting (
+      source_id TEXT NOT NULL REFERENCES plugin_source(id) ON DELETE CASCADE,
+      setting TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (source_id, setting));
+";
+
 /// Which tracker entry each series is linked to and the progress waiting to be sent there.
 /// Not a migration, for the same reason as `PLUGIN_TABLES`. Rows belong to one tracker account:
 /// another account's links and queue are never used.
@@ -234,6 +243,7 @@ impl Db {
             tx.commit()?;
         }
         conn.execute_batch(PLUGIN_TABLES)?;
+        conn.execute_batch(PLUGIN_SETTING_TABLE)?;
         conn.execute_batch(TRACK_TABLES)?;
         conn.execute_batch(SOURCE_TABLES)?;
         conn.execute_batch(LIBRARY_TABLE)?;
@@ -844,6 +854,37 @@ impl Db {
             .conn
             .execute("DELETE FROM plugin_source WHERE id = ?1", [id])?;
         Ok(n > 0)
+    }
+
+    /// The saved settings of installed plugin `id`: setting to value.
+    pub fn plugin_settings(&self, id: &str) -> anyhow::Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT setting, value FROM plugin_setting WHERE source_id = ?1")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Saves a setting of installed plugin `id`, or with `None` forgets it, which leaves the
+    /// plugin's default.
+    pub fn set_plugin_setting(
+        &self,
+        id: &str,
+        setting: &str,
+        value: Option<&str>,
+    ) -> anyhow::Result<()> {
+        match value {
+            Some(value) => self.conn.execute(
+                "INSERT OR REPLACE INTO plugin_setting (source_id, setting, value)
+                 VALUES (?1, ?2, ?3)",
+                params![id, setting, value],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM plugin_setting WHERE source_id = ?1 AND setting = ?2",
+                params![id, setting],
+            )?,
+        };
+        Ok(())
     }
 
     /// Records a sync of repo `repo_id` in one transaction: its name and index, its installed

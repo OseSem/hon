@@ -64,7 +64,7 @@ pub struct SearchOutcome {
     pub failures: Vec<(SourceId, String)>,
 }
 
-async fn timed<T>(fut: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+pub(crate) async fn timed<T>(fut: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
     tokio::time::timeout(SOURCE_TIMEOUT, fut)
         .await
         .unwrap_or_else(|_| Err(anyhow!("timed out after {}s", SOURCE_TIMEOUT.as_secs())))
@@ -72,7 +72,7 @@ async fn timed<T>(fut: impl Future<Output = anyhow::Result<T>>) -> anyhow::Resul
 
 /// The error chain, except a rejected TLS certificate, whose OS error means nothing to
 /// people; it's nearly always a network filter or antivirus intercepting HTTPS.
-fn describe(e: &anyhow::Error) -> String {
+pub(crate) fn describe(e: &anyhow::Error) -> String {
     let full = format!("{e:#}");
     if full.contains("invalid peer certificate") {
         return "certificate rejected (a school or work network filter, or antivirus, may be in the way)".into();
@@ -231,7 +231,8 @@ pub async fn known(entries: &[(Arc<dyn Source>, MangaRef)], title: &str) -> Opti
     })
 }
 
-fn title_keys(m: &MangaRef) -> impl Iterator<Item = String> + '_ {
+/// The keys `m`'s titles are known by, its main title's first.
+pub fn title_keys(m: &MangaRef) -> impl Iterator<Item = String> + '_ {
     std::iter::once(&m.title)
         .chain(&m.alt_titles)
         .map(|t| normalize_title(t))

@@ -106,6 +106,17 @@ Library. hon reads CBZ, ZIP, PDF and folders of images, and CBR, CB7 and CBT thr
 `bsdtar`. The [terminal README](../hon#comics-on-disk) explains how folders and file names
 turn into series and chapters.
 
+### Discover
+
+Discover shows what's trending on AniList, and has a tab for each source with lists of its
+own, such as popular and latest. A list loads more as you scroll. Pick a series to open it
+on that source.
+
+### Source settings
+
+A source with something to set, such as which image server to use, has a settings button on
+the Sources screen.
+
 ### Library and history
 
 As in Mihon, the library holds what you add with "Add to library" on a series' page, and
@@ -211,8 +222,9 @@ entry go on your list as Planning, or as Reading once you've read some. An entry
 library once, so one you take out stays out.
 
 Banners, scores, genres and synopses come from AniList too, whether you're logged in or not,
-and so do covers unless a series folder has its own `cover.jpg`. A switch in Settings turns
-every AniList lookup off, and covers then come from the first page.
+and so do covers unless a series folder has its own `cover.jpg`. A series opened from a
+source's list shows that source's cover where AniList has none. A switch in Settings turns
+every AniList lookup off, and covers then come from the source or the first page.
 
 ## Rendering screens without a window
 
@@ -223,6 +235,9 @@ Leave out `anilist.json`, or reading to the end of a chapter sends progress to A
 ```sh
 HON_HOME=/tmp/hon-copy HON_SNAPSHOTS=/tmp/shots cargo test -p hon-gui snapshots -- --ignored --test-threads=1
 ```
+
+`browse::tests::browsing` renders Discover's source tabs and a source's settings from a
+made-up source it serves itself, so it needs only `HON_SNAPSHOTS`.
 
 `snapshots::readme` makes this page's screenshots. Its doc comment says how to set up the
 library it expects.

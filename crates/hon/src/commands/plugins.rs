@@ -11,9 +11,9 @@ use anyhow::{Context, bail};
 use crate::cli::{RepoCommand, SourceCommand, TestCall};
 use crate::config::Paths;
 use hon_core::db::Db;
-use hon_core::model::{ChapterNo, ChapterRef, MangaRef};
+use hon_core::model::{ChapterNo, ChapterRef, Cursor, MangaRef};
 use hon_core::plugins::index::{Index, IndexLib, IndexSource, valid_lib_name};
-use hon_core::plugins::runtime::{API_VERSION, LibSource, display_text, sha256_hex};
+use hon_core::plugins::runtime::{BROWSE_API, LibSource, display_text, sha256_hex};
 use hon_core::plugins::source::{LoadOpts, PluginSource};
 use hon_core::plugins::store::{SourceRow, Store};
 use hon_core::sources::Source;
@@ -81,12 +81,20 @@ pub async fn source(
             writeln!(out, "Removed {id}")?;
             Ok(())
         }
+        SourceCommand::Settings {
+            id, setting, value, ..
+        } => {
+            let db = Db::open(&paths.db_file)?;
+            settings(&store(&db, paths), &id, setting, value, out)
+        }
         // The plugin author's tools work on files and need no database.
         SourceCommand::Test {
             file,
             lib_dir,
             call,
-        } => test(&file, lib_dir, &call, out).await,
+            from,
+            set,
+        } => test(&file, lib_dir, &call, from.as_deref(), set, out).await,
         SourceCommand::Index { repo_dir } => index(&repo_dir, out),
     }
 }
@@ -128,6 +136,34 @@ async fn update(store: &Store<'_>, id: Option<&str>, out: &mut impl Write) -> an
         n => bail!("{n} repos couldn't be updated"),
     }
     Ok(())
+}
+
+/// `hon source settings`: the settings of `id`, or with `setting`, a change to one of them;
+/// without a `value` that puts it back to its default.
+fn settings(
+    store: &Store<'_>,
+    id: &str,
+    setting: Option<String>,
+    value: Option<String>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    if let Some(setting) = setting {
+        let new = store.set_setting(id, &setting, value.as_deref())?;
+        writeln!(out, "{setting} is now {new}")?;
+        return Ok(());
+    }
+    let settings = store.settings(id)?;
+    if settings.is_empty() {
+        writeln!(out, "{id} has no settings")?;
+    }
+    let rows = settings
+        .iter()
+        .map(|s| {
+            let about = format!("{} ({})", s.def.name, s.def.values().join(", "));
+            vec![s.def.id.clone(), s.value.to_string(), about]
+        })
+        .collect();
+    write_table(rows, out)
 }
 
 fn source_row(row: &SourceRow) -> Vec<String> {
@@ -173,6 +209,8 @@ async fn test(
     file: &Path,
     lib_dir: Option<PathBuf>,
     call: &TestCall,
+    from: Option<&str>,
+    set: Vec<(String, String)>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     let code =
@@ -188,9 +226,24 @@ async fn test(
         log: Arc::new(|id: &str, msg: &str| {
             eprintln!("{}: {}", display_text(id), display_text(msg));
         }),
+        saved: set.iter().cloned().collect(),
         ..LoadOpts::default()
     };
     let source = PluginSource::load(&code, &chunk, LibSource::Dir(lib_dir), opts)?;
+    let m = source.manifest();
+    if m.api < BROWSE_API && (call.browse.is_some() || !set.is_empty()) {
+        bail!("{chunk}: `browse` and `settings` need `api = {BROWSE_API}`");
+    }
+    // An installed plugin reads an unusable saved value as the default; here it's a typo.
+    for (setting, value) in &set {
+        let Some(def) = m.settings.iter().find(|d| d.id == *setting) else {
+            bail!("{chunk}: the plugin declares no setting `{setting}`");
+        };
+        if def.parse(value).is_none() {
+            let values = def.values().join(", ");
+            bail!("{chunk}: `{setting}` can be {values}, not `{value}`");
+        }
+    }
     if let Some(query) = &call.search {
         for m in source.search(query).await? {
             writeln!(out, "{}  {}  {}", m.id, m.title, m.url)?;
@@ -219,6 +272,24 @@ async fn test(
         };
         for page in source.pages(&chapter).await? {
             writeln!(out, "{}", page.url)?;
+        }
+    } else if let Some(list) = &call.browse {
+        let from = from.map(|s| match s.parse() {
+            Ok(n) => Cursor::Number(n),
+            Err(_) => Cursor::Text(s.to_string()),
+        });
+        let page = source.browse(list, from.as_ref()).await?;
+        for e in page.entries {
+            write!(out, "{}  {}  {}", e.manga.id, e.manga.title, e.manga.url)?;
+            match e.cover {
+                Some(cover) => writeln!(out, "  {cover}")?,
+                None => writeln!(out)?,
+            }
+        }
+        match page.next {
+            Some(Cursor::Number(n)) => writeln!(out, "next: {n}")?,
+            Some(Cursor::Text(s)) => writeln!(out, "next: {s}")?,
+            None => writeln!(out, "end of the list")?,
         }
     }
     Ok(())
@@ -294,7 +365,8 @@ fn index(repo_dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
     let path = repo_dir.join("index.json");
     let index = Index {
         name: index_name(repo_dir, &path)?,
-        api: API_VERSION,
+        // The highest its sources need, so a repo nothing changed in keeps its index.
+        api: sources.iter().map(|s| s.api).max().unwrap_or(1),
         sources,
         libs,
     };

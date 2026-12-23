@@ -6,6 +6,7 @@
 // the warnings.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod browse;
 mod categories;
 mod chrome;
 mod covers;
@@ -51,10 +52,10 @@ use hon_core::db::{
 };
 use hon_core::download::{delete_chapter, downloaded, existing_download};
 use hon_core::local::{LocalSeries, LocalSource};
-use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
+use hon_core::model::{BrowseEntry, ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
 use hon_core::plugins::store::Store;
 use hon_core::search::{
-    SearchOutcome, SourceSummary, TitleGroup, known, search_all, search_progress,
+    SearchOutcome, SourceSummary, TitleGroup, known, search_all, search_progress, title_keys,
 };
 use hon_core::sources::Source;
 use hon_core::track::library::{first_status, missing_from_list, take_in_list};
@@ -522,6 +523,8 @@ pub enum Message {
     /// The art behind a series' header, by cover key.
     HeaderLoaded(String, covers::Header),
     Trending(Vec<Trend>),
+    /// Discover's source tabs.
+    Browse(browse::Msg),
     /// Searches the sources for a title picked on Discover.
     SearchFor(String),
     /// Shows a series' whole description, or folds it again.
@@ -615,6 +618,7 @@ impl Message {
                 | Message::OpenPath(..)
                 | Message::Launched(_)
                 | Message::SearchFor(_)
+                | Message::Browse(browse::Msg::Open(_))
                 | Message::Read(..)
                 | Message::Continue
                 | Message::SelectTab(_)
@@ -694,6 +698,7 @@ pub struct App {
     scale: f32,
     notes: Vec<String>,
     trending: Vec<Trend>,
+    browse: browse::Browse,
     /// Keys whose header art was asked for.
     banners: HashSet<String>,
     /// Open the first result of the next search and resume reading it.
@@ -770,6 +775,8 @@ pub struct SeriesView {
     pub group: Option<TitleGroup>,
     pub failed: Option<String>,
     pub source: Option<SourceId>,
+    /// The source it was opened on from its list, chosen over the one last read on.
+    opened_on: Option<SourceId>,
     pub progress: HashMap<ChapterNo, Progress>,
     /// Downloaded chapters and their files.
     pub downloads: Vec<(ChapterNo, PathBuf)>,
@@ -793,6 +800,7 @@ impl SeriesView {
             group: None,
             failed: None,
             source: None,
+            opened_on: None,
             progress,
             downloads,
             chapters: Vec::new(),
@@ -809,10 +817,24 @@ impl SeriesView {
     }
 
     fn set_group(&mut self, group: TitleGroup) {
-        self.source = Some(starting_source(&group, &self.progress));
+        let opened_on = self.opened_on.clone().filter(|s| group.source(s).is_some());
+        let source = opened_on.unwrap_or_else(|| starting_source(&group, &self.progress));
+        self.source = Some(source);
         self.group = Some(group);
         self.failed = None;
         self.rebuild();
+    }
+
+    /// Shows the series on `source`, now or once it answers.
+    fn open_on(&mut self, source: SourceId) {
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|g| g.source(&source).is_some())
+        {
+            self.set_source(source.clone());
+        }
+        self.opened_on = Some(source);
     }
 
     /// Takes in the chapter titles read from `series`' files since it was opened.
@@ -1018,6 +1040,7 @@ impl App {
         {
             page.refresh(&ctx.db);
         }
+        app.show_source_settings();
         app.desktop = theme::watch::desktop_now();
         let mut tasks = vec![
             app.apply_theme(),
@@ -1130,6 +1153,7 @@ impl App {
             scale: 2.0,
             notes: Vec::new(),
             trending: Vec::new(),
+            browse: browse::Browse::default(),
             banners: HashSet::new(),
             read_first: false,
             read_at: None,
@@ -1304,21 +1328,30 @@ impl App {
         }
     }
 
-    /// Fetches the covers not asked for yet, for titles with their library series if any.
+    /// Fetches the covers not asked for yet, for titles with their library series if any. With
+    /// AniList off, only those sources gave before.
     fn want_covers(&mut self, titles: Vec<(String, Option<i64>)>) -> Task<Message> {
         let (Ok(ctx), Some(covers)) = (&self.ctx, &self.covers) else {
             return Task::none();
         };
-        if !self.prefs.covers {
-            return Task::none();
-        }
         let mut tasks = Vec::new();
         for (title, series) in titles {
             let key = cover_key(&title);
-            if self.cover_cache.contains_key(&key) {
+            let known = self.cover_cache.get_mut(&key);
+            if !self.prefs.covers {
+                let kept = known.is_none().then(|| covers.kept(&key));
+                if let Some(kept) = kept.filter(|c| c.image.is_some()) {
+                    self.cover_cache.insert(key, Some(kept));
+                }
                 continue;
             }
-            self.cover_cache.insert(key.clone(), None);
+            match known {
+                Some(Some(cover)) if cover.unanswered => cover.unanswered = false,
+                Some(_) => continue,
+                None => {
+                    self.cover_cache.insert(key.clone(), None);
+                }
+            }
             let anilist = series.and_then(|id| linked_anilist(ctx, id));
             let covers = covers.clone();
             let job = self.rt.spawn({
@@ -1571,7 +1604,97 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
-        Task::batch([task, self.reader_shown()])
+        Task::batch([task, self.reader_shown(), self.browse_shown()])
+    }
+
+    /// Reads the list picked on Discover once it's on screen, if it wasn't read yet.
+    fn browse_shown(&mut self) -> Task<Message> {
+        let searched = self.searching || self.outcome.is_some();
+        let on_screen = self.ctx.is_ok()
+            && self.welcome.is_none()
+            && self.active.is_none()
+            && self.screen == Screen::Discover
+            && !searched;
+        if !on_screen {
+            return Task::none();
+        }
+        self.browse
+            .start(&self.sources, &self.rt)
+            .map(Message::Browse)
+    }
+
+    /// Opens a series from a source's list, on that source: its other sources known from
+    /// before stay to pick from.
+    fn open_listed(&mut self, ctx: &Ctx, entry: BrowseEntry) -> Task<Message> {
+        let BrowseEntry { manga, cover } = entry;
+        let mut keys: Vec<String> = title_keys(&manga).collect();
+        // A title with no letters or digits has no key of its own.
+        if keys.is_empty() {
+            keys.push(manga.title.clone());
+        }
+        let remembered = ctx.db.series(&keys, &manga.title).and_then(|series| {
+            ctx.db
+                .set_series_sources(series.id, std::slice::from_ref(&manga))?;
+            Ok(series)
+        });
+        let series = match remembered {
+            Ok(series) => series,
+            Err(e) => {
+                self.notes.push(format!("{e:#}"));
+                return Task::none();
+            }
+        };
+        let cover = match cover {
+            Some(url) => self.want_listed_cover(ctx, &series, &manga.source, url),
+            None => Task::none(),
+        };
+        let task = self.open_by_id(ctx, series.id, false, None);
+        if let Some(i) = self.tab_of(series.id) {
+            self.tabs[i].series.open_on(manga.source);
+        }
+        Task::batch([cover, task])
+    }
+
+    /// Fetches the cover of a series opened from a source's list: AniList's, else the one
+    /// the source has at `url`, which is kept.
+    fn want_listed_cover(
+        &mut self,
+        ctx: &Ctx,
+        series: &Series,
+        source: &SourceId,
+        url: String,
+    ) -> Task<Message> {
+        let source = self.sources.iter().find(|s| s.id() == *source).cloned();
+        let (Some(covers), Some(source)) = (self.covers.clone(), source) else {
+            return Task::none();
+        };
+        let title = series.title.clone();
+        let key = cover_key(&title);
+        if self.cover(&title).is_some_and(|c| c.image.is_some()) {
+            return Task::none();
+        }
+        self.cover_cache.insert(key.clone(), None);
+        let look_up = self.prefs.covers;
+        let anilist = linked_anilist(ctx, series.id);
+        let job = self.rt.spawn({
+            let key = key.clone();
+            async move {
+                let mut cover = if look_up {
+                    covers.get(&key, &title, anilist).await
+                } else {
+                    covers.kept(&key)
+                };
+                if cover.image.is_none()
+                    && let Ok(bytes) = source.fetch_cover(&url).await
+                {
+                    covers.keep(&key, bytes, &mut cover).await;
+                }
+                cover
+            }
+        });
+        Task::perform(job, move |cover| {
+            Message::CoverLoaded(key.clone(), Box::new(cover.unwrap_or_default()))
+        })
     }
 
     /// The reader on screen and how it's wrapped: its widgets, and the strip's scroll
@@ -1931,6 +2054,21 @@ impl App {
                 Task::none()
             }
             Message::OpenEntry { id, read } => self.open_by_id(&ctx, id, read, None),
+            Message::Browse(browse::Msg::Open(entry)) => self.open_listed(&ctx, *entry),
+            Message::Browse(msg) => {
+                let (task, wanted) = self.browse.update(msg, &self.sources, &self.rt);
+                let titles = wanted
+                    .into_iter()
+                    .filter(|m| !self.cover_cache.contains_key(&cover_key(&m.title)))
+                    .map(|m| {
+                        let keys: Vec<String> = title_keys(&m).collect();
+                        let series = ctx.db.find_series(&keys).ok().flatten();
+                        (m.title, series)
+                    })
+                    .collect();
+                let covers = self.want_covers(titles);
+                Task::batch([task.map(Message::Browse), covers])
+            }
             Message::OpenPath(path, page) => self.open_path(&ctx, &path, page),
             Message::Launched(launch) => {
                 let focus = window::gain_focus();
@@ -2018,15 +2156,20 @@ impl App {
             }
             Message::CoverLoaded(key, cover) => {
                 let found = cover.image.is_some();
-                let own = matches!(self.cover_cache.get(&key), Some(Some(c)) if c.own);
                 let empty = !found && cover.info == covers::Info::default();
-                if empty {
+                let showing = self.cover_cache.get_mut(&key).and_then(Option::as_mut);
+                match showing.filter(|c| c.image.is_some()) {
+                    Some(c) if !found || (c.own && !cover.own) => {}
+                    Some(c) if cover.unanswered => c.unanswered = true,
                     // A network error looks like this too: ask again next time it's wanted.
-                    self.cover_cache.remove(&key);
-                } else if !own || cover.own {
-                    // Its header is made from the cover now in.
-                    self.banners.remove(&key);
-                    self.cover_cache.insert(key, Some(*cover));
+                    None if empty => {
+                        self.cover_cache.remove(&key);
+                    }
+                    _ => {
+                        // Its header is made from the cover now in.
+                        self.banners.remove(&key);
+                        self.cover_cache.insert(key, Some(*cover));
+                    }
                 }
                 // A series on disk that AniList had no cover for has its own.
                 let local = if found {
@@ -2258,8 +2401,10 @@ impl App {
                     return Task::none();
                 };
                 let (task, changed) = page.update(msg, &ctx.db, &self.rt);
-                if changed {
-                    self.reload_sources(&ctx);
+                match changed {
+                    sources::Changed::Nothing => {}
+                    sources::Changed::Installed => self.reload_sources(&ctx),
+                    sources::Changed::Setting(id) => self.reload_source(&ctx, &id),
                 }
                 task.map(Message::Sources)
             }
@@ -3037,6 +3182,33 @@ impl App {
                 self.sources = sources;
             }
             Err(e) => self.notes.push(format!("{e:#}")),
+        }
+        self.browse.forget(None);
+        self.show_source_settings();
+    }
+
+    /// Loads one installed plugin again, to run with the settings saved for it now.
+    fn reload_source(&mut self, ctx: &Ctx, id: &str) {
+        let Some(page) = &self.sources_page else {
+            return;
+        };
+        let _inside = self.rt.enter();
+        match Store::new(&ctx.db, page.plugins_dir()).load_source(id) {
+            Ok(source) => {
+                if let Some(old) = self.sources.iter_mut().find(|s| s.id().slug() == id) {
+                    *old = source;
+                }
+            }
+            Err(e) => self.notes.push(format!("{e:#}")),
+        }
+        self.browse.forget(Some(id));
+        self.show_source_settings();
+    }
+
+    /// Hands the Sources screen what each source can be set to, and is.
+    fn show_source_settings(&mut self) {
+        if let Some(page) = &mut self.sources_page {
+            page.take_settings(&self.sources);
         }
     }
 

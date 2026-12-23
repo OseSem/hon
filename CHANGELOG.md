@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Sources can have settings, such as which image server to use. Change them in hon-gui under
+  Sources, or with `hon source settings <id> <setting> <value>`. They stay when a source
+  updates.
+- Source plugins can offer lists to browse and settings, with `api = 2`. Plugins with
+  `api = 1` work as before. [Writing source plugins](https://github.com/OseSem/hon/blob/main/docs/plugins.md)
+  describes both, and `hon source test` has `--browse`, `--from` and `--set` to try them.
 - Chapters downloaded as `.cbz` contain a `ComicInfo.xml` with the series, chapter number,
   title and language, so Komga, Kavita, YACReader and similar apps show them right. Files
   you already have aren't changed.
@@ -20,6 +26,9 @@
 
 ### hon-gui
 
+- Discover has a tab for each source with lists of its own, such as popular and latest. A
+  list loads more as you scroll, and picking a series opens it on that source. Its cover in
+  the list is kept, and shows wherever AniList has none for it.
 - Categories for the library: make, rename, reorder and delete your own, and put a series in
   as many as you like, from its page or with a right click in the library. Each shows as a
   tab under All, Reading and Downloaded. Your library stays as it is until you make one.

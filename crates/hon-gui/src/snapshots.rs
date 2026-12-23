@@ -142,6 +142,11 @@ impl Harness {
         harness
     }
 
+    /// The folder `shot` writes to, for a harness made with `from`.
+    pub fn shots_to(&mut self, out: &Path) {
+        self.out = out.to_path_buf();
+    }
+
     /// The app over a new database in `dir` that knows these series, none in the library;
     /// and their ids.
     pub fn with_series(dir: &Path, titles: &[&str]) -> (Harness, Vec<i64>) {
@@ -350,6 +355,85 @@ fn scrolling_leaves_the_shell_cached() {
     let (sidebar, topbar) = shell();
     assert_eq!(sidebar, before.0 + 1, "the sidebar drew the new screen");
     assert_eq!(topbar, before.1, "the top bar had nothing new");
+}
+
+/// A list says which rows are on screen once each time that changes, and again when it got
+/// longer or started over.
+#[test]
+fn a_list_says_which_rows_are_on_screen() {
+    use gpui::{ParentElement, Styled, div, point};
+    use std::cell::RefCell;
+    use std::ops::Range;
+    use std::rc::Rc;
+
+    struct Page {
+        rows: usize,
+        told: Rc<RefCell<Vec<Range<usize>>>>,
+    }
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let told = self.told.clone();
+            crate::ui::rows("told-test", self.rows, |i, _, _| {
+                div()
+                    .h(px(40.))
+                    .child(format!("row {i}"))
+                    .into_any_element()
+            })
+            .on_shown(Rc::new(move |rows, _, _| told.borrow_mut().push(rows)))
+            .size_full()
+        }
+    }
+
+    let _turn = one_at_a_time();
+    let text = Arc::new(gpui::NoopTextSystem::new());
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let window = cx
+        .open_window(gpui::size(px(400.), px(400.)), {
+            let told = told.clone();
+            |_, cx| cx.new(|_| Page { rows: 100, told })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let first = told.take();
+    assert_eq!((first.len(), &first[0]), (1, &(0..10)));
+    window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
+    cx.run_until_parked();
+    assert!(told.take().is_empty(), "drawn again, with nothing new");
+
+    window
+        .update(&mut cx, |_, window, cx| {
+            let wheel = gpui::ScrollEvent {
+                position: point(px(200.), px(200.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-800.))),
+                ..Default::default()
+            };
+            window.dispatch_event(gpui::PlatformInput::Scroll(wheel), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let after = told.take();
+    assert_eq!(after.last().map(|r| r.start), Some(20), "{after:?}");
+
+    window
+        .update(&mut cx, |page, _, cx| {
+            page.rows = 130;
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(told.take().len(), 1, "more rows came");
+
+    let again = |cx: &mut HeadlessAppContext| {
+        crate::ui::list::start_over("told-test");
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        told.take()
+    };
+    for what in ["started over, at its top", "the same rows, read again"] {
+        let rows = again(&mut cx);
+        assert_eq!((rows.len(), &rows[0]), (1, &(0..10)), "{what}");
+    }
 }
 
 /// Wheeling through 200 covers keeps the decoded ones off screen within the budget, as it

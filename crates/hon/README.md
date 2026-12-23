@@ -286,12 +286,15 @@ hon repo add --git <clone-url>  # anything git can clone, private repos too
 hon source list                 # what the added repos offer
 hon source install <id>
 hon source update               # refresh the repos and install newer versions
+hon source settings <id>        # what the source lets you set
+hon source settings <id> <setting> <value>
 ```
 
 Before running a source, hon checks the repo's signature and every file's hash. Plugins run
 in a sandbox with no file access and no commands, and they reach the network only through
 hon. Your library and history don't depend on which sources are installed. Install a
-source with the same id again and its saved pages come back.
+source with the same id again and its saved pages come back. Its settings don't: they stay
+through updates, and go when you remove the source.
 
 [docs/plugins.md](../../docs/plugins.md) covers writing a source and publishing a repo.
 

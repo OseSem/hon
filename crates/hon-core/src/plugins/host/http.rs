@@ -46,6 +46,8 @@ pub struct RequestOpts {
     pub body: Option<Vec<u8>>,
     /// Retry a 2xx whose body is empty or whitespace, which some sites send when throttling.
     pub retry_empty: bool,
+    /// Refuse a body larger than this, when that's less than the client's own cap.
+    pub body_cap: Option<usize>,
 }
 
 impl Default for RequestOpts {
@@ -56,6 +58,7 @@ impl Default for RequestOpts {
             form: None,
             body: None,
             retry_empty: true,
+            body_cap: None,
         }
     }
 }
@@ -155,11 +158,13 @@ impl Http {
             .map_err(|e| self.named(e))
     }
 
-    /// A GET whose status must be 2xx; the body.
-    pub async fn fetch_bytes(&self, url: &str) -> anyhow::Result<Vec<u8>> {
-        let resp = self
-            .request(Method::GET, url, RequestOpts::default())
-            .await?;
+    /// A GET whose status must be 2xx; the body, of at most `cap` bytes when given.
+    pub async fn fetch_bytes(&self, url: &str, cap: Option<usize>) -> anyhow::Result<Vec<u8>> {
+        let opts = RequestOpts {
+            body_cap: cap,
+            ..RequestOpts::default()
+        };
+        let resp = self.request(Method::GET, url, opts).await?;
         if !(200..300).contains(&resp.status) {
             return Err(self.named(anyhow!("{url} returned HTTP {}", resp.status)));
         }
@@ -206,7 +211,7 @@ impl Http {
             let throttled = status == StatusCode::TOO_MANY_REQUESTS
                 || status == StatusCode::SERVICE_UNAVAILABLE;
             if !throttled {
-                let resp = self.read(resp, url).await?;
+                let resp = self.read(resp, url, opts.body_cap).await?;
                 let empty = resp.body.iter().all(u8::is_ascii_whitespace);
                 let no_content = status == StatusCode::NO_CONTENT;
                 if !(status.is_success() && !no_content && empty && opts.retry_empty) {
@@ -240,17 +245,15 @@ impl Http {
         *next = Instant::now() + interval;
     }
 
-    async fn read(&self, mut resp: reqwest::Response, url: &str) -> anyhow::Result<Response> {
-        let too_big = || {
-            anyhow!(
-                "{url}: response body is larger than {}",
-                size(self.body_cap)
-            )
-        };
-        if resp
-            .content_length()
-            .is_some_and(|n| n > self.body_cap as u64)
-        {
+    async fn read(
+        &self,
+        mut resp: reqwest::Response,
+        url: &str,
+        cap: Option<usize>,
+    ) -> anyhow::Result<Response> {
+        let cap = cap.map_or(self.body_cap, |c| c.min(self.body_cap));
+        let too_big = || anyhow!("{url}: response body is larger than {}", size(cap));
+        if resp.content_length().is_some_and(|n| n > cap as u64) {
             return Err(too_big());
         }
         let status = resp.status().as_u16();
@@ -274,7 +277,7 @@ impl Http {
             .await
             .with_context(|| format!("reading the response from {url} failed"))?
         {
-            if body.len() + chunk.len() > self.body_cap {
+            if body.len() + chunk.len() > cap {
                 return Err(too_big());
             }
             body.extend_from_slice(&chunk);
@@ -370,6 +373,7 @@ fn lua_opts(opts: Option<Table>) -> mlua::Result<RequestOpts> {
         form,
         body,
         retry_empty,
+        body_cap: None,
     })
 }
 
@@ -768,12 +772,12 @@ mod tests {
             .await;
         let http = Http::new(fast_retry(), BODY_CAP);
         let bytes = http
-            .fetch_bytes(&format!("{}/page.png", server.uri()))
+            .fetch_bytes(&format!("{}/page.png", server.uri()), None)
             .await
             .unwrap();
         assert_eq!(bytes, [1, 2, 3]);
         let err = http
-            .fetch_bytes(&format!("{}/missing.png", server.uri()))
+            .fetch_bytes(&format!("{}/missing.png", server.uri()), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
