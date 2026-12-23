@@ -543,3 +543,36 @@ fn browsing() {
     say(&mut h, Msg::Tab(Some("harbor".into())));
     h.shot("browse-many-lists-narrow");
 }
+
+/// A series whose source gives no cover, or a broken one, shows AniList's. Asks AniList
+/// itself.
+#[test]
+#[ignore = "needs HON_SNAPSHOTS and the network"]
+fn anilist_fills_in_missing_covers() {
+    let out = std::path::PathBuf::from(std::env::var_os("HON_SNAPSHOTS").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    const UNKNOWN: &str = "Zzqx Pier Nobody Wrote";
+    // The third has no cover, the thirteenth one that's no image.
+    let titled = format!(
+        r#"local titles = {{ s3 = "Berserk", s12 = "Vagabond", s5 = "{UNKNOWN}" }}
+      item.title = titles[item.id] or item.title
+      if item.id == "s5" then item.cover = nil end
+      item.url = BASE"#
+    );
+    let harbor = HARBOR.replace("item.url = BASE", &titled);
+    let Setup {
+        mut h,
+        site,
+        dirs: _dirs,
+    } = setup_with(&out, &harbor);
+    h.send(Message::Pref(Pref::Covers(true)));
+    say(&mut h, Msg::Tab(Some("harbor".into())));
+    say(&mut h, Msg::Shown(at("popular"), 0..15));
+    assert_eq!(site.covers(), FIRST_SEEN - 2, "the site has the others");
+    let art = |h: &Harness, title: &str| h.app.cover(title).and_then(|c| c.image.clone());
+    assert!(art(&h, "Berserk").is_some(), "none given");
+    assert!(art(&h, "Vagabond").is_some(), "not an image");
+    assert!(art(&h, UNKNOWN).is_none());
+    assert!(art(&h, &title(0)).is_none(), "its source gave one");
+    h.shot("browse-anilist-covers");
+}
