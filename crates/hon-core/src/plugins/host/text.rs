@@ -19,6 +19,7 @@ use mlua::{Lua, LuaSerdeExt, LuaString, Table, Value};
 use regex::bytes::{Captures, Regex, RegexBuilder};
 
 use crate::plugins::host::{HostJobs, LogSink, stopped};
+use crate::plugins::settings::Settings;
 
 /// The plugin id `log.debug` reports: the chunk name until the manifest has been read.
 pub(crate) struct PluginId(pub String);
@@ -109,6 +110,7 @@ pub(crate) fn install(lua: &Lua, log: LogSink, jobs: HostJobs) -> mlua::Result<(
     let hon = lua.create_table()?;
     hon.raw_set("browser_ua", crate::sources::BROWSER_UA)?;
     hon.raw_set("version", env!("CARGO_PKG_VERSION"))?;
+    hon.raw_set("settings", lua.create_userdata(Settings)?)?;
     globals.set("hon", hon)?;
 
     let log_module = lua.create_table()?;

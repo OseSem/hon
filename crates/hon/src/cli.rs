@@ -158,6 +158,20 @@ pub enum SourceCommand {
         /// The installed source's id
         id: String,
     },
+    /// Show an installed source's settings, or change one
+    Settings {
+        /// The installed source's id
+        id: String,
+        /// The setting to change
+        #[arg(requires = "change")]
+        setting: Option<String>,
+        /// Its new value
+        #[arg(group = "change")]
+        value: Option<String>,
+        /// Put the setting back to the source's default
+        #[arg(long, group = "change", requires = "setting")]
+        reset: bool,
+    },
     /// Run one function of a plugin file without installing it
     Test {
         /// The plugin file
@@ -168,6 +182,12 @@ pub enum SourceCommand {
         lib_dir: Option<PathBuf>,
         #[command(flatten)]
         call: TestCall,
+        /// With `--browse`, the page to read: the `next` an earlier page printed
+        #[arg(long, value_name = "NEXT", conflicts_with_all = ["search", "chapters", "pages"])]
+        from: Option<String>,
+        /// Run with this setting instead of its default; can be repeated
+        #[arg(long, value_name = "SETTING=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
     },
     /// Write a repo folder's index.json from its sources/*.lua and lib/*.lua
     Index {
@@ -177,7 +197,7 @@ pub enum SourceCommand {
     },
 }
 
-/// Which plugin function `hon source test` runs: exactly one of the three.
+/// Which plugin function `hon source test` runs: exactly one of the four.
 #[derive(Args)]
 #[group(required = true, multiple = false)]
 pub struct TestCall {
@@ -190,6 +210,15 @@ pub struct TestCall {
     /// Run `pages` for this chapter id
     #[arg(long, value_name = "CHAPTER-ID")]
     pub pages: Option<String>,
+    /// Run `browse` for this list id and print its first page
+    #[arg(long, value_name = "LIST-ID")]
+    pub browse: Option<String>,
+}
+
+fn parse_set(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(setting, value)| (setting.to_string(), value.to_string()))
+        .ok_or_else(|| format!("{s:?} isn't SETTING=VALUE"))
 }
 
 /// Inclusive chapter ranges; `None` as the end means open-ended.
@@ -337,6 +366,7 @@ mod tests {
             ".SS \"hon repo\"",
             ".SS \"hon source\"",
             ".SS \"hon repo add\"",
+            ".SS \"hon source settings\"",
             ".SS \"hon source test\"",
             ".SS \"hon source index\"",
             ".SS \"hon login\"",

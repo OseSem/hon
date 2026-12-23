@@ -1,4 +1,4 @@
-//! Where downloaded pages wait on disk.
+//! Where downloaded pages, and the covers of sources browsed, wait on disk.
 //!
 //! Each running hon-gui has one folder in the temp folder, with a folder per chapter in it,
 //! and holds a lock on a file there for as long as it runs. Quitting can skip the cleanup,

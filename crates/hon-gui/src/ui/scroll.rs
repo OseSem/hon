@@ -80,6 +80,11 @@ pub fn forget_pages() {
     HANDLES.with_borrow_mut(|h| h.retain(|id, _| !id.starts_with("page:")));
 }
 
+/// Drops the scroll position of `id`, so it starts at its top when it's next drawn.
+pub fn forget(id: &str) {
+    HANDLES.with_borrow_mut(|h| h.remove(id));
+}
+
 /// Whether `id` keeps a place: false before it's first drawn, and for a page forgotten.
 pub fn known(id: &str) -> bool {
     HANDLES.with_borrow(|h| h.contains_key(id))
@@ -122,6 +127,7 @@ pub struct Scrollable {
     outer: Div,
     content: AnyElement,
     horizontal: bool,
+    any_wheel: bool,
     on_scroll: Option<ValueHandler<f32>>,
 }
 
@@ -131,6 +137,7 @@ pub fn scrollable(id: impl Into<SharedString>, content: impl IntoElement) -> Scr
         outer: div(),
         content: content.into_any_element(),
         horizontal: false,
+        any_wheel: false,
         on_scroll: None,
     }
 }
@@ -138,6 +145,12 @@ pub fn scrollable(id: impl Into<SharedString>, content: impl IntoElement) -> Scr
 impl Scrollable {
     pub fn horizontal(mut self) -> Self {
         self.horizontal = true;
+        self
+    }
+
+    /// Scrolls sideways with a plain mouse wheel too: for a rail nothing scrolls around.
+    pub fn any_wheel(mut self) -> Self {
+        self.any_wheel = true;
         self
     }
 
@@ -173,7 +186,12 @@ impl RenderOnce for Scrollable {
         // rather than the rail's and has somewhere to scroll; and it takes only sideways
         // scrolling, so the wheel over it moves the page around it, as iced's did.
         let inner = if self.horizontal {
-            inner.flex().overflow_x_scroll().restrict_scroll_to_axis()
+            let rail = inner.flex().overflow_x_scroll();
+            if self.any_wheel {
+                rail
+            } else {
+                rail.restrict_scroll_to_axis()
+            }
         } else {
             inner.overflow_y_scroll()
         };

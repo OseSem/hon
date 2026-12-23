@@ -11,6 +11,7 @@ use crate::cli::ChapterRange;
 use crate::config::{Config, Reader};
 use crate::tui::{self, Start};
 use crate::viewer::{is_hon_gui, open_chapter, open_in_hon_gui, opencomic};
+use hon_core::comicinfo::ComicInfo;
 use hon_core::db::{Db, Progress, Series, resume_chapter};
 use hon_core::download::Format;
 use hon_core::download::{chapter_of, chapter_path, existing_download, fetch_pages, write_chapter};
@@ -540,7 +541,10 @@ async fn read_in_viewer_with(
             let path = chapter_path(dl, &series.title, n, fmt);
             fetch_pages(src.as_ref(), ch, |_, _| {})
                 .await
-                .and_then(|pages| write_chapter(&pages, fmt, &path))
+                .and_then(|pages| {
+                    let info = ComicInfo::of(&series.title, ch, src.as_ref());
+                    write_chapter(&pages, fmt, &path, &info)
+                })
                 .with_context(|| format!("Ch {n}"))?;
             path
         }
@@ -923,7 +927,7 @@ fn ambiguous(query: &str, groups: &[TitleGroup]) -> anyhow::Error {
     anyhow!(msg)
 }
 
-/// Downloads `chapters` from `source` into `folder`'s directory, skipping ones already on
+/// Downloads `chapters` from `source` into the directory of the series titled `folder`, skipping ones already on
 /// disk. A failed chapter is reported and skipped; returns how many failed. `live` shows
 /// `\rCh N  12/38` while each chapter downloads.
 async fn fetch_chapters(
@@ -959,7 +963,9 @@ async fn fetch_chapters(
             }
         })
         .await;
-        let saved = pages.and_then(|pages| write_chapter(&pages, fmt, &path).map(|()| pages.len()));
+        let info = ComicInfo::of(folder, ch, src.as_ref());
+        let saved =
+            pages.and_then(|pages| write_chapter(&pages, fmt, &path, &info).map(|()| pages.len()));
         if shown.get() > 0 {
             write!(out, "\r{:1$}\r", "", shown.get())?;
             out.flush()?;
@@ -1316,7 +1322,13 @@ pub(crate) mod tests {
         let (_dir, ctx) = ctx(vec![md.clone(), mk.clone()]);
         let dl = ctx.config.download_dir.clone();
         let existing = chapter_path(&dl, "Solo Leveling", no("2"), Format::Cbz);
-        write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, &existing).unwrap();
+        write_chapter(
+            &[test_images::jpeg_rgb()],
+            Format::Cbz,
+            &existing,
+            &hon_core::comicinfo::NOTHING,
+        )
+        .unwrap();
 
         let range = parse_range("1-4").unwrap();
         let mut out = Vec::new();

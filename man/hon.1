@@ -159,8 +159,24 @@ Remove an installed source
 .TP
 <\fIID\fR>
 The installed source\*(Aqs id
+.SS "hon source settings"
+\fBhon source settings\fR [\fB\-\-reset\fR] <\fIID\fR> [\fISETTING\fR] [\fIVALUE\fR] 
+.PP
+Show an installed source\*(Aqs settings, or change one
+.TP
+\fB\-\-reset\fR
+Put the setting back to the source\*(Aqs default
+.TP
+<\fIID\fR>
+The installed source\*(Aqs id
+.TP
+[\fISETTING\fR]
+The setting to change
+.TP
+[\fIVALUE\fR]
+Its new value
 .SS "hon source test"
-\fBhon source test\fR [\fB\-\-lib\-dir\fR] <\fB\-\-search\fR|\fB\-\-chapters\fR|\fB\-\-pages\fR> <\fIFILE.LUA\fR> 
+\fBhon source test\fR [\fB\-\-lib\-dir\fR] [\fB\-\-from\fR] [\fB\-\-set\fR] <\fB\-\-search\fR|\fB\-\-chapters\fR|\fB\-\-pages\fR|\fB\-\-browse\fR> <\fIFILE.LUA\fR> 
 .PP
 Run one function of a plugin file without installing it
 .TP
@@ -175,6 +191,15 @@ Run `chapters` for this manga id
 .TP
 \fB\-\-pages\fR \fI<CHAPTER\-ID>\fR
 Run `pages` for this chapter id
+.TP
+\fB\-\-browse\fR \fI<LIST\-ID>\fR
+Run `browse` for this list id and print its first page
+.TP
+\fB\-\-from\fR \fI<NEXT>\fR
+With `\-\-browse`, the page to read: the `next` an earlier page printed
+.TP
+\fB\-\-set\fR \fI<SETTING=VALUE>\fR
+Run with this setting instead of its default; can be repeated
 .TP
 <\fIFILE.LUA\fR>
 The plugin file

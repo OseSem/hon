@@ -16,6 +16,7 @@ use crate::model::SourceId;
 use crate::plugins::index::{self, Index, IndexSource, lib_name, valid_lib_name};
 use crate::plugins::repo::{RepoLocation, repo_http_client};
 use crate::plugins::runtime::{API_VERSION, LibSource, display_text, sha256_hex};
+use crate::plugins::settings::{Setting, SettingValue};
 use crate::plugins::source::{BrokenSource, LoadOpts, PluginSource, valid_id};
 use crate::sources::Source;
 
@@ -414,9 +415,7 @@ impl<'a> Store<'a> {
     pub async fn update(&self, id: Option<&str>) -> anyhow::Result<UpdateReport> {
         let mut repos = self.db.plugin_repos()?;
         if let Some(id) = id {
-            let row = self
-                .installed(id)?
-                .with_context(|| format!("{id} is not installed"))?;
+            let row = self.need_installed(id)?;
             repos.retain(|r| r.id == row.repo_id);
             if repos.is_empty() {
                 bail!("{id}'s repo is gone");
@@ -436,9 +435,7 @@ impl<'a> Store<'a> {
     }
 
     pub fn remove(&self, id: &str) -> anyhow::Result<()> {
-        let row = self
-            .installed(id)?
-            .with_context(|| format!("{id} is not installed"))?;
+        let row = self.need_installed(id)?;
         self.db.remove_plugin_source(id)?;
         let path = source_file(&self.repo_dir(row.repo_id), &row.id)?;
         match std::fs::remove_file(&path) {
@@ -460,14 +457,67 @@ impl<'a> Store<'a> {
         let repos = self.db.plugin_repos().context("reading the plugin repos")?;
         Ok(rows
             .iter()
-            .map(|row| match self.load_one(row, &repos) {
-                Ok(source) => Arc::new(source) as Arc<dyn Source>,
-                Err(e) => Arc::new(BrokenSource::new(
-                    SourceId::new(&row.id, &row.name),
-                    display_text(&format!("{e:#}")),
-                )),
-            })
+            .map(|row| self.load_or_broken(row, &repos))
             .collect())
+    }
+
+    /// Installed source `id` as [`Store::load_installed`] loads it, with the settings saved
+    /// now.
+    pub fn load_source(&self, id: &str) -> anyhow::Result<Arc<dyn Source>> {
+        Ok(self.load_or_broken(&self.need_installed(id)?, &self.db.plugin_repos()?))
+    }
+
+    fn load_or_broken(&self, row: &PluginRow, repos: &[PluginRepo]) -> Arc<dyn Source> {
+        match self.load_one(row, repos) {
+            Ok(source) => Arc::new(source),
+            Err(e) => Arc::new(BrokenSource::new(
+                SourceId::new(&row.id, &row.name),
+                display_text(&format!("{e:#}")),
+            )),
+        }
+    }
+
+    /// The settings installed source `id` declares, with their values now. Loads the plugin,
+    /// since only it knows its settings.
+    pub fn settings(&self, id: &str) -> anyhow::Result<Vec<Setting>> {
+        let row = self.need_installed(id)?;
+        let source = self.load_one(&row, &self.db.plugin_repos()?)?;
+        Ok(source.settings().to_vec())
+    }
+
+    /// Saves `value` for a setting of installed source `id`, or with `None` puts it back to
+    /// the plugin's default. A plugin already loaded keeps the value it was loaded with: load
+    /// it again to use this one.
+    pub fn set_setting(
+        &self,
+        id: &str,
+        setting: &str,
+        value: Option<&str>,
+    ) -> anyhow::Result<SettingValue> {
+        let settings = self.settings(id)?;
+        let Some(def) = settings.iter().map(|s| &s.def).find(|d| d.id == setting) else {
+            if settings.is_empty() {
+                bail!("{id} has no settings");
+            }
+            let ids: Vec<&str> = settings.iter().map(|s| s.def.id.as_str()).collect();
+            bail!("{id} has no setting `{setting}`; it has {}", ids.join(", "));
+        };
+        let new = match value {
+            None => def.default(),
+            Some(text) => def.parse(text).with_context(|| {
+                format!(
+                    "`{setting}` can be {}, not `{text}`",
+                    def.values().join(", ")
+                )
+            })?,
+        };
+        self.db.set_plugin_setting(id, setting, value)?;
+        Ok(new)
+    }
+
+    fn need_installed(&self, id: &str) -> anyhow::Result<PluginRow> {
+        self.installed(id)?
+            .with_context(|| format!("{id} is not installed"))
     }
 
     fn load_one(&self, row: &PluginRow, repos: &[PluginRepo]) -> anyhow::Result<PluginSource> {
@@ -489,7 +539,11 @@ impl<'a> Store<'a> {
             dir: folder.join("lib"),
             hashes: self.db.plugin_libs(row.repo_id)?,
         };
-        let source = PluginSource::load(&code, &row.id, libs, LoadOpts::default())?;
+        let opts = LoadOpts {
+            saved: self.db.plugin_settings(&row.id)?,
+            ..LoadOpts::default()
+        };
+        let source = PluginSource::load(&code, &row.id, libs, opts)?;
         let declared = &source.manifest().id;
         if *declared != row.id {
             bail!(

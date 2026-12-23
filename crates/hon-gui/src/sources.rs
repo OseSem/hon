@@ -5,19 +5,23 @@
 //! since a [`Store`] borrows a [`Db`] that can't cross threads. Removing is quick and runs
 //! in place.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
-use gpui::{AnyElement, Div, IntoElement, ParentElement, Styled, div, px};
+use gpui::{AnyElement, Div, IntoElement, ParentElement, SharedString, Styled, div, px};
 use hon_core::db::Db;
 use hon_core::plugins::runtime::display_text;
+use hon_core::plugins::settings::{Kind, Setting, SettingValue};
 use hon_core::plugins::store::{RepoInfo, SourceRow, Status, Store, UpdateReport};
+use hon_core::sources::Source;
 use tokio::runtime::Handle;
 
 use crate::task::Task;
 use crate::theme::{self, Color, alpha, colors, icon};
 use crate::ui::{self, Handler, Look, input::TextInput};
-use crate::views::common::{column, fill, row, seg_text, segmented};
+use crate::views::common::{column, fill, row, seg_text, segmented, setting, short, switch};
 use crate::{Message, send, send_with};
 
 const REPO_INPUT: &str = "repo-location";
@@ -64,7 +68,23 @@ pub enum Msg {
     UpdateSource(String),
     UpdateAll,
     Remove(String),
+    /// Shows a source's settings under it, or folds them again.
+    Settings(String),
+    /// Changes a setting of a source, by their ids; `None` puts back its default.
+    Set(String, String, Option<String>),
+    /// Puts every setting of a source back to its default.
+    Defaults(String),
     Done(Result<Done, String>),
+}
+
+/// What a message changed about the sources loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    Nothing,
+    /// Which are installed, or their versions.
+    Installed,
+    /// A setting of the source with this id.
+    Setting(String),
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +148,10 @@ pub struct Page {
     confirm: Option<String>,
     /// The source whose repos are listed to pick from.
     choosing: Option<String>,
+    /// The settings of the sources loaded that have any, by source id.
+    settings: HashMap<String, Vec<Setting>>,
+    /// The source whose settings show.
+    open: Option<String>,
     /// What the last change did.
     notice: Option<String>,
     error: Option<String>,
@@ -149,9 +173,41 @@ impl Page {
             busy: None,
             confirm: None,
             choosing: None,
+            settings: HashMap::new(),
+            open: None,
             notice: None,
             error: None,
         }
+    }
+
+    /// Takes in what `sources` can be set to and are, as they're loaded now.
+    pub fn take_settings(&mut self, sources: &[Arc<dyn Source>]) {
+        self.settings = sources
+            .iter()
+            .filter(|s| !s.settings().is_empty())
+            .map(|s| (s.id().slug().to_string(), s.settings().to_vec()))
+            .collect();
+    }
+
+    /// Saves settings of source `id`, for it to be loaded again with.
+    fn set(
+        &mut self,
+        db: &Db,
+        rt: &Handle,
+        id: String,
+        changes: Vec<(String, Option<String>)>,
+    ) -> Changed {
+        // Loading a plugin, to check the value with, needs the runtime.
+        let _inside = rt.enter();
+        let store = Store::new(db, &self.plugins_dir);
+        let saved = changes.iter().try_for_each(|(setting, value)| {
+            store
+                .set_setting(&id, setting, value.as_deref())
+                .map(|_| ())
+        });
+        self.error = saved.err().map(|e| display_text(&format!("{e:#}")));
+        self.notice = None;
+        Changed::Setting(id)
     }
 
     pub fn plugins_dir(&self) -> &std::path::Path {
@@ -178,15 +234,15 @@ impl Page {
         }
     }
 
-    /// Handles `msg`; the `bool` says the installed sources changed and need loading again.
-    pub fn update(&mut self, msg: Msg, db: &Db, rt: &Handle) -> (Task<Msg>, bool) {
+    /// Handles `msg`, and says what needs loading again.
+    pub fn update(&mut self, msg: Msg, db: &Db, rt: &Handle) -> (Task<Msg>, Changed) {
         if self.busy.is_some()
             && !matches!(
                 msg,
-                Msg::Done(_) | Msg::Location(_) | Msg::Key(_) | Msg::Search(_)
+                Msg::Done(_) | Msg::Location(_) | Msg::Key(_) | Msg::Search(_) | Msg::Settings(_)
             )
         {
-            return (Task::none(), false);
+            return (Task::none(), Changed::Nothing);
         }
         match msg {
             Msg::Location(s) => self.location = s,
@@ -201,7 +257,7 @@ impl Page {
             Msg::AddRepo => {
                 let location = self.location.trim().to_string();
                 if location.is_empty() {
-                    return (crate::task::widget::focus(REPO_INPUT), false);
+                    return (crate::task::widget::focus(REPO_INPUT), Changed::Nothing);
                 }
                 let key = Some(self.key.trim().to_string()).filter(|k| !k.is_empty());
                 let op = Op::Add {
@@ -209,7 +265,7 @@ impl Page {
                     git: self.git,
                     key,
                 };
-                return (self.start(Busy::Adding, op, rt), false);
+                return (self.start(Busy::Adding, op, rt), Changed::Nothing);
             }
             Msg::AskRemoveRepo(location) => self.confirm = Some(location),
             Msg::CancelRemove => self.confirm = None,
@@ -219,26 +275,42 @@ impl Page {
                 let removed = Store::new(db, &self.plugins_dir).remove_repo(&location);
                 self.finish(removed.map(|()| format!("Removed {name} and its sources.")));
                 self.refresh(db);
-                return (Task::none(), true);
+                return (Task::none(), Changed::Installed);
             }
             Msg::Install(id, location) => {
                 self.choosing = None;
                 let op = Op::Install(id.clone(), location);
-                return (self.start(Busy::Source(id), op, rt), false);
+                return (self.start(Busy::Source(id), op, rt), Changed::Nothing);
             }
             Msg::ChooseRepo(id) => self.choosing = Some(id),
             Msg::CancelChoose => self.choosing = None,
             Msg::UpdateSource(id) => {
                 let op = Op::Update(Some(id.clone()));
-                return (self.start(Busy::Source(id), op, rt), false);
+                return (self.start(Busy::Source(id), op, rt), Changed::Nothing);
             }
-            Msg::UpdateAll => return (self.start(Busy::Updating, Op::Update(None), rt), false),
+            Msg::UpdateAll => {
+                return (
+                    self.start(Busy::Updating, Op::Update(None), rt),
+                    Changed::Nothing,
+                );
+            }
             Msg::Remove(id) => {
                 let name = self.source_name(&id);
                 let removed = Store::new(db, &self.plugins_dir).remove(&id);
                 self.finish(removed.map(|()| format!("Removed {name}.")));
                 self.refresh(db);
-                return (Task::none(), true);
+                return (Task::none(), Changed::Installed);
+            }
+            Msg::Settings(id) => {
+                self.open = (self.open.as_ref() != Some(&id)).then_some(id);
+            }
+            Msg::Set(id, setting, value) => {
+                return (Task::none(), self.set(db, rt, id, vec![(setting, value)]));
+            }
+            Msg::Defaults(id) => {
+                let settings = self.settings.get(&id).into_iter().flatten();
+                let changes = settings.map(|s| (s.def.id.clone(), None)).collect();
+                return (Task::none(), self.set(db, rt, id, changes));
             }
             Msg::Done(result) => {
                 self.busy = None;
@@ -268,10 +340,15 @@ impl Page {
                     }
                 };
                 self.refresh(db);
-                return (Task::none(), reload);
+                let changed = if reload {
+                    Changed::Installed
+                } else {
+                    Changed::Nothing
+                };
+                return (Task::none(), changed);
             }
         }
-        (Task::none(), false)
+        (Task::none(), Changed::Nothing)
     }
 
     fn start(&mut self, busy: Busy, op: Op, rt: &Handle) -> Task<Msg> {
@@ -744,6 +821,10 @@ impl Page {
             (None, None) => String::new(),
         };
         let idle = self.idle();
+        let settings = self
+            .settings
+            .get(&r.id)
+            .filter(|_| r.installed.is_some() && !working);
         let action = |name: &str, label: &'static str, msg: Msg, primary: bool| -> AnyElement {
             let look = if primary {
                 theme::primary
@@ -768,7 +849,7 @@ impl Page {
                 .text_color(colors().faint)
                 .into_any_element()
         };
-        let controls: Vec<AnyElement> = if working {
+        let mut controls: Vec<AnyElement> = if working {
             vec![note(if r.installed.is_some() {
                 "Updating…"
             } else {
@@ -798,6 +879,10 @@ impl Page {
                 Status::LanguageNotSupported => vec![note("Language not supported yet")],
             }
         };
+        if settings.is_some() {
+            let before_remove = controls.len().saturating_sub(1);
+            controls.insert(before_remove, self.settings_button(&r.id));
+        }
         let (glyph, tint) = match r.status {
             Status::Installed => (icon::PUZZLE, colors().accent),
             Status::UpdateAvailable => (icon::DOWNLOADED, colors().accent),
@@ -829,6 +914,7 @@ impl Page {
                     .child(facts),
             )
             .child(row(10.).flex_none().children(controls));
+        let open = settings.filter(|_| self.open.as_deref() == Some(&r.id));
         column(12.)
             .w_full()
             .py(px(8.))
@@ -836,6 +922,55 @@ impl Page {
             .when(self.choosing.as_deref() == Some(&r.id) && !working, |b| {
                 b.child(self.repo_choice(listed))
             })
+            .children(open.map(|s| self.settings_rows(&r.id, s)))
+    }
+
+    fn settings_button(&self, id: &str) -> AnyElement {
+        let open = self.open.as_deref() == Some(id);
+        ui::tip(
+            ui::button(
+                format!("settings:{id}"),
+                theme::round_icon(open),
+                Some(go(Msg::Settings(id.to_string()))),
+            )
+            .p(px(8.))
+            .child(ui::icon(icon::SLIDERS, 15.)),
+            "Settings",
+        )
+        .into_any_element()
+    }
+
+    /// What a source can be set to, each changed as it's picked.
+    fn settings_rows(&self, source: &str, settings: &[Setting]) -> Div {
+        let mut rows: Vec<AnyElement> = settings
+            .iter()
+            .map(|s| {
+                setting(&s.def.name, s.def.help.clone(), control(source, s)).into_any_element()
+            })
+            .collect();
+        if settings.iter().any(|s| s.value != s.def.default()) {
+            let defaults = ui::button(
+                format!("defaults:{source}"),
+                theme::ghost,
+                Some(go(Msg::Defaults(source.to_string()))),
+            )
+            .px(px(12.))
+            .py(px(6.))
+            .child(ui::text("Use the defaults", 13., theme::SEMI));
+            rows.push(
+                row(0.)
+                    .py(px(8.))
+                    .child(fill())
+                    .child(defaults)
+                    .into_any_element(),
+            );
+        }
+        let mut col = column(0.).w_full().pl(px(54.)).pb(px(8.));
+        for row in rows {
+            let line = div().w_full().h(px(1.)).bg(alpha(colors().text, 0.07));
+            col = col.child(line).child(row);
+        }
+        col
     }
 
     /// The repos offering a source, to install it from one of them.
@@ -880,6 +1015,34 @@ impl Page {
                 ui::text("Install from which repo?", 13., theme::BODY).text_color(colors().muted),
             )
             .child(options)
+    }
+}
+
+/// The switch or pick list that changes setting `s` of `source`.
+fn control(source: &str, s: &Setting) -> AnyElement {
+    let id = format!("set:{source}:{}", s.def.id);
+    let (source, setting) = (source.to_string(), s.def.id.clone());
+    let set = move |value: String| {
+        Message::Sources(Msg::Set(source.clone(), setting.clone(), Some(value)))
+    };
+    match (&s.def.kind, &s.value) {
+        (Kind::Choice { options, .. }, value) => {
+            let ids: Vec<String> = options.iter().map(|o| o.id.clone()).collect();
+            let now = value.to_string();
+            ui::dropdown(
+                SharedString::from(id),
+                options.iter().map(|o| short(&o.name, 32)).collect(),
+                ids.iter().position(|o| *o == now),
+                "",
+                send_with(move |i: usize| set(ids[i].clone())),
+            )
+            .into_any_element()
+        }
+        (Kind::Switch { .. }, value) => switch(
+            SharedString::from(id),
+            *value == SettingValue::Switch(true),
+            send_with(move |on: bool| set(SettingValue::Switch(on).to_string())),
+        ),
     }
 }
 
@@ -1073,9 +1236,9 @@ mod tests {
             };
             p.busy = Some(busy);
             let done = rt.block_on(p.run(op, rt.handle()));
-            p.update(Msg::Done(done), &db, rt.handle()).1
+            p.update(Msg::Done(done), &db, rt.handle()).1 == Changed::Installed
         };
-        let send = |p: &mut Page, msg: Msg| p.update(msg, &db, rt.handle()).1;
+        let send = |p: &mut Page, msg: Msg| p.update(msg, &db, rt.handle()).1 == Changed::Installed;
 
         send(&mut p, Msg::Location(repo.path().display().to_string()));
         assert!(!step(&mut p, Msg::AddRepo));
@@ -1361,7 +1524,7 @@ mod tests {
         let mut p = page();
         p.busy = Some(Busy::Adding);
         let (_, reload) = p.update(Msg::Remove("alpha".into()), &db, rt.handle());
-        assert!(!reload);
+        assert_eq!(reload, Changed::Nothing);
         assert_eq!(p.error, None, "the remove didn't run");
         let _ = p.update(Msg::Location("https://x".into()), &db, rt.handle());
         assert_eq!(p.location, "https://x", "typing still works");
