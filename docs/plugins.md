@@ -258,7 +258,8 @@ that whatever `next` was on the page before. Return a table with:
 - `results`: required, a list as `search` returns it. An entry may also have a `cover`, the
   `http` or `https` URL of its cover image. hon downloads covers with a GET that sends your
   manifest `headers` under your rate limit, and only for entries near the screen. Without a
-  `cover`, or with one that doesn't load, AniList's cover shows.
+  `cover`, or with one that doesn't load, AniList's cover shows. Once a series is opened
+  from the list, hon shows AniList's cover for it, and yours where AniList has none.
 - `next`: where the next page starts, a string or a whole number, such as a page number or
   a cursor the site gave you. No `next`, or the same one as `from`, ends the list.
 

@@ -222,8 +222,9 @@ entry go on your list as Planning, or as Reading once you've read some. An entry
 library once, so one you take out stays out.
 
 Banners, scores, genres and synopses come from AniList too, whether you're logged in or not,
-and so do covers unless a series folder has its own `cover.jpg`. A switch in Settings turns
-every AniList lookup off, and covers then come from the first page.
+and so do covers unless a series folder has its own `cover.jpg`. A series opened from a
+source's list shows that source's cover where AniList has none. A switch in Settings turns
+every AniList lookup off, and covers then come from the source or the first page.
 
 ## Rendering screens without a window
 

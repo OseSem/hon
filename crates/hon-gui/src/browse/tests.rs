@@ -227,18 +227,32 @@ fn setup_with(out: &Path, harbor: &str) -> Setup {
     let home = tempfile::tempdir().unwrap();
     let site = Site::open();
     let repo = repo(&site, harbor);
-    let paths = Paths::under(home.path());
     // Nothing from AniList in a test.
     std::fs::write(home.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+    let mut h = start(out, home.path(), Some(repo.path()));
+    h.send(Message::Nav(Screen::Discover));
+    Setup {
+        h,
+        site,
+        dirs: [home, repo],
+    }
+}
+
+/// hon started on the files in `home`, with both plugins installed from `repo` first when
+/// given.
+fn start(out: &Path, home: &Path, repo: Option<&Path>) -> Harness {
+    let paths = Paths::under(home);
     let config = Config::load(&paths).unwrap();
     let db = Db::open(&paths.db_file).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut loaded = rt.block_on(async {
         let store = Store::new(&db, &paths.plugins_dir);
-        let from = repo.path().to_str().unwrap();
-        store.add_repo(from, false, None).await.unwrap();
-        store.install("harbor").await.unwrap();
-        store.install("lantern").await.unwrap();
+        if let Some(repo) = repo {
+            let from = repo.to_str().unwrap();
+            store.add_repo(from, false, None).await.unwrap();
+            store.install("harbor").await.unwrap();
+            store.install("lantern").await.unwrap();
+        }
         store.load_installed().unwrap()
     });
     let local = Arc::new(LocalSource::new(config.local_roots()));
@@ -249,14 +263,13 @@ fn setup_with(out: &Path, harbor: &str) -> Setup {
         config: config.clone(),
         tracking: None,
     });
-    let data = home.path().to_path_buf();
     let started = Started {
         latest: Rc::new(RefCell::new(ctx.clone())),
         ctx,
         sources: loaded,
         sources_page: sources::Page::new(paths.db_file.clone(), paths.plugins_dir.clone()),
-        covers: Covers::new(data.join("covers")),
-        settings: settings::Store::new(&data),
+        covers: Covers::new(home.join("covers")),
+        settings: settings::Store::new(home),
         local,
         paths,
         config,
@@ -264,12 +277,7 @@ fn setup_with(out: &Path, harbor: &str) -> Setup {
     let mut h = Harness::from(started, rt);
     h.shots_to(out);
     h.app.welcome = None;
-    h.send(Message::Nav(Screen::Discover));
-    Setup {
-        h,
-        site,
-        dirs: [home, repo],
-    }
+    h
 }
 
 fn at(list: &str) -> At {
@@ -429,8 +437,9 @@ fn a_listed_series_opens_on_its_source() {
         dirs: _dirs,
     } = setup(Path::new(""));
     say(&mut h, Msg::Tab(Some("harbor".into())));
-    let entry = shelf(&h, "popular").entries()[7].manga.clone();
+    let entry = shelf(&h, "popular").entries()[7].clone();
     say(&mut h, Msg::Open(Box::new(entry.clone())));
+    let entry = entry.manga;
     let view = &h.app.tab().expect("its page opened").series;
     assert_eq!(view.series.title, entry.title);
     assert_eq!(view.source.as_ref(), Some(&entry.source));
@@ -495,7 +504,7 @@ fn a_list_read_afresh_opens_at_its_top_and_any_other_keeps_its_place() {
     say(&mut h, Msg::List("popular".into()));
     scrolled(&at("popular").rows_id(), 600.);
 
-    let entry = shelf(&h, "popular").entries()[7].manga.clone();
+    let entry = shelf(&h, "popular").entries()[7].clone();
     say(&mut h, Msg::Open(Box::new(entry)));
     h.send(Message::Back);
     assert_eq!((down("popular"), down("latest")), (600., 900.));
@@ -509,6 +518,135 @@ fn a_list_read_afresh_opens_at_its_top_and_any_other_keeps_its_place() {
     scrolled(&at("popular").rows_id(), 600.);
     say(&mut h, Msg::Reload);
     assert_eq!((down("popular"), down("latest")), (0., 900.));
+}
+
+/// Opens the `n`th series of the popular list from there, and puts it in the library.
+fn open_and_add(h: &mut Harness, n: usize) -> i64 {
+    h.send(Message::Nav(Screen::Discover));
+    say(h, Msg::Tab(Some("harbor".into())));
+    let entry = shelf(h, "popular").entries()[n].clone();
+    say(h, Msg::Open(Box::new(entry)));
+    let id = h.app.tab().expect("its page opened").series.series.id;
+    h.send(Message::ToggleLibrary(id));
+    id
+}
+
+/// The kept cover file of the `n`th series, with this ending.
+fn kept(home: &Path, n: usize, ending: &str) -> PathBuf {
+    let name = title(n).to_lowercase().replace(' ', "-");
+    home.join("covers").join(format!("{name}.{ending}"))
+}
+
+/// Puts AniList's answers for some series on disk, so a test needn't ask it: it has covers
+/// `with` some, and never heard of the ones `without`.
+fn anilist_knows(home: &Path, with: &[usize], without: &[usize]) {
+    std::fs::create_dir_all(home.join("covers")).unwrap();
+    for n in with {
+        std::fs::write(kept(home, *n, "png"), art(n + 40)).unwrap();
+    }
+    for n in with.iter().chain(without) {
+        std::fs::write(kept(home, *n, "json"), r#"{"v":3}"#).unwrap();
+    }
+    let trends = json!([hon_core::db::now(), []]).to_string();
+    std::fs::write(home.join("covers/trending.json"), trends).unwrap();
+}
+
+#[test]
+fn a_sources_cover_stays_with_its_series() {
+    let Setup { mut h, site, dirs } = setup(Path::new(""));
+    let home = dirs[0].path();
+    let shown = |h: &Harness, n: usize| h.app.cover(&title(n)).and_then(|c| c.image.clone());
+    let from = |n: usize, ending: &str| Some(Picture::from_path(kept(home, n, ending)));
+
+    // AniList is off. One series has no cover, another one that's no image.
+    for n in [7, 8, 3, 12] {
+        open_and_add(&mut h, n);
+    }
+    let check = |h: &Harness, eighth: &str| {
+        assert_eq!(shown(h, 7), from(7, "source.jpg"));
+        assert_eq!(shown(h, 8), from(8, eighth));
+        assert_eq!((shown(h, 3), shown(h, 12)), (None, None));
+    };
+    check(&h, "source.jpg");
+    drop(h);
+    let fetched = site.covers();
+    let mut h = start(Path::new(""), home, None);
+    h.send(Message::Nav(Screen::Home));
+    check(&h, "source.jpg");
+
+    // AniList's own replaces it, and what AniList doesn't have stays.
+    anilist_knows(home, &[8], &[7, 3, 12]);
+    h.send(Message::Pref(Pref::Covers(true)));
+    check(&h, "png");
+    drop(h);
+    let h = start(Path::new(""), home, None);
+    check(&h, "png");
+    assert_eq!(site.covers(), fetched, "none is fetched again");
+}
+
+#[test]
+fn anilists_cover_comes_before_the_sources() {
+    let Setup {
+        mut h,
+        site: _site,
+        dirs,
+    } = setup(Path::new(""));
+    let home = dirs[0].path();
+    anilist_knows(home, &[8], &[7, 3, 12]);
+    h.send(Message::Pref(Pref::Covers(true)));
+    open_and_add(&mut h, 8);
+    let image = |h: &Harness, n: usize| h.app.cover(&title(n)).and_then(|c| c.image.clone());
+    let anilists = Some(Picture::from_path(kept(home, 8, "png")));
+    assert_eq!(image(&h, 8), anilists);
+    assert!(!kept(home, 8, "source.jpg").exists(), "not even fetched");
+    open_and_add(&mut h, 7);
+    let sources = Some(Picture::from_path(kept(home, 7, "source.jpg")));
+    assert_eq!(image(&h, 7), sources);
+}
+
+/// Title pages, Home and the library with covers from a source, before and after hon starts
+/// again. The last series opened has none.
+#[test]
+#[ignore = "needs HON_SNAPSHOTS"]
+fn covers_from_a_source() {
+    let out = PathBuf::from(std::env::var_os("HON_SNAPSHOTS").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let Setup {
+        mut h,
+        site: _site,
+        dirs,
+    } = setup(&out);
+    let home = dirs[0].path();
+    anilist_knows(home, &[8], &[7, 3, 5, 12]);
+    h.send(Message::Pref(Pref::Covers(true)));
+    let ids = [3, 5, 8, 7].map(|n| open_and_add(&mut h, n));
+    {
+        let db = &h.app.ctx.as_ref().unwrap().db;
+        for id in ids {
+            let first = hon_core::model::ChapterNo::parse("1").unwrap();
+            db.set_read(id, first, true).unwrap();
+        }
+    }
+    let shots = |h: &mut Harness, when: &str| {
+        for (size, suffix) in [(crate::WINDOW, ""), (Size::new(940., 620.), "-narrow")] {
+            h.size = size;
+            for (id, what) in [(ids[3], "source"), (ids[2], "anilist"), (ids[0], "none")] {
+                h.send(Message::OpenEntry { id, read: false });
+                h.shot(&format!("cover-{what}-{when}{suffix}"));
+            }
+            for (screen, name) in [
+                (Screen::Home, "home"),
+                (Screen::Library(crate::Shelf::All), "library"),
+            ] {
+                h.send(Message::Nav(screen));
+                h.shot(&format!("cover-{name}-{when}{suffix}"));
+            }
+        }
+    };
+    shots(&mut h, "before");
+    drop(h);
+    let mut h = start(&out, home, None);
+    shots(&mut h, "after");
 }
 
 /// Has the scrollable `id` drawn next `y` points down.
@@ -578,27 +716,25 @@ fn browsing() {
     h.shot("browse-many-lists-narrow");
 }
 
-/// A series whose source gives no cover, or a broken one, shows AniList's. Asks AniList
-/// itself.
+/// A series whose source gives no cover, or a broken one, shows AniList's; one opened shows
+/// AniList's too, else its source's. Asks AniList itself.
 #[test]
 #[ignore = "needs HON_SNAPSHOTS and the network"]
 fn anilist_fills_in_missing_covers() {
     let out = std::path::PathBuf::from(std::env::var_os("HON_SNAPSHOTS").unwrap());
     std::fs::create_dir_all(&out).unwrap();
     const UNKNOWN: &str = "Zzqx Pier Nobody Wrote";
+    const ONLY_THERE: &str = "Zzqx Quay Nobody Knows";
     // The third has no cover, the thirteenth one that's no image.
     let titled = format!(
-        r#"local titles = {{ s3 = "Berserk", s12 = "Vagabond", s5 = "{UNKNOWN}" }}
+        r#"local titles = {{ s3 = "Berserk", s12 = "Vagabond", s5 = "{UNKNOWN}",
+        s6 = "{ONLY_THERE}", s8 = "Vinland Saga" }}
       item.title = titles[item.id] or item.title
       if item.id == "s5" then item.cover = nil end
       item.url = BASE"#
     );
     let harbor = HARBOR.replace("item.url = BASE", &titled);
-    let Setup {
-        mut h,
-        site,
-        dirs: _dirs,
-    } = setup_with(&out, &harbor);
+    let Setup { mut h, site, dirs } = setup_with(&out, &harbor);
     h.send(Message::Pref(Pref::Covers(true)));
     say(&mut h, Msg::Tab(Some("harbor".into())));
     say(&mut h, Msg::Shown(at("popular"), 0..15));
@@ -609,4 +745,12 @@ fn anilist_fills_in_missing_covers() {
     assert!(art(&h, UNKNOWN).is_none());
     assert!(art(&h, &title(0)).is_none(), "its source gave one");
     h.shot("browse-anilist-covers");
+
+    let sources = |name: &str| dirs[0].path().join("covers").join(name);
+    open_and_add(&mut h, 6);
+    let kept = sources("zzqx-quay-nobody-knows.source.jpg");
+    assert_eq!(art(&h, ONLY_THERE), Some(Picture::from_path(kept)));
+    open_and_add(&mut h, 8);
+    assert!(art(&h, "Vinland Saga").is_some());
+    assert!(!sources("vinland-saga.source.jpg").exists());
 }

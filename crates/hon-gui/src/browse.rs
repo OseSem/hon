@@ -56,7 +56,7 @@ pub enum Msg {
     /// The cover a source has at a URL; `None` when it couldn't be had.
     Cover(String, String, Option<Picture>),
     /// Opens a series on the source it's listed by.
-    Open(Box<MangaRef>),
+    Open(Box<BrowseEntry>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

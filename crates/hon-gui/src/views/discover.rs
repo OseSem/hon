@@ -326,7 +326,7 @@ fn listed_card(app: &App, at: &At, i: usize) -> Option<AnyElement> {
         None,
         None,
         &art,
-        send(Message::Browse(Msg::Open(Box::new(entry.manga.clone())))),
+        send(Message::Browse(Msg::Open(Box::new(entry.clone())))),
     ))
 }
 

@@ -52,7 +52,7 @@ use hon_core::db::{
 };
 use hon_core::download::{delete_chapter, downloaded, existing_download};
 use hon_core::local::{LocalSeries, LocalSource};
-use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
+use hon_core::model::{BrowseEntry, ChapterNo, ChapterRef, MangaRef, SourceId, normalize_title};
 use hon_core::plugins::store::Store;
 use hon_core::search::{
     SearchOutcome, SourceSummary, TitleGroup, known, search_all, search_progress, title_keys,
@@ -1328,21 +1328,30 @@ impl App {
         }
     }
 
-    /// Fetches the covers not asked for yet, for titles with their library series if any.
+    /// Fetches the covers not asked for yet, for titles with their library series if any. With
+    /// AniList off, only those sources gave before.
     fn want_covers(&mut self, titles: Vec<(String, Option<i64>)>) -> Task<Message> {
         let (Ok(ctx), Some(covers)) = (&self.ctx, &self.covers) else {
             return Task::none();
         };
-        if !self.prefs.covers {
-            return Task::none();
-        }
         let mut tasks = Vec::new();
         for (title, series) in titles {
             let key = cover_key(&title);
-            if self.cover_cache.contains_key(&key) {
+            let known = self.cover_cache.get_mut(&key);
+            if !self.prefs.covers {
+                let kept = known.is_none().then(|| covers.kept(&key));
+                if let Some(kept) = kept.filter(|c| c.image.is_some()) {
+                    self.cover_cache.insert(key, Some(kept));
+                }
                 continue;
             }
-            self.cover_cache.insert(key.clone(), None);
+            match known {
+                Some(Some(cover)) if cover.unanswered => cover.unanswered = false,
+                Some(_) => continue,
+                None => {
+                    self.cover_cache.insert(key.clone(), None);
+                }
+            }
             let anilist = series.and_then(|id| linked_anilist(ctx, id));
             let covers = covers.clone();
             let job = self.rt.spawn({
@@ -1616,7 +1625,8 @@ impl App {
 
     /// Opens a series from a source's list, on that source: its other sources known from
     /// before stay to pick from.
-    fn open_listed(&mut self, ctx: &Ctx, manga: MangaRef) -> Task<Message> {
+    fn open_listed(&mut self, ctx: &Ctx, entry: BrowseEntry) -> Task<Message> {
+        let BrowseEntry { manga, cover } = entry;
         let mut keys: Vec<String> = title_keys(&manga).collect();
         // A title with no letters or digits has no key of its own.
         if keys.is_empty() {
@@ -1625,20 +1635,66 @@ impl App {
         let remembered = ctx.db.series(&keys, &manga.title).and_then(|series| {
             ctx.db
                 .set_series_sources(series.id, std::slice::from_ref(&manga))?;
-            Ok(series.id)
+            Ok(series)
         });
-        let id = match remembered {
-            Ok(id) => id,
+        let series = match remembered {
+            Ok(series) => series,
             Err(e) => {
                 self.notes.push(format!("{e:#}"));
                 return Task::none();
             }
         };
-        let task = self.open_by_id(ctx, id, false, None);
-        if let Some(i) = self.tab_of(id) {
+        let cover = match cover {
+            Some(url) => self.want_listed_cover(ctx, &series, &manga.source, url),
+            None => Task::none(),
+        };
+        let task = self.open_by_id(ctx, series.id, false, None);
+        if let Some(i) = self.tab_of(series.id) {
             self.tabs[i].series.open_on(manga.source);
         }
-        task
+        Task::batch([cover, task])
+    }
+
+    /// Fetches the cover of a series opened from a source's list: AniList's, else the one
+    /// the source has at `url`, which is kept.
+    fn want_listed_cover(
+        &mut self,
+        ctx: &Ctx,
+        series: &Series,
+        source: &SourceId,
+        url: String,
+    ) -> Task<Message> {
+        let source = self.sources.iter().find(|s| s.id() == *source).cloned();
+        let (Some(covers), Some(source)) = (self.covers.clone(), source) else {
+            return Task::none();
+        };
+        let title = series.title.clone();
+        let key = cover_key(&title);
+        if self.cover(&title).is_some_and(|c| c.image.is_some()) {
+            return Task::none();
+        }
+        self.cover_cache.insert(key.clone(), None);
+        let look_up = self.prefs.covers;
+        let anilist = linked_anilist(ctx, series.id);
+        let job = self.rt.spawn({
+            let key = key.clone();
+            async move {
+                let mut cover = if look_up {
+                    covers.get(&key, &title, anilist).await
+                } else {
+                    covers.kept(&key)
+                };
+                if cover.image.is_none()
+                    && let Ok(bytes) = source.fetch_cover(&url).await
+                {
+                    covers.keep(&key, bytes, &mut cover).await;
+                }
+                cover
+            }
+        });
+        Task::perform(job, move |cover| {
+            Message::CoverLoaded(key.clone(), Box::new(cover.unwrap_or_default()))
+        })
     }
 
     /// The reader on screen and how it's wrapped: its widgets, and the strip's scroll
@@ -1998,7 +2054,7 @@ impl App {
                 Task::none()
             }
             Message::OpenEntry { id, read } => self.open_by_id(&ctx, id, read, None),
-            Message::Browse(browse::Msg::Open(manga)) => self.open_listed(&ctx, *manga),
+            Message::Browse(browse::Msg::Open(entry)) => self.open_listed(&ctx, *entry),
             Message::Browse(msg) => {
                 let (task, wanted) = self.browse.update(msg, &self.sources, &self.rt);
                 let titles = wanted
@@ -2100,15 +2156,20 @@ impl App {
             }
             Message::CoverLoaded(key, cover) => {
                 let found = cover.image.is_some();
-                let own = matches!(self.cover_cache.get(&key), Some(Some(c)) if c.own);
                 let empty = !found && cover.info == covers::Info::default();
-                if empty {
+                let showing = self.cover_cache.get_mut(&key).and_then(Option::as_mut);
+                match showing.filter(|c| c.image.is_some()) {
+                    Some(c) if !found || (c.own && !cover.own) => {}
+                    Some(c) if cover.unanswered => c.unanswered = true,
                     // A network error looks like this too: ask again next time it's wanted.
-                    self.cover_cache.remove(&key);
-                } else if !own || cover.own {
-                    // Its header is made from the cover now in.
-                    self.banners.remove(&key);
-                    self.cover_cache.insert(key, Some(*cover));
+                    None if empty => {
+                        self.cover_cache.remove(&key);
+                    }
+                    _ => {
+                        // Its header is made from the cover now in.
+                        self.banners.remove(&key);
+                        self.cover_cache.insert(key, Some(*cover));
+                    }
                 }
                 // A series on disk that AniList had no cover for has its own.
                 let local = if found {

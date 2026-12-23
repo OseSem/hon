@@ -27,7 +27,8 @@
 ### hon-gui
 
 - Discover has a tab for each source with lists of its own, such as popular and latest. A
-  list loads more as you scroll, and picking a series opens it on that source.
+  list loads more as you scroll, and picking a series opens it on that source. Its cover in
+  the list is kept, and shows wherever AniList has none for it.
 - Categories for the library: make, rename, reorder and delete your own, and put a series in
   as many as you like, from its page or with a right click in the library. Each shows as a
   tab under All, Reading and Downloaded. Your library stays as it is until you make one.
