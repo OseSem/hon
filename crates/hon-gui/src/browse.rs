@@ -18,7 +18,7 @@ use tokio::runtime::Handle;
 use crate::covers;
 use crate::reader::kept::{self, ChapterDir};
 use crate::task::Task;
-use crate::ui::Picture;
+use crate::ui::{Picture, list};
 
 const COVERS_AT_ONCE: usize = 4;
 /// How many entries a list's covers are fetched for before it's first drawn.
@@ -170,10 +170,16 @@ impl Browse {
     }
 
     /// Forgets what was read of the source with this slug, or of every source: it was loaded
-    /// again, and may answer differently.
+    /// again, and may answer differently. Its lists open at their tops.
     pub fn forget(&mut self, source: Option<&str>) {
         let gone = |slug: &str| source.is_none_or(|s| s == slug);
-        self.shelves.retain(|at, _| !gone(&at.source));
+        self.shelves.retain(|at, _| {
+            let gone = gone(&at.source);
+            if gone {
+                list::start_over(&at.rows_id());
+            }
+            !gone
+        });
         self.covers.retain(|slug, _| !gone(slug));
     }
 
@@ -205,6 +211,7 @@ impl Browse {
             Msg::Reload => {
                 if let Some((_, at)) = self.shown(sources) {
                     self.shelves.remove(&at);
+                    list::start_over(&at.rows_id());
                     if let Some(covers) = self.covers.get_mut(&at.source) {
                         covers.retain(|_, art| !matches!(art, Art::Missing));
                     }

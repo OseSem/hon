@@ -80,6 +80,11 @@ pub fn forget_pages() {
     HANDLES.with_borrow_mut(|h| h.retain(|id, _| !id.starts_with("page:")));
 }
 
+/// Drops the scroll position of `id`, so it starts at its top when it's next drawn.
+pub fn forget(id: &str) {
+    HANDLES.with_borrow_mut(|h| h.remove(id));
+}
+
 /// Whether `id` keeps a place: false before it's first drawn, and for a page forgotten.
 pub fn known(id: &str) -> bool {
     HANDLES.with_borrow(|h| h.contains_key(id))

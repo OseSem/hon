@@ -358,7 +358,7 @@ fn scrolling_leaves_the_shell_cached() {
 }
 
 /// A list says which rows are on screen once each time that changes, and again when it got
-/// longer.
+/// longer or started over.
 #[test]
 fn a_list_says_which_rows_are_on_screen() {
     use gpui::{ParentElement, Styled, div, point};
@@ -423,6 +423,17 @@ fn a_list_says_which_rows_are_on_screen() {
         .unwrap();
     cx.run_until_parked();
     assert_eq!(told.take().len(), 1, "more rows came");
+
+    let again = |cx: &mut HeadlessAppContext| {
+        crate::ui::list::start_over("told-test");
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        told.take()
+    };
+    for what in ["started over, at its top", "the same rows, read again"] {
+        let rows = again(&mut cx);
+        assert_eq!((rows.len(), &rows[0]), (1, &(0..10)), "{what}");
+    }
 }
 
 /// Wheeling through 200 covers keeps the decoded ones off screen within the budget, as it

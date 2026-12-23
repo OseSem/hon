@@ -2000,13 +2000,6 @@ impl App {
             Message::OpenEntry { id, read } => self.open_by_id(&ctx, id, read, None),
             Message::Browse(browse::Msg::Open(manga)) => self.open_listed(&ctx, *manga),
             Message::Browse(msg) => {
-                let top = match &msg {
-                    browse::Msg::Reload => self.browse.shown(&self.sources).map(|(_, at)| {
-                        let start = task::widget::AbsoluteOffset { x: 0., y: 0. };
-                        task::widget::scroll_to(at.rows_id(), start)
-                    }),
-                    _ => None,
-                };
                 let (task, wanted) = self.browse.update(msg, &self.sources, &self.rt);
                 let titles = wanted
                     .into_iter()
@@ -2018,8 +2011,7 @@ impl App {
                     })
                     .collect();
                 let covers = self.want_covers(titles);
-                let task = task.map(Message::Browse);
-                Task::batch(top.into_iter().chain([task, covers]))
+                Task::batch([task.map(Message::Browse), covers])
             }
             Message::OpenPath(path, page) => self.open_path(&ctx, &path, page),
             Message::Launched(launch) => {

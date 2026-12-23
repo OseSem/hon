@@ -41,6 +41,13 @@ thread_local! {
         Default::default();
 }
 
+/// Has the list `id` start over when it's next drawn: at its top, and saying which rows are on
+/// screen even if they're the same ones. For a list whose rows are read again.
+pub fn start_over(id: &str) {
+    super::scroll::forget(id);
+    TOLD.with_borrow_mut(|t| t.remove(id));
+}
+
 type Row = Box<dyn Fn(usize, &mut Window, &mut App) -> AnyElement>;
 
 #[derive(IntoElement)]

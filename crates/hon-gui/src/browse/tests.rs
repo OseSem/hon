@@ -477,6 +477,40 @@ fn a_setting_changed_reads_the_source_afresh() {
     assert_eq!(site.lists(), ["/main/popular/1"]);
 }
 
+#[test]
+fn a_list_read_afresh_opens_at_its_top_and_any_other_keeps_its_place() {
+    let Setup {
+        mut h,
+        site: _site,
+        dirs: _dirs,
+    } = setup(Path::new(""));
+    let down = |list: &str| crate::ui::scroll::offset(&at(list).rows_id()).1;
+    let set = |value: &str| {
+        let value = Some(value.to_string());
+        Message::Sources(sources::Msg::Set("harbor".into(), "server".into(), value))
+    };
+    say(&mut h, Msg::Tab(Some("harbor".into())));
+    say(&mut h, Msg::List("latest".into()));
+    scrolled(&at("latest").rows_id(), 900.);
+    say(&mut h, Msg::List("popular".into()));
+    scrolled(&at("popular").rows_id(), 600.);
+
+    let entry = shelf(&h, "popular").entries()[7].manga.clone();
+    say(&mut h, Msg::Open(Box::new(entry)));
+    h.send(Message::Back);
+    assert_eq!((down("popular"), down("latest")), (600., 900.));
+
+    h.send(Message::Nav(Screen::Sources));
+    h.send(set("north"));
+    h.send(Message::Nav(Screen::Discover));
+    assert_eq!((down("popular"), down("latest")), (0., 0.));
+
+    scrolled(&at("latest").rows_id(), 900.);
+    scrolled(&at("popular").rows_id(), 600.);
+    say(&mut h, Msg::Reload);
+    assert_eq!((down("popular"), down("latest")), (0., 900.));
+}
+
 /// Has the scrollable `id` drawn next `y` points down.
 fn scrolled(id: &str, y: f32) {
     let top = gpui::point(gpui::px(0.), gpui::px(-y));
