@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use super::{CARD_W, CONTENT_MAX, COVER_RATIO, GLASS_BLEND, HERO_H, SIDEBAR_W, SYNOPSIS};
+use crate::categories::Msg;
 use crate::covers::Cover;
 use crate::theme::{self, Color, alpha, colors, icon};
 use crate::ui::{self, Handler, ValueHandler};
@@ -439,6 +440,35 @@ pub fn library_button(app: &App, id: i64) -> AnyElement {
     } else {
         button.into_any_element()
     }
+}
+
+/// Shows the categories a library series is in, and asks for others. Nothing for a series
+/// that isn't in the library: only its series have categories.
+pub fn categories_button(app: &App, id: i64) -> Option<AnyElement> {
+    if !app.in_library(id) {
+        return None;
+    }
+    let names = app.categories.names_of(id);
+    let (label, hint) = match names.as_slice() {
+        [] => ("Categories".to_string(), "Choose its categories".into()),
+        [one] => (one.to_string(), format!("In {one}")),
+        [first, rest @ ..] => (
+            format!("{first} +{}", rest.len()),
+            format!("In {}", names.join(", ")),
+        ),
+    };
+    let button = ui::button(
+        ("categories", id as u64),
+        theme::secondary,
+        Some(send(Message::Categories(Msg::File(id)))),
+    )
+    .max_w(px(240.))
+    .px(px(22.))
+    .py(px(12.))
+    .gap(px(9.))
+    .child(ui::icon(icon::TAG, 16.))
+    .child(ui::text(label, 15., theme::BOLD).min_w_0().truncate());
+    Some(ui::tip(button, hint).into_any_element())
 }
 
 /// A header over the series' artwork (its banner, else its cover blurred, else its

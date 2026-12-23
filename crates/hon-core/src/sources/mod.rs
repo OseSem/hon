@@ -13,6 +13,10 @@ pub const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Ap
 #[async_trait::async_trait]
 pub trait Source: Send + Sync {
     fn id(&self) -> SourceId;
+    /// The language of its chapters, when it's known.
+    fn language(&self) -> Option<&str> {
+        None
+    }
     async fn search(&self, query: &str) -> anyhow::Result<Vec<MangaRef>>;
     /// Hosted English chapters only, sorted ascending, one entry per ChapterNo.
     async fn chapters(&self, manga: &MangaRef) -> anyhow::Result<Vec<ChapterRef>>;

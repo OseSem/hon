@@ -123,6 +123,17 @@ As in Mihon, the library holds what you add with "Add to library" on a series' p
 the same button takes it out again. Reading a series doesn't add it. Everything you've
 read is in History, by the day you last read it.
 
+Sort the library into categories of your own with New category (Edit once you have some) at
+the top of the Library screen. There you also rename them, drag them into order and delete
+them. Each one is a tab under All, Reading and Downloaded, and All always has every series.
+A series can be in several, or in none. Choose them with the button beside "In library" on
+its page, or right-click it in the library.
+
+"Add to library" asks for a series' categories once you have any. "New series go to", under
+Edit, can answer for you: always one category, or none. Series that join from AniList don't
+ask. Deleting a category keeps its series in the library, with your progress. A series you
+take out of the library gets its categories back when you add it again.
+
 ### Downloads
 
 The button at the end of each chapter downloads it, and the Download menu on a series' page

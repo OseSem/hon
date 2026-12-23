@@ -7,6 +7,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{ChapterNo, ChapterRef, MangaRef, SourceId};
 
+mod categories;
+pub use categories::{Category, NewSeries};
+
 const MIGRATIONS: &[&str] = &[
     "
     CREATE TABLE series (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, title TEXT NOT NULL);
@@ -245,6 +248,7 @@ impl Db {
         conn.execute_batch(SOURCE_TABLES)?;
         conn.execute_batch(LIBRARY_TABLE)?;
         conn.execute_batch(CHAPTER_TABLE)?;
+        conn.execute_batch(categories::CATEGORY_TABLES)?;
         Ok(Db {
             conn,
             unread: RefCell::default(),
@@ -363,7 +367,8 @@ impl Db {
         Ok(())
     }
 
-    /// Takes `series` out of the library. Its reading progress stays.
+    /// Takes `series` out of the library. Its reading progress stays, and its categories
+    /// wait for it to come back.
     pub fn remove_from_library(&self, series: i64) -> anyhow::Result<()> {
         self.conn
             .execute("DELETE FROM library WHERE series_id = ?1", [series])?;

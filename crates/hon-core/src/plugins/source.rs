@@ -462,6 +462,10 @@ impl Source for PluginSource {
         self.id.clone()
     }
 
+    fn language(&self) -> Option<&str> {
+        Some(&self.manifest.lang)
+    }
+
     async fn search(&self, query: &str) -> anyhow::Result<Vec<MangaRef>> {
         self.call("search", Arg::Query(query.to_string()), |list| {
             let r = self.reader("search");
