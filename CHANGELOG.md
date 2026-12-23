@@ -18,6 +18,11 @@
 - In terminals with the Kitty graphics protocol (Kitty, Ghostty), hon has the terminal drop
   each page once you leave it. The terminal used to keep them all, about 7 MB a page.
 
+### hon-gui
+
+- Icons sit in the middle of their buttons. They were drawn too far left, most visibly the
+  arrow on Back and the play buttons.
+
 ## 0.2.2
 
 ### hon-gui
