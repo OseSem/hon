@@ -20,6 +20,11 @@
 
 ### hon-gui
 
+- Categories for the library: make, rename, reorder and delete your own, and put a series in
+  as many as you like, from its page or with a right click in the library. Each shows as a
+  tab under All, Reading and Downloaded. Your library stays as it is until you make one.
+- "Add to library" asks for a series' categories once you have any, or puts it where "New
+  series go to" says.
 - Icons sit in the middle of their buttons. They were drawn too far left, most visibly the
   arrow on Back and the play buttons.
 
