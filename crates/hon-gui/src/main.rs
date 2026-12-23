@@ -6,6 +6,7 @@
 // the warnings.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod categories;
 mod chrome;
 mod covers;
 mod downloads;
@@ -411,6 +412,8 @@ pub enum Shelf {
     Reading,
     /// Series in the library folders and the downloads.
     Local,
+    /// Library series in the user's category with this id.
+    Category(i64),
 }
 
 /// A series a library screen shows: one with progress, or one on disk not opened yet.
@@ -482,8 +485,10 @@ pub enum Message {
     WindowMode(window::Mode),
     /// Goes through the welcome again, from Settings.
     RunWelcome,
-    /// Adds the series to the library, or takes it out when it's in.
+    /// Adds the series to the library, or takes it out when it's in. Adding asks for its
+    /// categories first, unless there are none or the setting says where new series go.
     ToggleLibrary(i64),
+    Categories(categories::Msg),
     /// The library's search, as it's typed.
     LibrarySearch(String),
     UnreadOnly(bool),
@@ -667,6 +672,7 @@ pub struct App {
     library: Vec<LibraryEntry>,
     /// The series added to the library, most recently first.
     saved: Vec<Series>,
+    pub categories: categories::State,
     library_search: String,
     query: String,
     searching: bool,
@@ -1109,6 +1115,7 @@ impl App {
             unread_only: false,
             library: Vec::new(),
             saved: Vec::new(),
+            categories: categories::State::default(),
             library_search: String::new(),
             query: String::new(),
             searching: false,
@@ -1200,7 +1207,7 @@ impl App {
     }
 
     fn refresh_library(&mut self) -> Task<Message> {
-        let Ok(ctx) = &self.ctx else {
+        let Ok(ctx) = self.ctx.clone() else {
             return Task::none();
         };
         match ctx.db.library() {
@@ -1215,6 +1222,7 @@ impl App {
             Ok(unread) => self.unread = unread,
             Err(e) => self.notes.push(format!("{e:#}")),
         }
+        self.refresh_categories(&ctx);
         for item in &mut self.shelf_local {
             if item.id.is_none() {
                 item.id = ctx.db.find_series(&item.series.keys()).ok().flatten();
@@ -1456,16 +1464,35 @@ impl App {
         &self.library_search
     }
 
+    /// Whether the library's search lets a title through.
+    fn searched(&self) -> impl Fn(&str) -> bool {
+        let query = self.library_search.trim().to_lowercase();
+        move |title| query.is_empty() || title.to_lowercase().contains(&query)
+    }
+
+    /// How many series each category's shelf shows, in the categories' order.
+    pub fn category_counts(&self) -> Vec<usize> {
+        let wanted = self.searched();
+        let mut counts: HashMap<i64, usize> = HashMap::new();
+        for s in self.saved.iter().filter(|s| wanted(&s.title)) {
+            for &id in self.categories.of.get(&s.id).into_iter().flatten() {
+                *counts.entry(id).or_default() += 1;
+            }
+        }
+        let all = self.categories.all.iter();
+        all.map(|c| counts.get(&c.id).copied().unwrap_or(0))
+            .collect()
+    }
+
     /// The series a shelf shows, in the chosen order and narrowed by the library's search.
-    /// All and Reading hold what was added to the library; Downloaded, the library folders
-    /// and downloads.
+    /// All, Reading and the categories hold what was added to the library; Downloaded, the
+    /// library folders and downloads.
     pub fn shelf(&self, shelf: Shelf) -> Vec<Item<'_>> {
         let entry = |id: Option<i64>| {
             let id = id?;
             self.library.iter().find(|e| e.series.id == id)
         };
-        let query = self.library_search.trim().to_lowercase();
-        let wanted = |title: &str| query.is_empty() || title.to_lowercase().contains(&query);
+        let wanted = self.searched();
         if shelf == Shelf::Local {
             return self
                 .shelf_local
@@ -1478,6 +1505,13 @@ impl App {
             .saved
             .iter()
             .filter(|s| wanted(&s.title))
+            .filter(|s| match shelf {
+                Shelf::Category(id) => {
+                    let of = self.categories.of.get(&s.id);
+                    of.is_some_and(|of| of.contains(&id))
+                }
+                _ => true,
+            })
             .map(|s| entry(Some(s.id)).map_or(Item::Saved(s), Item::Entry))
             .filter(|item| match (shelf, item) {
                 (Shelf::Reading, Item::Entry(e)) => {
@@ -1584,6 +1618,7 @@ impl App {
         };
         if message.navigates() {
             self.ahead.clear();
+            self.categories.popup = None;
         }
         match message {
             Message::Nav(screen) => {
@@ -1765,16 +1800,19 @@ impl App {
             }
             Message::ToggleLibrary(id) => {
                 let changed = if self.in_library(id) {
-                    ctx.db.remove_from_library(id)
+                    ctx.db.remove_from_library(id).map(|()| true)
                 } else {
-                    ctx.db.add_to_library(id)
+                    ctx.db.add_as_new(id)
                 };
-                if let Err(e) = changed {
-                    self.notes.push(format!("{e:#}"));
+                match changed {
+                    Ok(true) => {}
+                    Ok(false) => return self.ask_categories(&ctx, id),
+                    Err(e) => self.notes.push(format!("{e:#}")),
                 }
                 let library = self.refresh_library();
                 Task::batch([library, self.send_to_list(&ctx, id)])
             }
+            Message::Categories(msg) => self.change_categories(&ctx, msg),
             Message::LibrarySearch(query) => {
                 self.library_search = query;
                 Task::none()
@@ -3489,7 +3527,11 @@ impl App {
         if self.welcome.is_some() {
             return self.update(Message::Welcome(welcome::Msg::Back));
         }
-        if let Some(task) = self.picking_key(&Key::Named(Named::Escape)) {
+        let escape = Key::Named(Named::Escape);
+        if let Some(task) = self.category_key(&escape) {
+            return task;
+        }
+        if let Some(task) = self.picking_key(&escape) {
             return task;
         }
         self.back()
@@ -3497,7 +3539,7 @@ impl App {
 
     /// Goes again where Back last left, while nothing else was gone to since.
     fn forward(&mut self, ctx: &Ctx) -> Task<Message> {
-        if self.welcome.is_some() || self.help {
+        if self.welcome.is_some() || self.help || self.categories.popup.is_some() {
             return Task::none();
         }
         let Some(next) = self.ahead.pop() else {
@@ -3577,6 +3619,9 @@ impl App {
                 Key::Named(Named::Escape) => self.update(Message::Welcome(welcome::Msg::Back)),
                 _ => Task::none(),
             };
+        }
+        if let Some(task) = self.category_key(&key) {
+            return task;
         }
         if let Some(task) = self.picking_key(&key) {
             return task;
@@ -3775,6 +3820,10 @@ impl App {
             .and_then(|t| Some((t.series.linking.as_ref()?, &t.series)))
         {
             Some((picking, view)) => views::link_popup(screen, picking, view),
+            None => screen,
+        };
+        let screen = match &self.categories.popup {
+            Some(popup) => views::category_popup(self, screen, popup),
             None => screen,
         };
         let screen = if self.help { help(screen) } else { screen };
