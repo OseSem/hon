@@ -580,6 +580,25 @@ pub fn tooltip() -> Look {
 mod tests {
     use super::*;
 
+    /// Lucide's own file says every icon starts at 0, which draws them too far left. hon's
+    /// copy has the real numbers in `hmtx`; a newer file needs the same.
+    #[test]
+    fn the_icon_font_says_where_its_icons_start() {
+        let font = include_bytes!("../../assets/icons/lucide.ttf");
+        let face = ttf_parser::Face::parse(font, 0).unwrap();
+        for id in (0..face.number_of_glyphs()).map(ttf_parser::GlyphId) {
+            let Some(bounds) = face.glyph_bounding_box(id) else {
+                continue;
+            };
+            let bearing = face.glyph_hor_side_bearing(id).unwrap();
+            assert!(
+                (bearing - bounds.x_min).abs() <= 1,
+                "{id:?} starts at {}, but the font says {bearing}",
+                bounds.x_min
+            );
+        }
+    }
+
     fn lum(c: Color) -> f32 {
         0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
     }

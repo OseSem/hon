@@ -25,6 +25,8 @@
   tab under All, Reading and Downloaded. Your library stays as it is until you make one.
 - "Add to library" asks for a series' categories once you have any, or puts it where "New
   series go to" says.
+- Icons sit in the middle of their buttons. They were drawn too far left, most visibly the
+  arrow on Back and the play buttons.
 
 ## 0.2.2
 
