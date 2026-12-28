@@ -142,7 +142,7 @@ def main(old, new):
     aside = app / "hon-gui.old.exe"
     if os.environ.get("EXPERIMENT_READ"):
         wait("it takes the old one's place", lambda: exe.exists() and exe.read_bytes() == new.read_bytes(), 15)
-    wait("it takes the old one's place", lambda: aside.exists() and exe.exists())
+    wait("it takes the old one's place", lambda: aside.exists() and exe.exists(), 15)
     assert exe.read_bytes() == new.read_bytes()
     assert hon.poll() is None, "the old version runs until the restart"
     wait("a click ends the old version", lambda: hon.poll() is not None, 60, lambda: click(hwnd))

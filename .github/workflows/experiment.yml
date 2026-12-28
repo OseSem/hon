@@ -7,6 +7,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 25
     env:
       HON_LATEST_RELEASE_URL: http://127.0.0.1:8977/latest
     steps:
@@ -34,10 +35,11 @@ jobs:
   try:
     needs: build
     runs-on: windows-latest
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        runner: [1, 2, 3]
+        runner: [1, 2, 3, 4]
         read: ["", "1"]
         once: ["", "1"]
     name: try read=${{ matrix.read }} once=${{ matrix.once }} ${{ matrix.runner }}

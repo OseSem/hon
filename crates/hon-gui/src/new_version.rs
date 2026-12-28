@@ -486,13 +486,71 @@ fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
         let renamed = fs::rename(from, to);
         let in_use =
             matches!(&renamed, Err(e) if matches!(e.raw_os_error(), Some(DENIED | IN_USE)));
+        #[cfg(windows)]
+        if in_use {
+            eprintln!(
+                "experiment: {tries} left, {} {renamed:?}\n{}",
+                from.display(),
+                users(from)
+            );
+        }
         if !cfg!(windows) || !in_use || tries == 0 {
             return renamed;
         }
-        eprintln!("experiment: {tries} left, {} {renamed:?}", from.display());
         tries -= 1;
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Experiment: the processes that have a file open.
+#[cfg(windows)]
+fn users(path: &Path) -> String {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQueryInformationFile(
+            file: *mut std::ffi::c_void,
+            status: *mut [usize; 2],
+            info: *mut usize,
+            length: u32,
+            class: u32,
+        ) -> i32;
+    }
+    let file = match fs::OpenOptions::new()
+        .access_mode(0x80)
+        .share_mode(7)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) => return format!("experiment: can't ask: {e}"),
+    };
+    let (mut status, mut ids) = ([0usize; 2], [0usize; 512]);
+    // 47 is FileProcessIdsUsingFileInformation: a count, then the ids.
+    let code = unsafe {
+        NtQueryInformationFile(
+            file.as_raw_handle().cast(),
+            &mut status,
+            ids.as_mut_ptr(),
+            size_of_val(&ids) as u32,
+            47,
+        )
+    };
+    let count = (ids[0] as u32 as usize).min(511);
+    let mut said = format!(
+        "experiment: status {code:#x}, {count} users, hon is {}",
+        std::process::id()
+    );
+    for id in &ids[1..=count] {
+        let list = std::process::Command::new("tasklist")
+            .args(["/svc", "/NH", "/FI", &format!("PID eq {id}")])
+            .output();
+        let list = list
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        said += &format!("\nexperiment: user {id}: {list}");
+    }
+    said
 }
 
 /// Where Windows keeps the version an update replaced, until hon starts again.
