@@ -479,78 +479,19 @@ fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     const DENIED: i32 = 5;
     const IN_USE: i32 = 32;
     let mut tries = 30;
-    if std::env::var_os("HON_EXPERIMENT_ONCE").is_some() {
-        tries = 0;
-    }
     loop {
-        let renamed = fs::rename(from, to);
-        let in_use =
-            matches!(&renamed, Err(e) if matches!(e.raw_os_error(), Some(DENIED | IN_USE)));
-        #[cfg(windows)]
-        if in_use {
-            eprintln!(
-                "experiment: {tries} left, {} {renamed:?}\n{}",
-                from.display(),
-                users(from)
-            );
+        match fs::rename(from, to) {
+            Err(e)
+                if cfg!(windows)
+                    && tries > 0
+                    && matches!(e.raw_os_error(), Some(DENIED | IN_USE)) =>
+            {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            renamed => return renamed,
         }
-        if !cfg!(windows) || !in_use || tries == 0 {
-            return renamed;
-        }
-        tries -= 1;
-        std::thread::sleep(Duration::from_millis(100));
     }
-}
-
-/// Experiment: the processes that have a file open.
-#[cfg(windows)]
-fn users(path: &Path) -> String {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    #[link(name = "ntdll", kind = "raw-dylib")]
-    unsafe extern "system" {
-        fn NtQueryInformationFile(
-            file: *mut std::ffi::c_void,
-            status: *mut [usize; 2],
-            info: *mut usize,
-            length: u32,
-            class: u32,
-        ) -> i32;
-    }
-    let file = match fs::OpenOptions::new()
-        .access_mode(0x80)
-        .share_mode(7)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) => return format!("experiment: can't ask: {e}"),
-    };
-    let (mut status, mut ids) = ([0usize; 2], [0usize; 512]);
-    // 47 is FileProcessIdsUsingFileInformation: a count, then the ids.
-    let code = unsafe {
-        NtQueryInformationFile(
-            file.as_raw_handle().cast(),
-            &mut status,
-            ids.as_mut_ptr(),
-            size_of_val(&ids) as u32,
-            47,
-        )
-    };
-    let count = (ids[0] as u32 as usize).min(511);
-    let mut said = format!(
-        "experiment: status {code:#x}, {count} users, hon is {}",
-        std::process::id()
-    );
-    for id in &ids[1..=count] {
-        let list = std::process::Command::new("tasklist")
-            .args(["/svc", "/NH", "/FI", &format!("PID eq {id}")])
-            .output();
-        let list = list
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        said += &format!("\nexperiment: user {id}: {list}");
-    }
-    said
 }
 
 /// Where Windows keeps the version an update replaced, until hon starts again.
@@ -785,5 +726,36 @@ mod tests {
         assert!(replaced(&target).exists());
         running.kill().unwrap();
         running.wait().unwrap();
+    }
+
+    /// Rust opens files so they can still be moved; a virus scanner or a backup may not.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_in_use_for_a_moment_is_still_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+        let hold = |path: &Path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(SHARE_READ)
+                .open(path)
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("hon-gui.exe");
+        let new = dir.path().join("new.exe");
+        for held in [&target, &new] {
+            fs::write(&target, "old").unwrap();
+            fs::write(&new, "new").unwrap();
+            let file = hold(held);
+            assert!(fs::rename(held, dir.path().join("moved")).is_err());
+            let holding = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(file);
+            });
+            swap(&new, &target, dir.path()).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            holding.join().unwrap();
+        }
     }
 }

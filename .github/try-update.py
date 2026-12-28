@@ -24,6 +24,8 @@ PORT = 8977
 ARCHIVE = "hon-gui-x86_64-pc-windows-msvc.zip"
 # The middle of the sidebar's update button, from the window's bottom left corner.
 BUTTON = (95, 69)
+# hon's warnings, to show when something fails.
+LOG = Path(tempfile.mkdtemp()) / "hon.log"
 
 user32 = ctypes.WinDLL("user32")
 kernel32 = ctypes.WinDLL("kernel32")
@@ -83,12 +85,8 @@ def wait(what, ready, seconds=60, meanwhile=lambda: None):
             return got
         meanwhile()
         time.sleep(0.5)
-    log.seek(0)
-    sys.exit(f"failed: {what}, not within {seconds} seconds. hon said:\n{log.read()}")
-
-
-# What hon warns about, to show when something fails.
-log = tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace")
+    said = LOG.read_text(encoding="utf-8", errors="replace")
+    sys.exit(f"failed: {what}, not within {seconds} seconds. hon said:\n{said}")
 
 
 def main(old, new):
@@ -135,14 +133,14 @@ def main(old, new):
 
     was = version()
     assert was.startswith("hon-gui ") and was != "hon-gui 99.0.0", was
-    hon = subprocess.Popen([exe], env={**os.environ, "HON_HOME": str(home)}, stderr=log)
+    with LOG.open("w") as log:
+        env = {**os.environ, "HON_HOME": str(home)}
+        hon = subprocess.Popen([exe], env=env, stderr=log)
     hwnd, _ = wait(f"{was} opens a window", lambda: window(exe))
     wait("it looks for a new version", lambda: asked)
     wait("a click downloads it", lambda: len(asked) > 1, meanwhile=lambda: click(hwnd))
     aside = app / "hon-gui.old.exe"
-    if os.environ.get("EXPERIMENT_READ"):
-        wait("it takes the old one's place", lambda: exe.exists() and exe.read_bytes() == new.read_bytes(), 15)
-    wait("it takes the old one's place", lambda: aside.exists() and exe.exists(), 15)
+    wait("it takes the old one's place", lambda: aside.exists() and exe.exists())
     assert exe.read_bytes() == new.read_bytes()
     assert hon.poll() is None, "the old version runs until the restart"
     wait("a click ends the old version", lambda: hon.poll() is not None, 60, lambda: click(hwnd))
@@ -153,8 +151,6 @@ def main(old, new):
     assert program(pid) == exe
     print(f"ok: {was} updated itself to {version()}")
     subprocess.run(["taskkill", "/F", "/PID", str(pid)], check=True)
-    log.seek(0)
-    print(log.read())  # experiment
 
 
 main(Path(sys.argv[1]), Path(sys.argv[2]))
