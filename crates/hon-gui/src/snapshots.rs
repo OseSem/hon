@@ -170,6 +170,7 @@ impl Harness {
             tracking: None,
         });
         let started = crate::Started {
+            in_use: crate::InUse::mark_or_warn(&paths),
             latest: Rc::new(RefCell::new(ctx.clone())),
             ctx,
             sources: Vec::new(),
@@ -1725,6 +1726,36 @@ fn settings_short() {
     h.shot("settings-short-reading");
 }
 
+/// Settings → Backup: as it opens, with the backup at `HON_BACKUP` chosen, and once it's
+/// restored into the copy.
+#[test]
+#[ignore = "needs HON_HOME, HON_SNAPSHOTS and HON_BACKUP"]
+fn backup() {
+    use crate::backup::Msg;
+    let (Some(out), Some(file)) = (out_dir(), std::env::var_os("HON_BACKUP")) else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to, and HON_BACKUP to a backup");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    h.app.welcome = None;
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::SettingsPane(crate::views::Pane::Backup));
+    h.shot("backup");
+    h.send(Message::Backup(Msg::Chosen(Some(file.into()))));
+    h.shot("backup-chosen");
+    h.send(Message::Backup(Msg::Settings(true)));
+    h.shot("backup-settings");
+    let full = std::mem::replace(&mut h.size, Size::new(940.0, 620.0));
+    h.shot("backup-short");
+    h.size = full;
+    h.send(Message::Backup(Msg::Replace(true)));
+    h.shot("backup-replace");
+    h.send(Message::Backup(Msg::Repo(0, true)));
+    h.send(Message::Backup(Msg::Restore));
+    h.shot("backup-restored");
+    h.send(Message::Nav(Screen::Library(Shelf::All)));
+    h.shot("backup-library");
+}
+
 /// Settings → Tracking logged out, pasting a token, then logged in with a made-up login (in
 /// the copy's `anilist.json`); and a series page asking which AniList entry it is.
 /// AniList refuses the made-up login, so nothing changes there.
@@ -2035,4 +2066,47 @@ fn downloads() {
     h.shot("series-downloaded-narrow");
     h.send(Message::Nav(Screen::Updates));
     h.shot("updates-narrow");
+}
+
+/// A newer hon in the sidebar and under Settings → About, at each step of installing it.
+/// Build with `--features self-update`, or About leaves it out.
+#[test]
+#[ignore = "needs HON_HOME and HON_SNAPSHOTS"]
+fn new_version() {
+    use crate::new_version::{Release, State};
+
+    let Some(out) = out_dir() else {
+        panic!("set HON_SNAPSHOTS to the folder the PNGs go to");
+    };
+    let mut h = Harness::boot(&out, Launch::default());
+    for _ in 0..h.app.tabs().len() {
+        h.send(Message::CloseTab(0));
+    }
+    let release = |here| Release::fake("9.9.9", here);
+    h.send(Message::Nav(Screen::Settings));
+    h.send(Message::SettingsPane(crate::views::Pane::About));
+    for (name, state) in [
+        ("unknown", State::Unknown),
+        ("newest", State::Newest),
+        ("available", State::Available(release(true))),
+        ("elsewhere", State::Available(release(false))),
+        ("installing", State::Installing(release(true), 42)),
+        (
+            "installed",
+            State::Installed(release(true), PathBuf::from("/nowhere")),
+        ),
+    ] {
+        h.app.new_version = state;
+        h.shot(&format!("new-version-{name}"));
+    }
+    h.size = Size::new(940.0, 620.0);
+    h.app.new_version = State::Available(release(false));
+    h.shot("new-version-narrow");
+    h.app.new_version = State::Installed(release(true), PathBuf::from("/nowhere"));
+    let restart = crate::new_version::Msg::Restart;
+    let long = "Restarting now would lose downloads: 12 chapters are still on the way. Wait for \
+                them, or stop them under Downloads.";
+    let update = &mut h.app.new_version;
+    let _ = update.update(restart, Some(long.into()), &mut h.app.notes);
+    h.shot("new-version-long-note");
 }

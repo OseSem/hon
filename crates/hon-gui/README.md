@@ -9,7 +9,8 @@
   <a href="#reading">Reading</a> ·
   <a href="#opening-files-from-other-apps">Opening files</a> ·
   <a href="#looks">Looks</a> ·
-  <a href="#anilist">AniList</a>
+  <a href="#anilist">AniList</a> ·
+  <a href="#backup">Backup</a>
 </p>
 
 ![hon-gui's home screen, continuing Pepper&Carrot chapter 4](../../docs/images/desktop-home.jpg)
@@ -59,6 +60,21 @@ The archive holds `hon-gui` and `hon-gui.desktop`. It needs glibc 2.35 or newer 
 22.04, Debian 12, Fedora 36 and later). Put `hon-gui` on your `PATH`, for example in
 `~/.local/bin`, and see [Opening files from other apps](#opening-files-from-other-apps) for
 the desktop file.
+
+### New versions
+
+hon-gui from the releases page or the Homebrew cask updates itself. When there's a new
+version, a button for it shows at the bottom of the sidebar and under Settings → About.
+Click it to install the update, then restart when it suits you. A switch there turns off the
+look for a new version when hon starts.
+
+hon checks the download against the checksum GitHub lists, and starts the new version once to
+see that it runs, before it replaces the old one. When hon can't write to the folder it's in,
+the button opens the releases page instead. Versions up to 0.2.2 can't do this yet, so get the
+next one by hand or with `brew upgrade --cask hon-gui`.
+
+A hon-gui you built yourself doesn't look for new versions. Packagers get that too, unless they
+build with the `self-update` feature.
 
 ### From source
 
@@ -225,6 +241,17 @@ Banners, scores, genres and synopses come from AniList too, whether you're logge
 and so do covers unless a series folder has its own `cover.jpg`. A series opened from a
 source's list shows that source's cover where AniList has none. A switch in Settings turns
 every AniList lookup off, and covers then come from the source or the first page.
+
+## Backup
+
+Settings → Backup saves your library, categories, progress, bookmarks and settings to a zip,
+and restores one from this computer or another. Pick Merge to add the backup to what's here,
+or Replace to swap it in. A backup's source repos and viewer command stay off until you turn
+them on. [Backup in hon for the terminal](../hon#backup) uses the same files and lists what
+goes in them.
+
+hon-gui backs up what you have before it restores. It waits for downloads and for the look
+for new chapters to finish, and every other hon has to be closed.
 
 ## Rendering screens without a window
 

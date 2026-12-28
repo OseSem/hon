@@ -7,7 +7,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{ChapterNo, ChapterRef, MangaRef, SourceId};
 
+mod backup;
 mod categories;
+
+pub use backup::{Mode, Restore, Settings};
+pub(crate) use categories::tidy;
 pub use categories::{Category, NewSeries};
 
 const MIGRATIONS: &[&str] = &[
@@ -68,6 +72,12 @@ const TRACK_TABLES: &str = "
       series_id INTEGER NOT NULL REFERENCES series(id), tracker TEXT NOT NULL,
       account TEXT NOT NULL, progress INTEGER NOT NULL, queued_at INTEGER NOT NULL,
       PRIMARY KEY (series_id, tracker, account));
+";
+
+/// Series a restore changed: nothing about them is sent to a tracker until a chapter of
+/// theirs is read here. Not a migration, for the same reason as `PLUGIN_TABLES`.
+const HOLD_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS track_hold (series_id INTEGER PRIMARY KEY REFERENCES series(id));
 ";
 
 /// Where each series was found: its entry on each source, so opening it again fetches
@@ -245,6 +255,7 @@ impl Db {
         conn.execute_batch(PLUGIN_TABLES)?;
         conn.execute_batch(PLUGIN_SETTING_TABLE)?;
         conn.execute_batch(TRACK_TABLES)?;
+        conn.execute_batch(HOLD_TABLE)?;
         conn.execute_batch(SOURCE_TABLES)?;
         conn.execute_batch(LIBRARY_TABLE)?;
         conn.execute_batch(CHAPTER_TABLE)?;
@@ -625,7 +636,27 @@ impl Db {
         Ok(())
     }
 
+    /// Marks a chapter read or unread, as the user did. Reading one lets a restored series'
+    /// progress go to the tracker again.
     pub fn set_read(&self, series: i64, ch: ChapterNo, read: bool) -> anyhow::Result<()> {
+        self.mark(series, ch, read)?;
+        if read {
+            self.conn
+                .execute("DELETE FROM track_hold WHERE series_id = ?1", [series])?;
+        }
+        Ok(())
+    }
+
+    /// Whether a restore changed `series` and no chapter of it was read here since.
+    pub fn tracking_held(&self, series: i64) -> anyhow::Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM track_hold WHERE series_id = ?1)",
+            [series],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn mark(&self, series: i64, ch: ChapterNo, read: bool) -> anyhow::Result<()> {
         self.conn.execute(
             "INSERT INTO chapter_progress (series_id, chapter, read, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -638,11 +669,12 @@ impl Db {
         Ok(())
     }
 
-    /// Marks every chapter of `chapters` read in one transaction.
+    /// Marks every chapter of `chapters` read in one transaction, because the tracker says
+    /// so: a restored series' own progress still waits.
     pub fn set_all_read(&self, series: i64, chapters: &[ChapterNo]) -> anyhow::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         for &ch in chapters {
-            self.set_read(series, ch, true)?;
+            self.mark(series, ch, true)?;
         }
         tx.commit()?;
         Ok(())
