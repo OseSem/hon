@@ -61,7 +61,7 @@ impl Repo {
         Repo {
             path: path.to_str().unwrap().to_string(),
             dir,
-            kp: KeyPair::generate_unencrypted_keypair().unwrap(),
+            kp: KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap(),
             sources: Vec::new(),
             libs: Vec::new(),
         }
@@ -328,7 +328,7 @@ fn repo_add_with_wrong_key_is_refused() {
     repo.lib("util", UTIL)
         .source("alpha", &plugin("alpha", "http://127.0.0.1:9"), json!({}));
     repo.publish();
-    let other = KeyPair::generate_unencrypted_keypair().unwrap();
+    let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let out = hon_in(
         home.path(),
         &["repo", "add", repo.path(), "--key", &other.pk.to_base64()],
