@@ -166,7 +166,9 @@ impl State {
                 *self = match result {
                     Ok(path) => State::Installed(release, path),
                     Err(e) => {
-                        notes.push(format!("Couldn't update hon to {}: {e}", release.version));
+                        let why = format!("Couldn't update hon to {}: {e}", release.version);
+                        eprintln!("warning: {why}");
+                        notes.push(why);
                         State::Available(release)
                     }
                 };
@@ -462,13 +464,35 @@ fn swap(new: &Path, target: &Path, staging: &Path) -> anyhow::Result<()> {
     } else {
         staging.join("old.app")
     };
-    fs::rename(target, &old)?;
-    if let Err(e) = fs::rename(new, target) {
-        fs::rename(&old, target)
+    rename(target, &old).context("can't move the old version aside")?;
+    if let Err(e) = rename(new, target) {
+        rename(&old, target)
             .with_context(|| format!("hon is now at {}, move it back", old.display()))?;
-        return Err(e.into());
+        return Err(e).context("can't move the new version into place");
     }
     Ok(())
+}
+
+/// Renames a file, trying for a few seconds on Windows: there another program that has it
+/// open, as a virus scanner has a new one for a moment, can keep it from moving.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    const DENIED: i32 = 5;
+    const IN_USE: i32 = 32;
+    let mut tries = 30;
+    if std::env::var_os("HON_EXPERIMENT_ONCE").is_some() {
+        tries = 0;
+    }
+    loop {
+        let renamed = fs::rename(from, to);
+        let in_use =
+            matches!(&renamed, Err(e) if matches!(e.raw_os_error(), Some(DENIED | IN_USE)));
+        if !cfg!(windows) || !in_use || tries == 0 {
+            return renamed;
+        }
+        eprintln!("experiment: {tries} left, {} {renamed:?}", from.display());
+        tries -= 1;
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Where Windows keeps the version an update replaced, until hon starts again.

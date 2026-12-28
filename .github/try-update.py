@@ -75,6 +75,7 @@ def click(hwnd):
 
 
 def wait(what, ready, seconds=60, meanwhile=lambda: None):
+    """Waits for `ready`, which mustn't open hon-gui.exe: Python would keep it from moving."""
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if got := ready():
@@ -82,7 +83,12 @@ def wait(what, ready, seconds=60, meanwhile=lambda: None):
             return got
         meanwhile()
         time.sleep(0.5)
-    sys.exit(f"failed: {what}, not within {seconds} seconds")
+    log.seek(0)
+    sys.exit(f"failed: {what}, not within {seconds} seconds. hon said:\n{log.read()}")
+
+
+# What hon warns about, to show when something fails.
+log = tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace")
 
 
 def main(old, new):
@@ -129,12 +135,15 @@ def main(old, new):
 
     was = version()
     assert was.startswith("hon-gui ") and was != "hon-gui 99.0.0", was
-    hon = subprocess.Popen([exe], env={**os.environ, "HON_HOME": str(home)})
+    hon = subprocess.Popen([exe], env={**os.environ, "HON_HOME": str(home)}, stderr=log)
     hwnd, _ = wait(f"{was} opens a window", lambda: window(exe))
     wait("it looks for a new version", lambda: asked)
     wait("a click downloads it", lambda: len(asked) > 1, meanwhile=lambda: click(hwnd))
-    same = lambda: exe.exists() and exe.read_bytes() == new.read_bytes()
-    wait("it takes the old one's place", same)
+    aside = app / "hon-gui.old.exe"
+    if os.environ.get("EXPERIMENT_READ"):
+        wait("it takes the old one's place", lambda: exe.exists() and exe.read_bytes() == new.read_bytes(), 15)
+    wait("it takes the old one's place", lambda: aside.exists() and exe.exists())
+    assert exe.read_bytes() == new.read_bytes()
     assert hon.poll() is None, "the old version runs until the restart"
     wait("a click ends the old version", lambda: hon.poll() is not None, 60, lambda: click(hwnd))
     assert hon.returncode == 0, hon.returncode
@@ -144,6 +153,8 @@ def main(old, new):
     assert program(pid) == exe
     print(f"ok: {was} updated itself to {version()}")
     subprocess.run(["taskkill", "/F", "/PID", str(pid)], check=True)
+    log.seek(0)
+    print(log.read())  # experiment
 
 
 main(Path(sys.argv[1]), Path(sys.argv[2]))

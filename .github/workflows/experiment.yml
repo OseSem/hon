@@ -1,0 +1,57 @@
+name: Experiment
+on:
+  push:
+    branches: [fix/gui-update-file-in-use]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      HON_LATEST_RELEASE_URL: http://127.0.0.1:8977/latest
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          choco install nasm --no-progress -y
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\NASM'
+      - shell: bash
+        run: |
+          build() {
+            cargo build "$@" -p hon-gui --features self-update \
+              --config profile.dev.package.hon-gui.debug-assertions=false
+          }
+          mkdir out
+          build --locked
+          cp target/debug/hon-gui.exe out/old.exe
+          sed -i 's/^version.workspace = true/version = "99.0.0"/' crates/hon-gui/Cargo.toml
+          build --offline
+          cp target/debug/hon-gui.exe out/new.exe
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with: {name: exes, path: out, retention-days: 1}
+  try:
+    needs: build
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3]
+        read: ["", "1"]
+        once: ["", "1"]
+    name: try read=${{ matrix.read }} once=${{ matrix.once }} ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {name: exes, path: out}
+      - run: Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusEnabled, OnAccessProtectionEnabled | Format-List
+        continue-on-error: true
+      - shell: bash
+        env:
+          NAME: read=${{ matrix.read }} once=${{ matrix.once }} runner=${{ matrix.runner }}
+          EXPERIMENT_READ: ${{ matrix.read }}
+        run: |
+          ${{ matrix.once && 'export HON_EXPERIMENT_ONCE=1' || 'true' }}
+          python .github/experiment.py out/old.exe out/new.exe 15
