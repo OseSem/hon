@@ -226,6 +226,15 @@ impl Page {
         self.restoring.as_ref().filter(|_| self.busy.is_none())
     }
 
+    /// What's under way, to follow "hon is still".
+    pub fn busy_with(&self) -> Option<&'static str> {
+        self.busy.map(|busy| match busy {
+            Busy::Saving => "saving a backup",
+            Busy::Reading => "reading a backup",
+            Busy::Installing => "installing the backup's sources",
+        })
+    }
+
     #[cfg(test)]
     pub fn details(&self) -> &[String] {
         &self.details

@@ -32,6 +32,11 @@
 
 ### hon-gui
 
+- hon-gui updates itself. When a new version is out, a button in the sidebar and under
+  Settings → About installs it, and a restart starts it. This works in the release downloads
+  and the Homebrew cask, from this version on. A switch under Settings → About turns off the
+  look for new versions when hon starts.
+- `hon-gui --version` prints the version.
 - Discover has a tab for each source with lists of its own, such as popular and latest. A
   list loads more as you scroll, and picking a series opens it on that source. Its cover in
   the list is kept, and shows wherever AniList has none for it.

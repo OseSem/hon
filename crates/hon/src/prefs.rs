@@ -275,6 +275,8 @@ pub struct Prefs {
     pub check_on_start: bool,
     /// Unix seconds of the last finished look for new chapters.
     pub checked_at: Option<i64>,
+    /// Look for a newer hon-gui when hon starts.
+    pub check_version: bool,
 }
 
 /// Bumped when the welcome gains a step everyone should see.
@@ -312,6 +314,7 @@ impl Default for Prefs {
             tracked_lists: BTreeMap::new(),
             check_on_start: true,
             checked_at: None,
+            check_version: true,
         }
     }
 }

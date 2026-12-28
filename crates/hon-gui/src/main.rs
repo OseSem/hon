@@ -20,6 +20,7 @@ mod instance;
 mod local;
 mod look;
 mod menus;
+mod new_version;
 mod reader;
 mod root;
 mod saved_chapters;
@@ -115,12 +116,20 @@ const UPDATES_SHOWN: usize = 200;
 static ALLOC: alloc::Alloc = alloc::Alloc;
 
 fn main() {
+    // Before anything else: an update runs the new version with this to see that it can.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("hon-gui {}", new_version::VERSION);
+        return;
+    }
     #[cfg(target_os = "macos")]
     alloc::space_efficient_malloc();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     alloc::map_big_blocks();
     abort_on_panic();
-    std::thread::spawn(reader::kept::sweep);
+    std::thread::spawn(|| {
+        reader::kept::sweep();
+        new_version::sweep();
+    });
     let launch = Launch::parse(std::env::args().skip(1));
     let data = Paths::detect()
         .ok()
@@ -466,6 +475,7 @@ pub enum Pref {
     CoverColors(bool),
     Glass(bool),
     CheckOnStart(bool),
+    CheckVersion(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -615,6 +625,8 @@ pub enum Message {
     CheckUpdates,
     /// A library series as its sources list it now.
     Checked(i64, Box<Looked>),
+    /// A newer hon-gui: looking for one, and installing it.
+    NewVersion(new_version::Msg),
 }
 
 impl Message {
@@ -728,6 +740,7 @@ pub struct App {
     pub checking: Option<Checking>,
     /// New chapters found since the Updates screen was last shown.
     pub unseen: usize,
+    pub new_version: new_version::State,
 }
 
 /// What looking a library series up for new chapters found.
@@ -1083,6 +1096,10 @@ impl App {
             let wait = async { tokio::time::sleep(CHECK_AFTER).await };
             tasks.push(Task::perform(wait, |()| Message::CheckUpdates));
         }
+        // Not in tests, which run what starting does and mustn't ask GitHub.
+        if new_version::ENABLED && !cfg!(test) && self.prefs.check_version {
+            tasks.push(new_version::check(false).map(Message::NewVersion));
+        }
         Task::batch(tasks)
     }
 
@@ -1197,6 +1214,7 @@ impl App {
             updates: Vec::new(),
             checking: None,
             unseen: 0,
+            new_version: new_version::State::default(),
         }
     }
 
@@ -1812,6 +1830,7 @@ impl App {
                     Pref::CoverColors(on) => self.prefs.cover_colors = on,
                     Pref::Glass(on) => self.prefs.glass = on,
                     Pref::CheckOnStart(on) => self.prefs.check_on_start = on,
+                    Pref::CheckVersion(on) => self.prefs.check_version = on,
                     Pref::Tabs(on) => {
                         self.prefs.tabs = on;
                         // Without tabs only the one shown stays open.
@@ -2390,6 +2409,12 @@ impl App {
                 self.save_prefs();
                 self.refresh_library()
             }
+            Message::NewVersion(msg) => {
+                let waits_for = self.restart_waits_for();
+                self.new_version
+                    .update(msg, waits_for, &mut self.notes)
+                    .map(Message::NewVersion)
+            }
             Message::SortChapters => {
                 self.newest_first = !self.newest_first;
                 Task::none()
@@ -2894,6 +2919,30 @@ impl App {
         None
     }
 
+    /// Why hon can't restart into an update yet: work under way that would be cut short, and
+    /// isn't picked up again when hon starts. A restore itself is one go on the UI thread;
+    /// installing its sources afterwards isn't.
+    fn restart_waits_for(&self) -> Option<String> {
+        match self.downloads.pending() {
+            0 => {}
+            n => {
+                let chapters = match n {
+                    1 => "a chapter is".to_string(),
+                    n => format!("{n} chapters are"),
+                };
+                return Some(format!(
+                    "Restarting now would lose downloads: {chapters} still on the way. Wait for \
+                     them, or stop them under Downloads."
+                ));
+            }
+        }
+        let busy = self.backup.busy_with().or_else(|| {
+            let page = self.sources_page.as_ref()?;
+            page.is_busy().then_some("installing a source")
+        })?;
+        Some(format!("hon is still {busy}. Restart once that's done."))
+    }
+
     /// Restores the backup chosen in the settings and starts over with it. All in one go on
     /// the UI thread: a message in between could save what's still in memory over it.
     fn restore_backup(&mut self, ctx: &Ctx) -> Task<Message> {
@@ -2948,6 +2997,7 @@ impl App {
         self.generation = old.generation + 1;
         self.backup = old.backup;
         self.downloads = old.downloads;
+        self.new_version = old.new_version;
         self.window = old.window;
         self.scale = old.scale;
         self.screen = old.screen;
@@ -4536,7 +4586,13 @@ mod tests {
 
         assert!(h.app.backup.ready().is_some(), "it can be tried again");
         let (tab, generation) = (h.app.next_tab, h.app.generation);
+        let updated = new_version::State::Installed(
+            new_version::Release::fake("9.9.9", true),
+            "/nowhere/hon-gui".into(),
+        );
+        h.app.new_version = updated.clone();
         h.send(Message::Backup(Msg::Restore));
+        assert_eq!(h.app.new_version, updated, "the update still waits");
         assert_eq!(titles(&h), ["Mine", "Mine too", "Theirs"]);
         let categories = |h: &crate::snapshots::Harness| {
             let all = h.app.categories.all.iter();
@@ -4660,6 +4716,44 @@ mod tests {
         assert_eq!(on_sources(&h), 1);
         h.send(Message::Searched(3, on("Early", &["a", "b"])));
         assert_eq!(on_sources(&h), 2);
+    }
+
+    #[test]
+    fn a_restart_into_an_update_waits_for_work_it_would_cut_short() {
+        use crate::backup::Msg;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let mut h = open_at(dir.path());
+        assert_eq!(h.app.restart_waits_for(), None);
+
+        // Under way until its answer is in, which nothing here waits for.
+        let file = dir.path().join("backup.zip");
+        let _saving = h.app.update(Message::Backup(Msg::SaveTo(Some(file))));
+        h.app.new_version = new_version::State::Installed(
+            new_version::Release::fake("9.9.9", true),
+            "/nowhere/hon-gui".into(),
+        );
+        let restart = Message::NewVersion(new_version::Msg::Restart);
+        assert!(h.app.update(restart).is_none());
+        assert_eq!(
+            h.app.notes,
+            ["hon is still saving a backup. Restart once that's done."]
+        );
+        h.send(Message::Backup(Msg::Saved(Ok("Saved.".into()))));
+        assert_eq!(h.app.restart_waits_for(), None);
+
+        for n in ["1", "2"] {
+            let chapter = ChapterRef {
+                source: local::id(),
+                id: n.into(),
+                number: ChapterNo::parse(n).unwrap(),
+                title: None,
+                published: None,
+            };
+            h.app.downloads.push(1, "Title", chapter);
+        }
+        let why = h.app.restart_waits_for().unwrap();
+        assert!(why.contains("2 chapters are still on the way"), "{why}");
     }
 
     /// A tab restored at start reads from the chapters saved last time, before the look-up

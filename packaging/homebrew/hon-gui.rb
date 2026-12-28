@@ -8,6 +8,7 @@ cask "hon-gui" do
   desc "Manga and comic reader for the desktop"
   homepage "https://github.com/OseSem/hon"
 
+  auto_updates true
   depends_on macos: :big_sur
 
   app "hon.app"
