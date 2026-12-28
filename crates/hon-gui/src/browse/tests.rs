@@ -468,8 +468,8 @@ fn a_listed_series_opens_on_its_source() {
 #[test]
 fn a_listed_novel_opens_as_one_with_its_own_cover() {
     let novels = HARBOR.replace("api = 2", NOVELS).replace(
-        "pages = function()\n    return {}",
-        "text = function()\n    return '<p>Hi</p>'",
+        "pages = function()",
+        "text = function() return '<p>Hi</p>' end, unused = function()",
     );
     assert!(novels.contains("text = function"));
     let Setup {
