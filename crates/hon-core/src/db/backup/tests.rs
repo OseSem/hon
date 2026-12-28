@@ -80,7 +80,24 @@ fn full() -> Db {
     // It isn't in the library, so this waits out of sight.
     db.set_series_categories(b, &[weekly]).unwrap();
     db.set_new_series(NewSeries::Category(weekly)).unwrap();
+    // The novel goes by the manga's title.
+    let novel = novel(&db, "Berserk");
+    db.add_to_library_in(novel, &[done]).unwrap();
+    db.save_page(novel, key("3:7"), &alpha(), 41, 90).unwrap();
+    db.set_read(novel, key("3:6"), true).unwrap();
+    db.set_read(novel, key("1:10"), true).unwrap();
+    db.set_link(novel, ANILIST, "8", Some(85000), Some("Berserk"))
+        .unwrap();
     db
+}
+
+fn novel(db: &Db, title: &str) -> i64 {
+    let keys = [title.to_lowercase()];
+    db.series_of(Kind::Novel, &keys, title).unwrap().id
+}
+
+fn key(s: &str) -> ChapterNo {
+    ChapterNo::parse_key(s).unwrap()
 }
 
 fn category_names(db: &Db) -> Vec<String> {
@@ -137,6 +154,49 @@ fn a_backup_restored_into_an_empty_hon_is_the_same_library() {
             new.queued(ANILIST, "8").unwrap().is_empty(),
             "what waited to be sent there isn't sent from here"
         );
+    }
+}
+
+#[test]
+fn a_novel_and_its_manga_come_back_apart() {
+    let old = full();
+    let saved = old.save_library().unwrap();
+    let novels = saved.novels.as_ref().unwrap();
+    let chapters: Vec<&str> = novels[0].progress.iter().map(|p| &*p.chapter).collect();
+    assert_eq!(chapters, ["1:10", "3:6", "3:7"]);
+    for mode in [Mode::Merge, Mode::Replace] {
+        let new = Db::open_in_memory().unwrap();
+        let other = novel(&new, "Other");
+        restore(&new, &saved, mode);
+        let manga = find(&new, "berserk").unwrap();
+        let id = new.find_series_of(Kind::Novel, &["berserk".into()]);
+        let id = id.unwrap().unwrap();
+        assert!(id > other, "an id never comes to mean another series");
+        assert_ne!(id, manga);
+        let progress = new.progress(id).unwrap();
+        assert_eq!(progress.len(), 3);
+        assert_eq!(progress[&key("3:7")].last_page, Some(41));
+        assert!(!new.progress(manga).unwrap().contains_key(&key("3:7")));
+        assert_eq!(categories_of(&new, id), ["Done"]);
+        assert!(new.tracking_held(id).unwrap());
+        assert_eq!(new.series_keys().unwrap()[&id], "berserk");
+        let left = new.series_by_id(other).unwrap().is_some();
+        assert_eq!(left, mode == Mode::Merge);
+        new.set_read(id, key("3:7"), true).unwrap();
+        assert!(!new.tracking_held(id).unwrap(), "read here since");
+        assert!(new.tracking_held(manga).unwrap());
+    }
+}
+
+#[test]
+fn a_backup_from_before_novels_leaves_the_ones_here() {
+    let db = full();
+    let before = db.save_library().unwrap();
+    let mut saved = before.clone();
+    saved.novels = None;
+    for mode in [Mode::Merge, Mode::Replace] {
+        restore(&db, &saved, mode);
+        assert_eq!(db.save_library().unwrap(), before);
     }
 }
 
@@ -377,6 +437,52 @@ fn files_on_disk_are_only_taken_from_this_hons_folders() {
     let kept = db.save_library().unwrap().series.remove(0).chapters;
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(kept[0].id, paths[0].to_str().unwrap());
+}
+
+/// A novel's place on disk is in its address and in its chapters' ids.
+#[test]
+fn novels_on_disk_are_only_taken_from_this_hons_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Books");
+    let outside = dir.path().join("Elsewhere");
+    for folder in [&root, &outside] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join("a.epub"), "").unwrap();
+    }
+    let on_disk = |title: &str, folder: &PathBuf| {
+        let path = folder.join("a.epub").to_str().unwrap().to_string();
+        SavedSeries {
+            key: title.into(),
+            title: title.into(),
+            sources: vec![SavedSource {
+                source: novels::SLUG.into(),
+                id: title.into(),
+                title: title.into(),
+                url: path.clone(),
+            }],
+            chapters: vec![SavedChapter {
+                chapter: "1:2".into(),
+                title: None,
+                published: None,
+                found_at: None,
+                source: novels::SLUG.into(),
+                id: format!("2:{path}"),
+            }],
+            ..SavedSeries::default()
+        }
+    };
+    let library = Library {
+        novels: Some(vec![on_disk("in", &root), on_disk("out", &outside)]),
+        ..Library::default()
+    };
+    let db = Db::open_in_memory().unwrap();
+    db.restore_library(&library, Mode::Merge, Settings::default(), &[root])
+        .unwrap()
+        .commit()
+        .unwrap();
+    let kept = db.save_library().unwrap().novels.unwrap();
+    assert_eq!((kept[0].sources.len(), kept[0].chapters.len()), (1, 1));
+    assert_eq!((kept[1].sources.len(), kept[1].chapters.len()), (0, 0));
 }
 
 /// Another hon writing while a backup is taken, and while a restore is pending.

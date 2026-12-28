@@ -9,7 +9,7 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{now, tidy};
-use crate::model::ChapterNo;
+use crate::model::{ChapterNo, Kind};
 use crate::plugins::index::valid_pubkey;
 use crate::plugins::runtime::display_text;
 use crate::plugins::settings::valid_saved;
@@ -52,7 +52,12 @@ impl Default for Manifest {
 /// The part of a backup that comes from the database.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Library {
+    /// The manga.
     pub series: Vec<SavedSeries>,
+    /// The novels, apart from the manga because the two may go by the same title. `None` in a
+    /// backup from before hon had novels, which says nothing about them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub novels: Option<Vec<SavedSeries>>,
     #[serde(default)]
     pub repos: Vec<SavedRepo>,
     /// `None` in a backup from before hon had categories, which says nothing about them.
@@ -177,6 +182,11 @@ pub struct SavedRepo {
 }
 
 impl Library {
+    /// Its manga and its novels.
+    pub fn all_series(&self) -> impl Iterator<Item = &SavedSeries> {
+        self.series.iter().chain(self.novels.iter().flatten())
+    }
+
     /// Whether it has settings: where new series go, or a source's.
     pub fn has_settings(&self) -> bool {
         self.categories
@@ -192,33 +202,9 @@ impl Library {
     /// Checks everything a restore relies on, and makes what gets shown safe to print. Times
     /// in the future become now, or they'd win every merge from then on.
     fn check(&mut self) -> anyhow::Result<()> {
-        let now = now();
-        let mut keys = HashSet::new();
-        for s in &mut self.series {
-            s.title = display_text(&s.title);
-            let title = s.title.clone();
-            s.aliases.retain(|a| *a != s.key);
-            for key in s.keys() {
-                if !keys.insert(key) {
-                    bail!("\"{title}\" is in it more than once");
-                }
-            }
-            s.added_at = s.added_at.map(|at| at.clamp(0, now));
-            for p in &mut s.progress {
-                p.chapter = number(&p.chapter).with_context(|| format!("in \"{title}\""))?;
-                p.updated_at = p.updated_at.clamp(0, now);
-            }
-            for c in &mut s.chapters {
-                c.chapter = number(&c.chapter).with_context(|| format!("in \"{title}\""))?;
-                c.title = c.title.as_deref().map(display_text);
-                c.found_at = c.found_at.map(|at| at.clamp(0, now));
-            }
-            for found in &mut s.sources {
-                found.title = display_text(&found.title);
-            }
-            for link in &mut s.links {
-                link.title = link.title.as_deref().map(display_text);
-            }
+        check_series(&mut self.series, Kind::Manga)?;
+        if let Some(novels) = &mut self.novels {
+            check_series(novels, Kind::Novel)?;
         }
         self.check_categories()?;
         let mut locations = HashSet::new();
@@ -275,7 +261,11 @@ impl Library {
                 .cloned()
                 .with_context(|| format!("it has no category {name:?}, but uses it"))
         };
-        for s in &mut self.series {
+        for s in self
+            .series
+            .iter_mut()
+            .chain(self.novels.iter_mut().flatten())
+        {
             for name in &mut s.categories {
                 *name = known(name)?;
             }
@@ -290,9 +280,45 @@ impl Library {
     }
 }
 
-/// `chapter` as the database writes it.
-fn number(chapter: &str) -> anyhow::Result<String> {
-    Ok(ChapterNo::parse(chapter)
+fn check_series(series: &mut [SavedSeries], kind: Kind) -> anyhow::Result<()> {
+    let now = now();
+    let mut keys = HashSet::new();
+    for s in series {
+        s.title = display_text(&s.title);
+        let title = s.title.clone();
+        s.aliases.retain(|a| *a != s.key);
+        for key in s.keys() {
+            if !keys.insert(key) {
+                bail!("\"{title}\" is in it more than once");
+            }
+        }
+        s.added_at = s.added_at.map(|at| at.clamp(0, now));
+        for p in &mut s.progress {
+            p.chapter = number(&p.chapter, kind).with_context(|| format!("in \"{title}\""))?;
+            p.updated_at = p.updated_at.clamp(0, now);
+        }
+        for c in &mut s.chapters {
+            c.chapter = number(&c.chapter, kind).with_context(|| format!("in \"{title}\""))?;
+            c.title = c.title.as_deref().map(display_text);
+            c.found_at = c.found_at.map(|at| at.clamp(0, now));
+        }
+        for found in &mut s.sources {
+            found.title = display_text(&found.title);
+        }
+        for link in &mut s.links {
+            link.title = link.title.as_deref().map(display_text);
+        }
+    }
+    Ok(())
+}
+
+/// `chapter` as the database writes it. Only novels have volumes.
+fn number(chapter: &str, kind: Kind) -> anyhow::Result<String> {
+    let number = match kind {
+        Kind::Manga => ChapterNo::parse(chapter),
+        Kind::Novel => ChapterNo::parse_key(chapter),
+    };
+    Ok(number
         .with_context(|| format!("{chapter:?} is not a chapter number"))?
         .to_string())
 }

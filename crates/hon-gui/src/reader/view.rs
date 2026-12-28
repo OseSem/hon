@@ -28,7 +28,7 @@ use crate::theme::{self, Color, alpha, colors, icon};
 use crate::ui::{self, Handler, Picture, ValueHandler};
 
 /// Where the bar's content starts: clear of the window buttons on macOS.
-const LIGHTS: f32 = if cfg!(target_os = "macos") {
+pub const LIGHTS: f32 = if cfg!(target_os = "macos") {
     84.0
 } else {
     12.0
@@ -329,7 +329,7 @@ impl Reader {
         match self.settings.fit {
             // Facing pages share one height and meet at the spine, the pair centered. Sized
             // from the space actually there, which the window's size alone doesn't tell.
-            Fit::Page => Responsive::new(move |space| {
+            Fit::Page => Responsive::new(move |space, _, _| {
                 let (aw, ah) = (
                     f32::from(space.width) - 2.0 * MARGIN,
                     f32::from(space.height) - 2.0 * MARGIN,
@@ -368,7 +368,7 @@ impl Reader {
             Fit::Height | Fit::Original => {
                 let fit = self.settings.fit;
                 let sizes: Vec<(f32, f32)> = shown.iter().map(|&i| self.pixels(i)).collect();
-                Responsive::new(move |space| {
+                Responsive::new(move |space, _, _| {
                     let (bw, bh) = (f32::from(space.width), f32::from(space.height));
                     let height = bh - 2.0 * MARGIN;
                     let sizes: Vec<(f32, f32)> = sizes
@@ -1463,7 +1463,7 @@ fn placeholder(label: String) -> AnyElement {
         .into_any_element()
 }
 
-fn centered(content: impl IntoElement) -> AnyElement {
+pub fn centered(content: impl IntoElement) -> AnyElement {
     div()
         .size_full()
         .flex()
@@ -1474,11 +1474,11 @@ fn centered(content: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
-fn column(gap: f32) -> Div {
+pub fn column(gap: f32) -> Div {
     div().flex().flex_col().gap(px(gap))
 }
 
-fn row(gap: f32) -> Div {
+pub fn row(gap: f32) -> Div {
     div().flex().flex_row().items_center().gap(px(gap))
 }
 
@@ -1659,7 +1659,7 @@ fn slider_row(
         ))
 }
 
-fn segments(children: Vec<AnyElement>) -> Div {
+pub fn segments(children: Vec<AnyElement>) -> Div {
     theme::segments()
         .on(div())
         .flex()
@@ -1670,7 +1670,7 @@ fn segments(children: Vec<AnyElement>) -> Div {
         .children(children)
 }
 
-fn seg(id: &'static str, glyph: char, hint: &'static str, on: bool, h: Handler) -> AnyElement {
+pub fn seg(id: &'static str, glyph: char, hint: &'static str, on: bool, h: Handler) -> AnyElement {
     ui::tip(
         ui::button(id, theme::segment(on), Some(h))
             .px(px(11.))
@@ -1690,7 +1690,7 @@ fn seg_text(id: &'static str, label: &'static str, on: bool, h: Handler) -> AnyE
 }
 
 /// A round icon button with a hint; no handler disables it.
-fn round(
+pub fn round(
     id: &'static str,
     glyph: char,
     hint: &'static str,
@@ -1707,14 +1707,16 @@ fn round(
 
 /// An element laid out by what `build` makes of the space it's given, as iced's
 /// `responsive` was: built once its own size is known, at the time it's placed.
-struct Responsive {
+pub struct Responsive {
     build: Option<Build>,
 }
 
-type Build = Box<dyn FnOnce(gpui::Size<Pixels>) -> AnyElement>;
+type Build = Box<dyn FnOnce(gpui::Size<Pixels>, &mut Window, &mut gpui::App) -> AnyElement>;
 
 impl Responsive {
-    fn new(build: impl FnOnce(gpui::Size<Pixels>) -> AnyElement + 'static) -> Responsive {
+    pub fn new(
+        build: impl FnOnce(gpui::Size<Pixels>, &mut Window, &mut gpui::App) -> AnyElement + 'static,
+    ) -> Responsive {
         Responsive {
             build: Some(Box::new(build)),
         }
@@ -1756,7 +1758,7 @@ impl Element for Responsive {
         window: &mut Window,
         cx: &mut gpui::App,
     ) -> Option<AnyElement> {
-        let mut child = (self.build.take()?)(bounds.size);
+        let mut child = (self.build.take()?)(bounds.size, window, cx);
         let space = size(
             AvailableSpace::Definite(bounds.size.width),
             AvailableSpace::Definite(bounds.size.height),

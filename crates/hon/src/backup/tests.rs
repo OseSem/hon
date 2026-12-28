@@ -26,6 +26,13 @@ impl Hon {
         id
     }
 
+    fn novel(&self, title: &str) -> i64 {
+        let keys = [title.to_lowercase()];
+        let id = self.db.series_of(Kind::Novel, &keys, title).unwrap().id;
+        self.db.add_to_library(id).unwrap();
+        id
+    }
+
     fn config(&self, text: &str) {
         fs::write(&self.paths.config_file, text).unwrap();
     }
@@ -239,6 +246,60 @@ fn bookmarks_merge_and_replace() {
     assert_eq!(prefs.series_modes[&a], Reading::Pages);
     assert_eq!(prefs.open_tabs.len(), 1, "the tab of a series gone closes");
     assert_eq!(prefs.active_tab, Some(0));
+}
+
+#[test]
+fn a_novel_comes_back_with_its_bookmarks_and_how_its_read() {
+    let old = used();
+    let novel = old.novel("Berserk");
+    old.set_prefs(|p| {
+        p.bookmarks.insert(novel, vec![mark("2:1", 40)]);
+        p.text.font = "Literata".into();
+        p.text.size = 24.0;
+        p.asked_font = true;
+    });
+    let file = old.save();
+
+    let hon = Hon::new();
+    hon.restore(&file, &replace_all());
+    let (manga, novel) = (hon.series("Berserk"), hon.novel("Berserk"));
+    let prefs = hon.prefs();
+    assert_eq!(prefs.bookmarks[&manga], [mark("3", 7)]);
+    assert_eq!(prefs.bookmarks[&novel], [mark("2:1", 40)]);
+    assert_eq!(prefs.text.font, "Literata");
+    assert_eq!(prefs.text.size, 24.0);
+    assert!(!prefs.asked_font, "this computer may not have the font");
+}
+
+#[test]
+fn a_backup_from_before_novels_keeps_what_novels_here_have() {
+    let old = used();
+    let file = old.save();
+    let mut backup = Backup::open(&file).unwrap();
+    backup.library.novels = None;
+
+    let hon = Hon::new();
+    let novel = hon.novel("Berserk");
+    hon.set_prefs(|p| {
+        p.bookmarks.insert(novel, vec![mark("1", 5)]);
+        p.open_tabs = vec![OpenTab {
+            series: novel,
+            reading: true,
+        }];
+    });
+    let mut in_use = InUse::unmarked(&hon.paths).unwrap();
+    let alone = in_use.alone().unwrap();
+    backup
+        .restore(&hon.paths, &hon.db, &replace_all(), &file, &alone)
+        .unwrap();
+    let prefs = hon.prefs();
+    assert_eq!(
+        prefs.bookmarks.len(),
+        2,
+        "the manga's came, the novel's stay"
+    );
+    assert_eq!(prefs.bookmarks[&novel], [mark("1", 5)]);
+    assert_eq!(prefs.open_tabs.len(), 1);
 }
 
 #[test]

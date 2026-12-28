@@ -663,6 +663,48 @@ fn source_settings_are_shown_changed_and_reset() {
 }
 
 #[test]
+fn a_novel_plugin_can_be_tried_indexed_and_installed() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = Repo::new();
+    let novel = r#"return {
+        id = "novel", name = "Novel", lang = "en", api = 3, kind = "novel",
+        search = function() return { { id = "t", title = "The Tale", url = "https://x.test/t" } } end,
+        chapters = function()
+            return { { id = "a", volume = 1, title = "Prologue" }, { id = "b", volume = 1, number = 1 } }
+        end,
+        text = function(chapter)
+            return "<h1>" .. chapter.id .. "</h1><p>One<br>two</p><hr>"
+                .. "<img src='//x.test/1.png' alt='Map'>"
+        end,
+    }"#;
+    repo.write("sources/novel.lua", novel.as_bytes());
+    let file = repo.dir.path().join("sources/novel.lua");
+    let test = |call: &str| {
+        ok(
+            home.path(),
+            &["source", "test", file.to_str().unwrap(), call, "a"],
+        )
+    };
+    assert_eq!(test("--chapters"), "1:0  a  Prologue\n1:1  b\n");
+    assert_eq!(
+        test("--text"),
+        "# a\n\nOne\ntwo\n\n---\n\n![Map](https://x.test/1.png)\n\n"
+    );
+
+    ok(home.path(), &["source", "index", repo.path()]);
+    let index = std::fs::read(repo.dir.path().join("index.json")).unwrap();
+    let index: Value = serde_json::from_slice(&index).unwrap();
+    assert_eq!(index["sources"][0]["kind"], "novel");
+    repo.sign();
+    ok(home.path(), &["repo", "add", repo.path()]);
+    ok(home.path(), &["source", "install", "novel"]);
+    let listed = ok(home.path(), &["source", "list"]);
+    assert!(listed.contains("Novel (novels)"), "{listed}");
+    let found = ok(home.path(), &["search", "tale"]);
+    assert!(found.contains("The Tale"), "{found}");
+}
+
+#[test]
 fn source_index_writes_hashes() {
     let home = tempfile::tempdir().unwrap();
     let repo = Repo::new();

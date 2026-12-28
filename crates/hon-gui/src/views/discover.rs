@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{AnyElement, Div, IntoElement, ParentElement, SharedString, Styled, div, px};
-use hon_core::model::Named;
+use hon_core::model::{Kind, Named};
 use hon_core::search::TitleGroup;
 use hon_core::sources::Source;
 
 use super::CONTENT_MAX;
 use super::common::{
-    column, content_width, cover_grid, fill, row, scroll_page, seg_text, segmented, short,
+    column, content_width, cover_grid, fill, heading, place_mid, row, scroll_page, seg_text,
+    segmented, short,
 };
 use super::home::trend_note;
 use super::library::{Art, cover_card, cover_rows, covers_per_row};
@@ -44,7 +45,7 @@ pub fn discover(app: &App) -> AnyElement {
             Some(tabs) => column(18.).child(title).child(tabs).child(about),
             None => column(18.).child(column(4.).child(title).child(about)),
         };
-        if app.trending.is_empty() {
+        if app.trending.is_empty() && app.trending_novels.is_empty() {
             let hint = if app.prefs.covers {
                 "Search for a title above to find it on your sources."
             } else {
@@ -55,26 +56,37 @@ pub fn discover(app: &App) -> AnyElement {
                 col.child(ui::text(hint, 14., theme::BODY).text_color(c.faint)),
             );
         }
-        let cards = app
-            .trending
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
+        let mut body = column(44.);
+        for (kind, id, label, trends) in [
+            (Kind::Manga, "trend", "Manga", &app.trending),
+            (
+                Kind::Novel,
+                "trend-novel",
+                "Light novels",
+                &app.trending_novels,
+            ),
+        ] {
+            if trends.is_empty() {
+                continue;
+            }
+            let cards = trends.iter().enumerate().map(|(i, t)| {
                 cover_card(
-                    ("trend", i),
-                    &t.title,
-                    &trend_note(app, &t.title),
+                    (id, i),
+                    (kind, &t.title),
+                    &trend_note(app, kind, &t.title),
                     None,
                     None,
-                    &Art::of(app, &t.title),
+                    &Art::of(app, kind, &t.title),
                     send(Message::SearchFor(t.title.clone())),
                 )
-            })
-            .collect();
-        return scroll_page(
-            "page:discover",
-            col.child(div().h(px(6.))).child(cover_grid(app, cards)),
-        );
+            });
+            body = body.child(
+                column(14.)
+                    .child(heading(None, label))
+                    .child(cover_grid(app, cards.collect())),
+            );
+        }
+        return scroll_page("page:discover", col.child(div().h(px(6.))).child(body));
     }
     let query = app.query.trim();
     let title = if app.searching {
@@ -315,14 +327,15 @@ fn covers(app: &App, at: &At, shelf: &Shelf) -> AnyElement {
 fn listed_card(app: &App, at: &At, i: usize) -> Option<AnyElement> {
     let entry = app.browse.shelf(at)?.entries().get(i)?;
     let title = &entry.manga.title;
+    let kind = app.kind_of_source(&at.source);
     let art = match app.browse.cover(entry) {
-        Some(picture) => Art::with(app, title, picture.clone()),
-        None => Art::of(app, title),
+        Some(picture) => Art::with(app, kind, title, picture.clone()),
+        None => Art::of(app, kind, title),
     };
     Some(cover_card(
         ("listed", i),
-        title,
-        &trend_note(app, title),
+        (kind, title),
+        &trend_note(app, kind, title),
         None,
         None,
         &art,
@@ -350,16 +363,16 @@ fn foot(state: &State) -> Box<dyn Fn() -> AnyElement> {
 fn result_card(app: &App, g: &TitleGroup, i: usize) -> AnyElement {
     let names: Vec<&str> = g.sources.iter().map(|s| s.manga.source.name()).collect();
     let chapters = match g.sources.first().and_then(|s| s.latest) {
-        Some(latest) => format!("Up to chapter {latest} on {}", names.join(", ")),
+        Some(latest) => format!("Up to {} on {}", place_mid(latest), names.join(", ")),
         None => format!("No chapters on {}", names.join(", ")),
     };
     cover_card(
         ("result", i),
-        &g.title,
+        (g.kind, &g.title),
         &chapters,
         None,
         None,
-        &Art::of(app, &g.title),
+        &Art::of(app, g.kind, &g.title),
         send(Message::OpenResult(i)),
     )
 }

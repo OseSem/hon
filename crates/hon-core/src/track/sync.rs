@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Tracker, push_status, stops_sending};
+use super::{Tracker, Unit, push_status, stops_sending};
 use crate::db::Db;
 
 /// Sends what's queued for `account`, oldest first: each series to the entry it's linked to
@@ -22,11 +22,12 @@ pub async fn flush(db: &Mutex<Db>, tracker: &dyn Tracker, account: &str) -> anyh
             lock(db).dequeue(q.series_id, name, account, q.progress)?;
             continue;
         };
-        let entry = tracker.entry(id).await?;
+        let unit = Unit::of(&lock(db), q.series_id)?;
+        let entry = tracker.entry(id, unit).await?;
         let mut synced = entry.progress.unwrap_or(0);
         if synced < q.progress {
             tracker
-                .save(id, q.progress, push_status(&entry, q.progress))
+                .save(id, unit, q.progress, push_status(&entry, q.progress))
                 .await?;
             synced = q.progress;
             saved += 1;
@@ -116,7 +117,7 @@ impl Syncer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ChapterNo;
+    use crate::model::{ChapterNo, Kind};
     use crate::track::fake::Fake;
     use crate::track::{ANILIST, Entry, Status, TrackError};
 
@@ -124,7 +125,7 @@ mod tests {
         Entry {
             progress: Some(progress),
             status: Some(Status::Current),
-            chapters: None,
+            total: None,
         }
     }
 
@@ -155,6 +156,23 @@ mod tests {
         assert!(db.queued(ANILIST, "1").unwrap().is_empty());
         assert_eq!(db.link(a, ANILIST, "1").unwrap().unwrap().synced, Some(5));
         assert_eq!(db.link(b, ANILIST, "1").unwrap().unwrap().synced, Some(50));
+    }
+
+    #[tokio::test]
+    async fn a_novels_volumes_are_sent_as_volumes() {
+        let (db, _, _) = setup();
+        let fake = Fake::default();
+        {
+            let db = db.lock().unwrap();
+            let novel = db.series_of(Kind::Novel, &["n".into()], "N").unwrap().id;
+            db.set_link(novel, ANILIST, "1", Some(10), None).unwrap();
+            db.set_read(novel, ChapterNo::parse_key("2:9").unwrap(), true)
+                .unwrap();
+            assert!(crate::track::queue_local(&db, ANILIST, "1", novel).unwrap());
+        }
+        assert_eq!(flush(&db, &fake, "1").await.unwrap(), 1);
+        assert_eq!(*fake.saves.lock().unwrap(), [(10, 2, Status::Current)]);
+        assert_eq!(*fake.units.lock().unwrap(), [Unit::Volumes]);
     }
 
     #[tokio::test]

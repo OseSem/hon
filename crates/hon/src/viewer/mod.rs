@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, anyhow, bail};
-use hon_core::model::ChapterNo;
+use hon_core::model::{ChapterNo, Kind};
 
 /// Splits `viewer` shell-style and appends `extra` as the last arguments.
 pub fn viewer_command(viewer: &str, extra: Vec<String>) -> anyhow::Result<(String, Vec<String>)> {
@@ -30,18 +30,22 @@ pub fn is_hon_gui(viewer: Option<&str>) -> bool {
     name.strip_suffix(".exe").unwrap_or(&name) == "hon-gui"
 }
 
-/// Opens series `title` at chapter `n` in hon's desktop app (`viewer`).
-pub fn open_in_hon_gui(viewer: &str, title: &str, n: ChapterNo) -> anyhow::Result<()> {
-    spawn(viewer, hon_gui_args(title, n))
+/// Opens the `kind` series `title` at chapter `n` in hon's desktop app (`viewer`).
+pub fn open_in_hon_gui(viewer: &str, title: &str, n: ChapterNo, kind: Kind) -> anyhow::Result<()> {
+    spawn(viewer, hon_gui_args(title, n, kind))
 }
 
-fn hon_gui_args(title: &str, n: ChapterNo) -> Vec<String> {
-    vec![
+fn hon_gui_args(title: &str, n: ChapterNo, kind: Kind) -> Vec<String> {
+    let mut args = vec![
         "--read".into(),
         title.into(),
         "--chapter".into(),
         n.to_string(),
-    ]
+    ];
+    if kind == Kind::Novel {
+        args.push("--novel".into());
+    }
+    args
 }
 
 /// Opens the chapter at `path` like `open_in_viewer`, except that OpenComic gets what
@@ -115,10 +119,15 @@ mod tests {
         assert!(!is_hon_gui(None));
         let n = ChapterNo::parse("12.5").unwrap();
         assert_eq!(
-            viewer_command("hon-gui", hon_gui_args("Re:Zero", n))
+            viewer_command("hon-gui", hon_gui_args("Re:Zero", n, Kind::Manga))
                 .unwrap()
                 .1,
             ["--read", "Re:Zero", "--chapter", "12.5"]
+        );
+        let n = ChapterNo::parse_key("3:7").unwrap();
+        assert_eq!(
+            hon_gui_args("Re:Zero", n, Kind::Novel),
+            ["--read", "Re:Zero", "--chapter", "3:7", "--novel"]
         );
     }
 

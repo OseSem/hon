@@ -8,10 +8,10 @@
 //!   again when it comes back.
 //! - No two categories have the same name, whatever the case.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::bail;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 
 use super::Db;
 
@@ -29,6 +29,15 @@ pub(super) const CATEGORY_TABLES: &str = "
     CREATE TABLE IF NOT EXISTS new_series_category (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       category_id INTEGER REFERENCES category(id) ON DELETE CASCADE);
+";
+
+/// Which categories the novels are in. The categories are in the manga file, so nothing here
+/// can refer to them: `delete_category` takes the rows of one that goes.
+pub(super) const NOVEL_CATEGORY_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS series_category (
+      series_id INTEGER NOT NULL REFERENCES series(id),
+      category_id INTEGER NOT NULL,
+      PRIMARY KEY (series_id, category_id));
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +82,7 @@ impl Db {
             [&name],
             |r| r.get(0),
         )?;
+        self.empty_of_novels(id)?;
         tx.commit()?;
         Ok(Category { id, name })
     }
@@ -91,8 +101,17 @@ impl Db {
 
     /// Deletes a category. Its series stay in the library, in their other categories.
     pub fn delete_category(&self, id: i64) -> anyhow::Result<()> {
+        self.empty_of_novels(id)?;
         self.conn
             .execute("DELETE FROM category WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Takes every novel out of category `id`. A new one needs this too: an id is used again
+    /// once it's free, and a hon without novels frees one without looking here.
+    pub(super) fn empty_of_novels(&self, id: i64) -> anyhow::Result<()> {
+        self.novels
+            .execute("DELETE FROM series_category WHERE category_id = ?1", [id])?;
         Ok(())
     }
 
@@ -118,45 +137,57 @@ impl Db {
     /// The categories `series` is in, in their order; for one not in the library, those it
     /// had when it left.
     pub fn series_categories(&self, series: i64) -> anyhow::Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT c.id FROM series_category s JOIN category c ON c.id = s.category_id
-             WHERE s.series_id = ?1 ORDER BY c.position, c.id",
-        )?;
+        let mut stmt = self
+            .at(series)
+            .prepare("SELECT category_id FROM series_category WHERE series_id = ?1")?;
         let rows = stmt.query_map([series], |r| r.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let of: HashSet<i64> = rows.collect::<Result<_, _>>()?;
+        let all = self.categories()?.into_iter().map(|c| c.id);
+        Ok(all.filter(|id| of.contains(id)).collect())
     }
 
     /// The categories of each library series, in their order, by series id. A series in none
     /// isn't in it.
     pub fn library_categories(&self) -> anyhow::Result<HashMap<i64, Vec<i64>>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT s.series_id, c.id FROM series_category s
-             JOIN library l ON l.series_id = s.series_id
-             JOIN category c ON c.id = s.category_id
-             ORDER BY c.position, c.id",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let place: HashMap<i64, usize> = self
+            .categories()?
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id, i))
+            .collect();
         let mut out: HashMap<i64, Vec<i64>> = HashMap::new();
-        for row in rows {
-            let (series, category) = row?;
-            out.entry(series).or_default().push(category);
+        for conn in self.both() {
+            let mut stmt = conn.prepare(
+                "SELECT s.series_id, s.category_id FROM series_category s
+                 JOIN library l ON l.series_id = s.series_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for row in rows {
+                let (series, category) = row?;
+                if place.contains_key(&category) {
+                    out.entry(series).or_default().push(category);
+                }
+            }
+        }
+        for categories in out.values_mut() {
+            categories.sort_by_key(|c| place[c]);
         }
         Ok(out)
     }
 
     /// Puts `series` in exactly these categories. Ones deleted meanwhile are left out.
     pub fn set_series_categories(&self, series: i64, categories: &[i64]) -> anyhow::Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        put_in(&tx, series, categories)?;
+        let tx = self.at(series).unchecked_transaction()?;
+        self.put_in(series, categories)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Adds `series` to the library, in exactly these categories.
     pub fn add_to_library_in(&self, series: i64, categories: &[i64]) -> anyhow::Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.at(series).unchecked_transaction()?;
         self.add_to_library(series)?;
-        put_in(&tx, series, categories)?;
+        self.put_in(series, categories)?;
         tx.commit()?;
         Ok(())
     }
@@ -229,6 +260,22 @@ impl Db {
         }
         Ok(name)
     }
+
+    fn put_in(&self, series: i64, categories: &[i64]) -> anyhow::Result<()> {
+        let conn = self.at(series);
+        conn.execute("DELETE FROM series_category WHERE series_id = ?1", [series])?;
+        for c in self
+            .categories()?
+            .iter()
+            .filter(|c| categories.contains(&c.id))
+        {
+            conn.execute(
+                "INSERT INTO series_category (series_id, category_id) VALUES (?1, ?2)",
+                [series, c.id],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// A category's name as it's kept.
@@ -236,22 +283,12 @@ pub(crate) fn tidy(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn put_in(conn: &Connection, series: i64, categories: &[i64]) -> anyhow::Result<()> {
-    conn.execute("DELETE FROM series_category WHERE series_id = ?1", [series])?;
-    for id in categories {
-        conn.execute(
-            "INSERT OR IGNORE INTO series_category (series_id, category_id)
-             SELECT ?1, id FROM category WHERE id = ?2",
-            params![series, id],
-        )?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use rusqlite::Connection;
+
     use super::*;
-    use crate::model::ChapterNo;
+    use crate::model::{ChapterNo, Kind};
 
     fn series(db: &Db, title: &str) -> i64 {
         db.series(&[title.to_lowercase()], title).unwrap().id
@@ -265,6 +302,34 @@ mod tests {
     fn in_library(db: &Db) -> Vec<String> {
         let all = db.library_series().unwrap();
         all.into_iter().map(|s| s.title).collect()
+    }
+
+    /// They share the categories, though they're in another file.
+    #[test]
+    fn novels_and_manga_are_in_the_same_categories() {
+        let db = Db::open_in_memory().unwrap();
+        let manga = series(&db, "Overlord");
+        let novel = db.series_of(Kind::Novel, &["overlord".into()], "Overlord");
+        let novel = novel.unwrap().id;
+        let [a, b] = ["A", "B"].map(|name| db.create_category(name).unwrap().id);
+        db.add_to_library_in(manga, &[a]).unwrap();
+        db.add_to_library_in(novel, &[b, a, 999]).unwrap();
+        assert_eq!(db.series_categories(novel).unwrap(), [a, b]);
+        db.move_category(b, 0).unwrap();
+        let of = db.library_categories().unwrap();
+        assert_eq!(of, HashMap::from([(manga, vec![a]), (novel, vec![b, a])]));
+
+        db.delete_category(b).unwrap();
+        assert_eq!(db.library_categories().unwrap()[&novel], [a]);
+        let again = db.create_category("Again").unwrap().id;
+        assert_eq!(again, b, "SQLite gives the id out again");
+        assert_eq!(db.series_categories(novel).unwrap(), [a]);
+
+        db.set_new_series(NewSeries::Category(again)).unwrap();
+        let next = db.series_of(Kind::Novel, &["next".into()], "Next");
+        let next = next.unwrap().id;
+        assert!(db.add_as_new(next).unwrap());
+        assert_eq!(db.series_categories(next).unwrap(), [again]);
     }
 
     #[test]

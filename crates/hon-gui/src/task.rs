@@ -131,6 +131,14 @@ impl<M: Send + 'static> Task<M> {
         }
     }
 
+    /// Work already turned into a stream, to run again.
+    #[cfg(test)]
+    pub fn stream(stream: BoxStream<'static, Step<M>>) -> Task<M> {
+        Task {
+            jobs: vec![Job::Later(stream)],
+        }
+    }
+
     pub fn batch(tasks: impl IntoIterator<Item = Task<M>>) -> Task<M> {
         Task {
             jobs: tasks.into_iter().flat_map(|t| t.jobs).collect(),

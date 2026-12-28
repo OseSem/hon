@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use hon_core::model::ChapterNo;
 use serde::{Deserialize, Serialize};
 
 /// The look chosen in the settings. Saved in `gui.json` as `"theme": "omarchy"`, or
@@ -186,7 +187,105 @@ impl Settings {
     }
 }
 
-/// A bookmarked page: the chapter's number as shown, and the 0-based page.
+/// The space beside a novel's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Margins {
+    Narrow,
+    #[default]
+    Medium,
+    Wide,
+}
+
+/// The space between a novel's paragraphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Gap {
+    #[default]
+    None,
+    Small,
+    Large,
+}
+
+/// What a novel is printed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Paper {
+    /// The colors of the look in use.
+    #[default]
+    App,
+    Black,
+    White,
+    Sepia,
+}
+
+pub const TEXT_SIZES: std::ops::RangeInclusive<f32> = 12.0..=32.0;
+pub const LINE_HEIGHTS: std::ops::RangeInclusive<f32> = 1.2..=2.2;
+pub const SPEECH_RATES: std::ops::RangeInclusive<f32> = 0.5..=3.0;
+
+/// How novels are read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextSettings {
+    /// One long column to scroll, or pages to turn.
+    pub mode: Mode,
+    /// In points.
+    pub size: f32,
+    /// As a multiple of the size.
+    pub line_height: f32,
+    pub margins: Margins,
+    pub gap: Gap,
+    /// A font family's name; one that isn't there falls back to a serif that is.
+    pub font: String,
+    /// Start each paragraph a little in from the left.
+    pub indent: bool,
+    pub two_pages: bool,
+    pub paper: Paper,
+    /// Auto-scroll speed, in points per second.
+    pub scroll_speed: f32,
+    /// How fast it's read aloud, as a multiple of the voice's own speed.
+    pub speech_rate: f32,
+    /// The voice that reads aloud; `None` is the system's.
+    pub voice: Option<String>,
+}
+
+impl Default for TextSettings {
+    fn default() -> TextSettings {
+        TextSettings {
+            mode: Mode::Strip,
+            size: 17.0,
+            line_height: 1.6,
+            margins: Margins::Medium,
+            gap: Gap::None,
+            font: "Literata".into(),
+            indent: true,
+            two_pages: true,
+            paper: Paper::App,
+            scroll_speed: 40.0,
+            speech_rate: 1.0,
+            voice: None,
+        }
+    }
+}
+
+impl TextSettings {
+    /// The settings with every number inside its range, as one typed into `gui.json` may
+    /// not be.
+    pub fn clamped(mut self) -> TextSettings {
+        let into = |v: f32, r: std::ops::RangeInclusive<f32>, or: f32| match v.is_finite() {
+            true => v.clamp(*r.start(), *r.end()),
+            false => or,
+        };
+        self.size = into(self.size, TEXT_SIZES, 17.0);
+        self.line_height = into(self.line_height, LINE_HEIGHTS, 1.6);
+        self.scroll_speed = into(self.scroll_speed, 5.0..=400.0, 40.0);
+        self.speech_rate = into(self.speech_rate, SPEECH_RATES, 1.0);
+        self
+    }
+}
+
+/// A bookmarked page: the chapter's number as shown, and the 0-based page, or in a novel
+/// the paragraph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub chapter: String,
@@ -194,8 +293,8 @@ pub struct Bookmark {
 }
 
 impl Bookmark {
-    fn key(&self) -> (f64, u32) {
-        (self.chapter.parse().unwrap_or(f64::MAX), self.page)
+    fn key(&self) -> (Option<ChapterNo>, u32) {
+        (ChapterNo::parse_key(&self.chapter), self.page)
     }
 }
 
@@ -211,10 +310,9 @@ pub fn toggle_bookmark(marks: &mut Vec<Bookmark>, mark: Bookmark) {
 
 /// Puts the bookmarks in reading order.
 pub fn sort_bookmarks(marks: &mut [Bookmark]) {
-    marks.sort_by(|a, b| {
-        a.key()
-            .partial_cmp(&b.key())
-            .unwrap_or(std::cmp::Ordering::Equal)
+    marks.sort_by_key(|m| {
+        let (chapter, page) = m.key();
+        (chapter.is_none(), chapter, page)
     });
 }
 
@@ -225,6 +323,16 @@ pub enum Sort {
     Recent,
     Title,
     Progress,
+}
+
+/// What the library shows of each shelf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shows {
+    #[default]
+    All,
+    Manga,
+    Novels,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -239,7 +347,12 @@ pub enum View {
 #[serde(default)]
 pub struct Prefs {
     pub reader: Settings,
+    /// How novels are read.
+    pub text: TextSettings,
+    /// Whether to download Literata was answered.
+    pub asked_font: bool,
     pub sort: Sort,
+    pub shows: Shows,
     pub view: View,
     /// Look covers up on AniList.
     pub covers: bool,
@@ -297,7 +410,10 @@ impl Default for Prefs {
     fn default() -> Prefs {
         Prefs {
             reader: Settings::default(),
+            text: TextSettings::default(),
+            asked_font: false,
             sort: Sort::Recent,
+            shows: Shows::All,
             view: View::Covers,
             covers: true,
             bookmarks: BTreeMap::new(),
@@ -332,6 +448,8 @@ impl Prefs {
             welcome_step: self.welcome_step,
             tracked_lists: self.tracked_lists,
             checked_at: self.checked_at,
+            // The font is a setting; whether it was downloaded is up to this computer.
+            asked_font: self.asked_font,
             ..other.clone()
         }
     }
@@ -398,6 +516,20 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_novels_bookmarks_are_in_order_of_volume() {
+        let mark = |chapter: &str, page| Bookmark {
+            chapter: chapter.into(),
+            page,
+        };
+        let mut marks = Vec::new();
+        for m in [mark("2:1", 4), mark("?", 0), mark("1:9", 0), mark("2:1", 1)] {
+            toggle_bookmark(&mut marks, m);
+        }
+        let order = [mark("1:9", 0), mark("2:1", 1), mark("2:1", 4), mark("?", 0)];
+        assert_eq!(marks, order);
+    }
 
     #[test]
     fn prefs_round_trip_and_fall_back_to_defaults() {

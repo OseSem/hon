@@ -10,8 +10,10 @@ hon source install <id>
 ```
 
 This page is the reference for writing those plugins and publishing a repo of them. It
-covers interface versions `api = 1` and `api = 2`, which adds [lists to browse](#lists-to-browse)
-and [settings](#settings). Both are optional, and an `api = 1` plugin keeps working as it is.
+covers interface versions 1 to 3. `api = 2` adds [lists to browse](#lists-to-browse) and
+[settings](#settings), both optional, and `api = 3` adds [novels](#novel-sources). A plugin on
+an older `api` keeps working as it is, and one that needs nothing newer can stay on it: an older
+hon refuses a higher `api`.
 
 Plugins run in [Luau](https://luau.org), the Lua 5.1 dialect, in a sandbox. A plugin can't
 touch files or run commands, and it reaches the network only through `http`. hon parses the
@@ -128,18 +130,20 @@ A plugin file returns one table: the manifest fields below plus the functions.
 | `id` | string | yes | Matches `^[a-z0-9][a-z0-9_-]{0,63}$`. It names the installed file, what `--source` takes, and the source in reading history. It must equal the `id` the repo's index lists for the file. |
 | `name` | string | yes | Shown to the user and put in front of every error message. Control characters become spaces; it can't be empty. |
 | `lang` | string | yes | The language of the chapters. Only `"en"` sources install in this version of hon; others show "language not supported yet". |
-| `api` | whole number | yes | The plugin interface version: `1`, or `2` for a plugin with `lists`, `browse` or `settings`. A plugin with a higher `api` than hon knows shows "needs a newer hon" and can't be installed. |
+| `api` | whole number | yes | The plugin interface version: `1`, `2` for a plugin with `lists`, `browse` or `settings`, or `3` for a novel source. A plugin with a higher `api` than hon knows shows "needs a newer hon" and can't be installed. |
+| `kind` | string | no, default `"manga"` | `"novel"` for a source of light novels or web novels. Needs `api = 3`; ignored below that. |
 | `version` | whole number | no, default `1` | Raise it on every change, so `hon source list` shows the update. |
 | `nsfw` | boolean | no, default `false` | `hon source list` hides NSFW sources unless given `--nsfw`. |
 | `requests_per_second` | number | no, default `4` | This plugin's rate limit, from `0.1` to `50`. Every `http` request and every default page download waits its turn. |
 | `headers` | table of string to string | no | Sent with every request this plugin makes, including hon's own page downloads. `opts.headers` on a single request replaces a header of the same name. |
 | `search` | function | yes | See below. |
 | `chapters` | function | yes | |
-| `pages` | function | yes | |
+| `pages` | function | yes, unless `kind` is `"novel"` | |
+| `text` | function | only when `kind` is `"novel"` | See [Novel sources](#novel-sources). |
 | `fetch_page` | function | no | |
-| `lists` | list | no, `api = 2` | The lists people can browse. See [Lists to browse](#lists-to-browse). |
-| `browse` | function | with `lists`, `api = 2` | |
-| `settings` | list | no, `api = 2` | What people can set. See [Settings](#settings). |
+| `lists` | list | no, from `api = 2` | The lists people can browse. See [Lists to browse](#lists-to-browse). |
+| `browse` | function | with `lists`, from `api = 2` | |
+| `settings` | list | no, from `api = 2` | What people can set. See [Settings](#settings). |
 
 Under `api = 1`, hon ignores the last three.
 
@@ -178,7 +182,8 @@ the series' chapters, in any order:
 ```
 
 - `id`: required. Handed back to `pages`.
-- `number`: required, a string or a number. See the output rules for the format.
+- `number`: required, a string or a number. See the output rules for the format. Novels
+  [can do without](#novel-sources).
 - `title`: optional.
 - `published`: optional, the release time as whole Unix seconds. `date.parse` returns that.
 
@@ -218,10 +223,71 @@ fetch_page = function(page)
 end,
 ```
 
+### Novel sources
+
+A plugin with `api = 3` and `kind = "novel"` has text to read, not images. It defines
+`text` instead of `pages`; everything else works the same, lists and settings included, with
+two differences in `chapters`:
+
+```lua
+return {
+  id = "example-novels",
+  name = "Example Novels",
+  lang = "en",
+  api = 3,
+  kind = "novel",
+
+  search = function(query) ... end,
+
+  chapters = function(novel)
+    return {
+      { id = "v1-prologue", volume = 1, title = "Prologue" },
+      { id = "v1-1", volume = 1, number = 1 },
+      { id = "v2-1", volume = 2, number = 1 },
+    }
+  end,
+
+  text = function(chapter)
+    local doc = util.get_html(BASE .. "/chapter/" .. chapter.id)
+    local body = doc:select_one(".chapter-content")
+    if not body then
+      error("no text in chapter " .. chapter.id, 0)
+    end
+    return body:html()
+  end,
+}
+```
+
+- `volume`: optional, a string or number in the same format as `number`. Give it when the site
+  sorts chapters into volumes, and always when numbers start over in each one: hon keeps one
+  chapter per volume and number. Anything else counts as no volume. Chapters without a volume
+  sort after those with one.
+- `number`: optional. A chapter without one, or with one that isn't a number (`"Extra"`), is
+  placed by where it is in your list: 0.01 after the chapter before it in its volume, or 0 when
+  it comes first. So return the list in the site's order, oldest or newest first, not shuffled.
+  When no chapter of a volume has a number, they count up from 1.
+
+`text(chapter)` gets `{ id = ..., number = ..., title = ..., volume = ... }`, where `volume` is `nil`
+without one. Return the chapter's HTML as a string of at most 2 MiB. Pass on what the site has
+inside its content element; hon takes the text out itself:
+
+- It keeps paragraphs, headings, bold, italics, quotes, lists, centered and right-aligned lines,
+  line breaks, scene breaks (`<hr>`, or a line such as `***`) and images. Two or more `<br>` in a
+  row start a new paragraph.
+- It drops scripts, styles, forms, embeds, and elements hidden with `hidden`, `display: none` or
+  `visibility: hidden` in their `style`. It doesn't know the site's stylesheets, so take out
+  adverts and lines hidden by a class yourself: `regex.replace` on the HTML works.
+- An image needs an absolute `http://`, `https://` or `//` address in `src`, `data-src`,
+  `data-lazy-src` or `data-original`. Others are left out. Images download like manga pages,
+  through `fetch_page` if you define it.
+- A chapter with nothing to read in it is an error.
+
+`hon source test --text <id>` passes your `id` with `number = "0"`, and no title or volume.
+
 ### Lists to browse
 
 A site's own lists, such as its most popular or latest series, show on hon-gui's Discover
-screen, under a tab with the source's name. Set `api = 2`, name the lists, and define
+screen, under a tab with the source's name. Set `api = 2` or higher, name the lists, and define
 `browse`:
 
 ```lua
@@ -274,7 +340,7 @@ Opening a series from a list opens it on that source: `chapters` gets its `id`, 
 ### Settings
 
 A plugin can have options people change in hon, such as which image server to use. Set
-`api = 2` and declare them:
+`api = 2` or higher and declare them:
 
 ```lua
 settings = {
@@ -351,11 +417,11 @@ hon checks everything a plugin returns, and fixes or refuses what it can't use:
 - **Chapter numbers.** Digits with an optional fractional part, such as `"12"`, `"10.5"` or
   `"007"`. Spaces around them are ignored, and a Lua number such as `12` or `10.5` works too.
   A chapter whose number is anything else (`"Extra"`, `"12a"`, `"-1"`, `"1e3"`) is dropped
-  without an error.
+  without an error, except in a novel.
 - **`published`.** Whole Unix seconds. Any other value, including a fractional number, is
   ignored.
-- **Sorting and duplicates.** hon sorts chapters by number itself and keeps one per number:
-  the first one in the order you returned them. Return them in any order, but put the
+- **Sorting and duplicates.** hon sorts chapters by number itself and keeps one per number
+  (and volume, for a novel): the first one in the order you returned them. Return them in any order, but put the
   version you want kept first when a site lists a number twice.
 - **`alt_titles`.** Only the first 32 are read; empty ones are dropped.
 - **`browse`.** `results` follows the rules for search results. A `cover` that isn't an
@@ -366,7 +432,7 @@ hon checks everything a plugin returns, and fixes or refuses what it can't use:
   is an error.
 - **Text budget.** hon copies at most 64 MiB of string data out of one call's result. Past
   that, the call fails.
-- **`fetch_page`** must return a string of at most 32 MiB.
+- **`fetch_page`** must return a string of at most 32 MiB, and **`text`** one of at most 2 MiB.
 
 ## The sandbox
 
@@ -572,7 +638,7 @@ date.parse("yesterday", "%Y-%m-%d")                  -- nil
 ```lua
 hon.version      -- this hon's version, such as "0.1.0"
 hon.browser_ua   -- a desktop browser's User-Agent, for sites that refuse other clients
-hon.settings     -- the plugin's settings, under api = 2; see Settings
+hon.settings     -- the plugin's settings, from api = 2; see Settings
 ```
 
 Requests send hon's own User-Agent (`hon/<version>`) unless the manifest or the request sets
@@ -596,7 +662,7 @@ log.debug("found " .. #results .. " results")   -- example: found 2 results
 | Time for each call | 60 s. Busy loops are stopped at the deadline too |
 | One HTTP request | 20 s |
 | HTTP response body | 32 MiB |
-| Strings returned to hon | 64 KiB each; `fetch_page` bytes up to 32 MiB |
+| Strings returned to hon | 64 KiB each; `text` up to 2 MiB, `fetch_page` bytes up to 32 MiB |
 | String data copied out of one call | 64 MiB |
 | Search results | 2,000; the rest are dropped |
 | `lists` | 16 |
@@ -643,7 +709,7 @@ lib/util.lua         modules the sources require
 An older hon can't run a plugin whose `api` it doesn't know. It lists that source as "needs a
 newer hon", and someone who already installed an earlier version keeps that one working. The
 repo's other sources are unaffected. So move a plugin to `api = 2` when it gets lists or
-settings, and leave the rest at `1`.
+settings, make it `3` when it's for novels, and leave the rest at `1`.
 
 ### `index.json`
 
@@ -682,6 +748,7 @@ settings, and leave the rest at `1`.
 | `name` | The repo's name in `hon repo list` and `hon source list`. `hon source index` keeps the name an existing `index.json` has, and otherwise uses the folder's name. |
 | `api` | The interface version the index was written for: the highest `api` of its sources. |
 | `sources[].id`, `name`, `version`, `lang`, `nsfw`, `api` | Copied from the plugin's manifest. hon decides what to list and install from these, before it runs the file. |
+| `sources[].kind` | `"novel"` for a novel source; left out for manga. |
 | `sources[].file` | The plugin's path, `sources/<name>.lua`. |
 | `sources[].sha256` | The file's SHA-256, in lowercase hex. |
 | `sources[].libs` | The `lib/<name>.lua` files the source requires. Each must be in `libs`. |
@@ -735,15 +802,17 @@ release, publish the old code under a higher `version`.
 hon source test <file.lua> --search <query>
 hon source test <file.lua> --chapters <manga-id>
 hon source test <file.lua> --pages <chapter-id>
+hon source test <file.lua> --text <chapter-id>
 hon source test <file.lua> --browse <list-id> [--from <next>]
 ```
 
 It loads a plugin file without installing it, runs one function, and prints the result as
 hon reads it: after the output rules, so chapters come out sorted, de-duplicated, and
 without the ones whose number didn't parse. Search prints `id  title  url`, chapters
-`number  id  title`, and pages one URL per line. Browse prints `id  title  url  cover`, then
-`next: ` with where the next page starts, or `end of the list`. `log.debug` lines go to
-stderr.
+`number  id  title` (`3:7` is volume 3, chapter 7), and pages one URL per line. Text prints
+as hon will show it, headings with `#` and images as `![alt](url)`. Browse prints
+`id  title  url  cover`, then `next: ` with where the next page starts, or `end of the list`.
+`log.debug` lines go to stderr.
 
 Pass that `next` to `--from` to read on. A whole number reaches the plugin as a number,
 anything else as a string.

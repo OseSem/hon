@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use hon_core::db::kind_of;
 use hon_core::model::{ChapterNo, ChapterRef, MangaRef, SourceId};
 use hon_core::search::{SourceSummary, TitleGroup};
 use serde::{Deserialize, Serialize};
@@ -96,7 +97,7 @@ pub async fn load(dir: PathBuf, series: i64) -> Option<TitleGroup> {
             chapters.push(ChapterRef {
                 source: source.clone(),
                 id: c.id,
-                number: ChapterNo::parse(&c.number)?,
+                number: ChapterNo::parse_key(&c.number)?,
                 title: c.title,
                 published,
             });
@@ -114,6 +115,7 @@ pub async fn load(dir: PathBuf, series: i64) -> Option<TitleGroup> {
         return None;
     }
     Some(TitleGroup {
+        kind: kind_of(series),
         keys: saved.keys,
         title: saved.title,
         sources,
@@ -146,6 +148,7 @@ mod tests {
             url: "https://example.org/m".into(),
         };
         let group = TitleGroup {
+            kind: hon_core::model::Kind::Manga,
             keys: vec!["blue box".into(), "ao no hako".into()],
             title: "Blue Box".into(),
             sources: vec![SourceSummary::new(manga.clone(), chapters.clone())],

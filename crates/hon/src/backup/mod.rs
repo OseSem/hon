@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use hon_core::backup::{self as core, CONFIG, Contents, GUI, Library, Manifest, SavedRepo};
-use hon_core::db::{Db, Mode};
+use hon_core::db::{Db, Ids, Mode, kind_of};
+use hon_core::model::Kind;
 use hon_core::plugins::runtime::display_text;
 use hon_core::plugins::store::{Store, Wanted, network_path};
 use serde::{Deserialize, Serialize};
@@ -35,8 +36,11 @@ const BEFORE: &str = "before-restore-";
 struct Gui {
     /// Only what's picked in the settings; see [`Prefs::settings_only`].
     settings: Prefs,
-    /// By the series' primary key.
+    /// By the manga's primary key.
     series: BTreeMap<String, SeriesPrefs>,
+    /// The same for the novels, which may have the keys of manga.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    novels: BTreeMap<String, SeriesPrefs>,
     /// AniList entries already taken into the library once.
     tracked_lists: BTreeMap<String, BTreeSet<i64>>,
 }
@@ -190,20 +194,27 @@ fn current_config(paths: &Paths) -> anyhow::Result<Option<(String, ConfigFile)>>
 
 fn save_gui(prefs: Prefs, keys: &HashMap<i64, String>) -> Gui {
     let settings = prefs.settings_only();
-    let mut series: BTreeMap<String, SeriesPrefs> = BTreeMap::new();
+    let mut by_id: BTreeMap<i64, SeriesPrefs> = BTreeMap::new();
     for (id, marks) in prefs.bookmarks {
-        if let Some(key) = keys.get(&id) {
-            series.entry(key.clone()).or_default().bookmarks = marks;
-        }
+        by_id.entry(id).or_default().bookmarks = marks;
     }
     for (id, mode) in prefs.series_modes {
+        by_id.entry(id).or_default().mode = Some(mode);
+    }
+    let (mut series, mut novels) = (BTreeMap::new(), BTreeMap::new());
+    for (id, prefs) in by_id {
         if let Some(key) = keys.get(&id) {
-            series.entry(key.clone()).or_default().mode = Some(mode);
+            let of = match kind_of(id) {
+                Kind::Manga => &mut series,
+                Kind::Novel => &mut novels,
+            };
+            of.insert(key.clone(), prefs);
         }
     }
     Gui {
         settings,
         series,
+        novels,
         tracked_lists: prefs.tracked_lists,
     }
 }
@@ -266,7 +277,7 @@ impl Backup {
 
     /// "110 series".
     pub fn series_count(&self) -> String {
-        format!("{} series", self.library.series.len())
+        format!("{} series", self.library.all_series().count())
     }
 
     /// The day it was made, as "14 Dec 2026".
@@ -282,7 +293,7 @@ impl Backup {
 
     /// Whether any series in it is linked to a tracker.
     pub fn has_links(&self) -> bool {
-        self.library.series.iter().any(|s| !s.links.is_empty())
+        self.library.all_series().any(|s| !s.links.is_empty())
     }
 
     /// Whether it has any settings to restore.
@@ -394,34 +405,39 @@ impl Backup {
     fn restored_prefs(
         &self,
         ours: Prefs,
-        ids: &HashMap<String, i64>,
+        ids: &Ids,
         mode: Mode,
         settings: bool,
         paths: &Paths,
         skipped: &mut Vec<String>,
     ) -> Prefs {
         let mut prefs = ours;
+        // A backup from before novels leaves the ones here, so what's kept for them too.
+        let stays = |id: &i64| self.library.novels.is_none() && kind_of(*id) == Kind::Novel;
         if mode == Mode::Replace {
-            let kept: BTreeSet<i64> = ids.values().copied().collect();
+            let restored: BTreeSet<i64> = ids.values().copied().collect();
+            let kept = |id: &i64| restored.contains(id) || stays(id);
             let shown = prefs
                 .active_tab
                 .and_then(|i| prefs.open_tabs.get(i))
                 .map(|t| t.series);
-            prefs.bookmarks.retain(|id, _| kept.contains(id));
-            prefs.series_modes.retain(|id, _| kept.contains(id));
-            prefs.open_tabs.retain(|t| kept.contains(&t.series));
+            prefs.bookmarks.retain(|id, _| kept(id));
+            prefs.series_modes.retain(|id, _| kept(id));
+            prefs.open_tabs.retain(|t| kept(&t.series));
             prefs.active_tab = prefs.open_tabs.iter().position(|t| Some(t.series) == shown);
         }
         let Some(gui) = &self.gui else {
             return prefs;
         };
         if mode == Mode::Replace {
-            prefs.bookmarks.clear();
-            prefs.series_modes.clear();
+            prefs.bookmarks.retain(|id, _| stays(id));
+            prefs.series_modes.retain(|id, _| stays(id));
             prefs.tracked_lists.clear();
         }
-        for (key, theirs) in &gui.series {
-            let Some(&id) = ids.get(key) else {
+        let manga = gui.series.iter().map(|(key, s)| (Kind::Manga, key, s));
+        let novels = gui.novels.iter().map(|(key, s)| (Kind::Novel, key, s));
+        for (kind, key, theirs) in manga.chain(novels) {
+            let Some(&id) = ids.get(&(kind, key.clone())) else {
                 continue;
             };
             if let Some(mode) = theirs.mode {
@@ -465,7 +481,8 @@ impl Backup {
 
 fn read_gui(text: &str) -> anyhow::Result<Gui> {
     let mut gui: Gui = serde_json::from_str(text)?;
-    let marks = gui.series.values().flat_map(|s| &s.bookmarks);
+    let series = gui.series.values().chain(gui.novels.values());
+    let marks = series.flat_map(|s| &s.bookmarks);
     for mark in marks {
         if mark.chapter.len() > 32 || mark.chapter.chars().any(char::is_control) {
             bail!("a bookmark has an invalid chapter");
@@ -473,6 +490,7 @@ fn read_gui(text: &str) -> anyhow::Result<Gui> {
     }
     gui.settings = gui.settings.settings_only();
     gui.settings.reader = gui.settings.reader.in_range();
+    gui.settings.text = gui.settings.text.clamped();
     Ok(gui)
 }
 

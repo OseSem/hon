@@ -10,6 +10,7 @@ use hon::commands::Ctx;
 use hon::config::{Config, Paths};
 use hon_core::db::Db;
 use hon_core::local::LocalSource;
+use hon_core::model::Kind;
 use hon_core::plugins::runtime::sha256_hex;
 use hon_core::plugins::store::Store;
 use serde_json::json;
@@ -28,6 +29,8 @@ const LANTERN: &str = r#"return {
     chapters = function() return {} end,
     pages = function() return {} end,
 }"#;
+/// What makes a plugin one for novels.
+const NOVELS: &str = r#"api = 3, kind = "novel""#;
 const PER_PAGE: usize = 30;
 const PAGES: usize = 3;
 
@@ -195,8 +198,13 @@ fn repo(site: &Site, harbor: &str) -> TempDir {
     ] {
         let file = format!("sources/{id}.lua");
         std::fs::write(dir.path().join(&file), code).unwrap();
+        let (api, kind) = match code.contains(NOVELS) {
+            true => (3, "novel"),
+            false => (api, "manga"),
+        };
         listed.push(json!({
             "id": id, "name": name, "version": 1, "lang": "en", "nsfw": false, "api": api,
+            "kind": kind,
             "file": file, "sha256": sha256_hex(code.as_bytes()), "libs": [],
         }));
     }
@@ -273,6 +281,7 @@ fn start(out: &Path, home: &Path, repo: Option<&Path>) -> Harness {
         covers: Covers::new(home.join("covers")),
         settings: settings::Store::new(home),
         local,
+        novels: Arc::new(hon_core::novels::LocalNovels::new(config.local_roots())),
         paths,
         config,
     };
@@ -455,6 +464,41 @@ fn a_listed_series_opens_on_its_source() {
     assert_eq!(shelf(&h, "popular").entries().len(), PER_PAGE);
 }
 
+/// What a source of novels lists is a novel, apart from a manga of the same name.
+#[test]
+fn a_listed_novel_opens_as_one_with_its_own_cover() {
+    let novels = HARBOR.replace("api = 2", NOVELS).replace(
+        "pages = function()",
+        "text = function() return '<p>Hi</p>' end, unused = function()",
+    );
+    assert!(novels.contains("text = function"));
+    let Setup {
+        mut h,
+        site: _site,
+        dirs,
+    } = setup_with(Path::new(""), &novels);
+    let manga = {
+        let db = &h.app.ctx.as_ref().unwrap().db;
+        let manga = db.series(&[title(7).to_lowercase()], &title(7)).unwrap().id;
+        db.add_to_library(manga).unwrap();
+        manga
+    };
+    let id = open_and_add(&mut h, 7);
+    assert_ne!(id, manga);
+    let view = &h.app.tab().unwrap().series;
+    assert_eq!(view.series.kind(), Kind::Novel);
+    assert_eq!(view.chapters().len(), 2);
+    assert_eq!(view.failed, None);
+    assert!(h.app.in_library(id) && h.app.in_library(manga));
+
+    let image = |kind| h.app.cover(kind, &title(7)).and_then(|c| c.image.clone());
+    assert!(image(Kind::Novel).is_some(), "the source's cover");
+    assert!(image(Kind::Manga).is_none(), "isn't the manga's");
+    drop(h);
+    let h = start(Path::new(""), dirs[0].path(), None);
+    assert!(h.app.cover(Kind::Novel, &title(7)).is_some(), "it's kept");
+}
+
 #[test]
 fn a_setting_changed_reads_the_source_afresh() {
     let Setup {
@@ -557,7 +601,11 @@ fn anilist_knows(home: &Path, with: &[usize], without: &[usize]) {
 fn a_sources_cover_stays_with_its_series() {
     let Setup { mut h, site, dirs } = setup(Path::new(""));
     let home = dirs[0].path();
-    let shown = |h: &Harness, n: usize| h.app.cover(&title(n)).and_then(|c| c.image.clone());
+    let shown = |h: &Harness, n: usize| {
+        h.app
+            .cover(Kind::Manga, &title(n))
+            .and_then(|c| c.image.clone())
+    };
     let from = |n: usize, ending: &str| Some(Picture::from_path(kept(home, n, ending)));
 
     // AniList is off. One series has no cover, another one that's no image.
@@ -597,7 +645,11 @@ fn anilists_cover_comes_before_the_sources() {
     anilist_knows(home, &[8], &[7, 3, 12]);
     h.send(Message::Pref(Pref::Covers(true)));
     open_and_add(&mut h, 8);
-    let image = |h: &Harness, n: usize| h.app.cover(&title(n)).and_then(|c| c.image.clone());
+    let image = |h: &Harness, n: usize| {
+        h.app
+            .cover(Kind::Manga, &title(n))
+            .and_then(|c| c.image.clone())
+    };
     let anilists = Some(Picture::from_path(kept(home, 8, "png")));
     assert_eq!(image(&h, 8), anilists);
     assert!(!kept(home, 8, "source.jpg").exists(), "not even fetched");
@@ -741,7 +793,11 @@ fn anilist_fills_in_missing_covers() {
     say(&mut h, Msg::Tab(Some("harbor".into())));
     say(&mut h, Msg::Shown(at("popular"), 0..15));
     assert_eq!(site.covers(), FIRST_SEEN - 2, "the site has the others");
-    let art = |h: &Harness, title: &str| h.app.cover(title).and_then(|c| c.image.clone());
+    let art = |h: &Harness, title: &str| {
+        h.app
+            .cover(Kind::Manga, title)
+            .and_then(|c| c.image.clone())
+    };
     assert!(art(&h, "Berserk").is_some(), "none given");
     assert!(art(&h, "Vagabond").is_some(), "not an image");
     assert!(art(&h, UNKNOWN).is_none());

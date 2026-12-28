@@ -25,11 +25,10 @@ const FAN_WORKS: [&str; 2] = [
 ];
 const QUERY: &str = "query ($q: String, $ids: [Int], $n: Int) {
   found: Page(perPage: $n) {
-    media(search: $q, type: MANGA, sort: POPULARITY_DESC, isAdult: false,
-          format_not_in: [NOVEL]) { ...m }
+    media(search: $q, type: MANGA, sort: POPULARITY_DESC, isAdult: false) { ...m }
   }
   linked: Page(perPage: $n) {
-    media(id_in: $ids, type: MANGA, isAdult: false, format_not_in: [NOVEL]) { ...m }
+    media(id_in: $ids, type: MANGA, isAdult: false) { ...m }
   }
 }
 fragment m on Media {
@@ -45,7 +44,7 @@ fragment m on Media {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Suggestion {
     pub title: String,
-    /// manga, manhwa, manhua or one-shot.
+    /// manga, manhwa, manhua, one-shot or novel.
     pub kind: &'static str,
     pub year: Option<i32>,
 }
@@ -244,6 +243,7 @@ impl AlMedia {
         let title = self.title.english.clone().or(self.title.romaji.clone())?;
         let kind = match (self.format.as_deref(), self.country.as_deref()) {
             (Some("ONE_SHOT"), _) => "one-shot",
+            (Some("NOVEL"), _) => "novel",
             (_, Some("KR")) => "manhwa",
             (_, Some("CN" | "TW")) => "manhua",
             _ => "manga",

@@ -9,9 +9,11 @@ use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
     ParentElement, SharedString, Styled, div, list, point, px,
 };
-use hon_core::model::ChapterNo;
+use hon_core::model::{ChapterNo, Kind};
 
-use super::common::{art, column, cover_color, day_label, day_of, relative, row, time_of, tip};
+use super::common::{
+    art, column, cover_color, day_label, day_of, place, relative, row, time_of, tip,
+};
 use super::downloads::percent;
 use super::{CONTENT_MAX, COVER_RATIO};
 use crate::downloads::State as DownloadState;
@@ -90,7 +92,7 @@ pub fn updates(app: &App) -> AnyElement {
             ));
             day = Some(this);
         }
-        let mut name = format!("Chapter {}", new.chapter);
+        let mut name = place(new.chapter);
         if let Some(t) = new
             .title
             .as_deref()
@@ -114,7 +116,7 @@ pub fn updates(app: &App) -> AnyElement {
             found_at: new.found_at,
             read: new.read,
             fetch,
-            art: Art::of(app, &new.series.title),
+            art: Art::of(app, new.series.kind(), &new.series.title),
         };
         items.push((
             Item::Chapter(Box::new(line)),
@@ -273,10 +275,10 @@ pub(super) struct Art {
 }
 
 impl Art {
-    pub(super) fn of(app: &App, title: &str) -> Art {
+    pub(super) fn of(app: &App, kind: Kind, title: &str) -> Art {
         Art {
-            image: app.cover(title).and_then(|c| c.image.clone()),
-            color: cover_color(app, title),
+            image: app.cover(kind, title).and_then(|c| c.image.clone()),
+            color: cover_color(app, kind, title),
             letter: title
                 .chars()
                 .find(|c| c.is_alphanumeric())

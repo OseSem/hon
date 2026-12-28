@@ -6,13 +6,14 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::Context;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
-use super::{Db, NewSeries, Progress};
+use super::{Category, Db, FIRST_NOVEL, NewSeries, Progress};
 use crate::backup::{
     Library, SavedCategories, SavedChapter, SavedLink, SavedNewSeries, SavedProgress, SavedRepo,
     SavedSeries, SavedSource,
 };
 use crate::local;
-use crate::model::ChapterNo;
+use crate::model::{ChapterNo, Kind};
+use crate::novels;
 
 /// What restoring does with the series already here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,14 +49,21 @@ impl Settings {
 
 /// A restore that isn't final yet: dropped before `commit`, the database is as it was.
 pub struct Restore<'a> {
-    tx: Transaction<'a>,
-    /// The id here of each series in the backup, by its primary key there.
-    pub ids: HashMap<String, i64>,
+    manga: Transaction<'a>,
+    novels: Transaction<'a>,
+    pub ids: Ids,
 }
+
+/// The id here of each series in the backup, by its kind and primary key there.
+pub type Ids = HashMap<(Kind, String), i64>;
 
 impl Restore<'_> {
     pub fn commit(self) -> anyhow::Result<()> {
-        self.tx.commit().context("saving the restored library")
+        // Both files are written and locked by now, so the second hardly ever fails alone.
+        self.novels.commit().context("saving the restored novels")?;
+        self.manga
+            .commit()
+            .context("saving the restored manga; the novels were restored")
     }
 }
 
@@ -63,122 +71,11 @@ impl Db {
     /// Everything a backup keeps of the database, all as of one moment, whatever another hon
     /// writes meanwhile. Progress waiting to be sent to a tracker isn't part of it.
     pub fn save_library(&self) -> anyhow::Result<Library> {
-        let tx = self.conn.unchecked_transaction()?;
-        let mut series: Vec<SavedSeries> = Vec::new();
-        let mut at: HashMap<i64, usize> = HashMap::new();
-        {
-            let mut stmt = tx.prepare(
-                "SELECT s.id, s.key, s.title, l.added_at
-                 FROM series s LEFT JOIN library l ON l.series_id = s.id ORDER BY s.id",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                at.insert(r.get(0)?, series.len());
-                series.push(SavedSeries {
-                    key: r.get(1)?,
-                    title: r.get(2)?,
-                    added_at: r.get(3)?,
-                    ..SavedSeries::default()
-                });
-            }
-        }
-        each(
-            &tx,
-            "SELECT series_id, key FROM series_alias ORDER BY key",
-            |id, r| {
-                let key: String = r.get(1)?;
-                if let Some(s) = at.get(&id).map(|&i| &mut series[i])
-                    && key != s.key
-                {
-                    s.aliases.push(key);
-                }
-                Ok(())
-            },
-        )?;
-        each(
-            &tx,
-            "SELECT series_id, chapter, read, last_page, page_count, source, updated_at
-             FROM chapter_progress ORDER BY series_id, CAST(chapter AS REAL)",
-            |id, r| {
-                let progress = SavedProgress {
-                    chapter: r.get(1)?,
-                    read: r.get(2)?,
-                    last_page: r.get(3)?,
-                    page_count: r.get(4)?,
-                    source: r.get(5)?,
-                    updated_at: r.get(6)?,
-                };
-                if let Some(&i) = at.get(&id) {
-                    series[i].progress.push(progress);
-                }
-                Ok(())
-            },
-        )?;
-        each(
-            &tx,
-            "SELECT series_id, source, manga_id, title, url FROM series_source
-             ORDER BY series_id, source",
-            |id, r| {
-                let source = SavedSource {
-                    source: r.get(1)?,
-                    id: r.get(2)?,
-                    title: r.get(3)?,
-                    url: r.get(4)?,
-                };
-                if let Some(&i) = at.get(&id) {
-                    series[i].sources.push(source);
-                }
-                Ok(())
-            },
-        )?;
-        each(
-            &tx,
-            "SELECT series_id, chapter, title, published, found_at, source, source_chapter
-             FROM series_chapter ORDER BY series_id, CAST(chapter AS REAL)",
-            |id, r| {
-                let chapter = SavedChapter {
-                    chapter: r.get(1)?,
-                    title: r.get(2)?,
-                    published: r.get(3)?,
-                    found_at: r.get(4)?,
-                    source: r.get(5)?,
-                    id: r.get(6)?,
-                };
-                if let Some(&i) = at.get(&id) {
-                    series[i].chapters.push(chapter);
-                }
-                Ok(())
-            },
-        )?;
-        each(
-            &tx,
-            "SELECT series_id, tracker, account, remote_id, title FROM track_link
-             ORDER BY series_id, tracker, account",
-            |id, r| {
-                let link = SavedLink {
-                    tracker: r.get(1)?,
-                    account: r.get(2)?,
-                    remote_id: r.get(3)?,
-                    title: r.get(4)?,
-                };
-                if let Some(&i) = at.get(&id) {
-                    series[i].links.push(link);
-                }
-                Ok(())
-            },
-        )?;
-        each(
-            &tx,
-            "SELECT s.series_id, c.name FROM series_category s
-             JOIN category c ON c.id = s.category_id ORDER BY c.position, c.id",
-            |id, r| {
-                let name = r.get(1)?;
-                if let Some(&i) = at.get(&id) {
-                    series[i].categories.push(name);
-                }
-                Ok(())
-            },
-        )?;
+        let manga = self.conn.unchecked_transaction()?;
+        let novels = self.novels.unchecked_transaction()?;
+        let all = self.categories()?;
+        let series = save_series(&manga, &all)?;
+        let novels = save_series(&novels, &all)?;
         let installed = self.plugin_sources()?;
         let mut repos = Vec::new();
         for repo in self.plugin_repos()? {
@@ -201,6 +98,7 @@ impl Db {
         }
         Ok(Library {
             series,
+            novels: Some(novels),
             repos,
             categories: Some(self.save_categories()?),
         })
@@ -233,9 +131,16 @@ impl Db {
 
     /// The primary key of every series, by its id here.
     pub fn series_keys(&self) -> anyhow::Result<HashMap<i64, String>> {
-        let mut stmt = self.conn.prepare("SELECT id, key FROM series")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut keys = HashMap::new();
+        for conn in self.both() {
+            let mut stmt = conn.prepare("SELECT id, key FROM series")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for row in rows {
+                let (id, key) = row?;
+                keys.insert(id, key);
+            }
+        }
+        Ok(keys)
     }
 
     /// Puts `library`'s series and categories back, and the settings of sources that are here,
@@ -252,65 +157,95 @@ impl Db {
         roots: &[PathBuf],
     ) -> anyhow::Result<Restore<'_>> {
         // Immediate, so another hon's write can't come between what's read and written here.
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
-            .context("another hon is using the library")?;
+        let begin = |conn| {
+            Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+                .context("another hon is using the library")
+        };
+        let (manga, novels) = (begin(&self.conn)?, begin(&self.novels)?);
+        let mut ids = Ids::new();
+        // A backup that knows nothing of categories leaves the series here in theirs.
+        let keep = library.categories.is_none();
+        self.restore_all(Kind::Manga, &library.series, mode, keep, roots, &mut ids)?;
+        // One from before novels leaves those here alone.
+        if let Some(saved) = &library.novels {
+            self.restore_all(Kind::Novel, saved, mode, keep, roots, &mut ids)?;
+        }
+        if let Some(saved) = &library.categories {
+            self.restore_categories(saved, library, &ids, mode, settings)?;
+        }
+        self.restore_source_settings(&library.repos, mode, settings)?;
+        Ok(Restore { manga, novels, ids })
+    }
+
+    /// Puts back the series of one kind, and adds their ids here to `ids`. With
+    /// `keep_categories`, a replace leaves the ones it finds here in their categories.
+    fn restore_all(
+        &self,
+        kind: Kind,
+        saved: &[SavedSeries],
+        mode: Mode,
+        keep_categories: bool,
+        roots: &[PathBuf],
+        ids: &mut Ids,
+    ) -> anyhow::Result<()> {
+        let conn = self.of(kind);
         // New series get ids never used before: an id a hon still holds must not come to
         // mean another series.
-        let mut next: i64 =
-            tx.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM series", [], |r| {
-                r.get(0)
-            })?;
-        let mut ids = HashMap::new();
+        let first = match kind {
+            Kind::Manga => 1,
+            Kind::Novel => FIRST_NOVEL,
+        };
+        let mut next: i64 = conn.query_row(
+            "SELECT MAX(?1, COALESCE(MAX(id), 0) + 1) FROM series",
+            [first],
+            |r| r.get(0),
+        )?;
         let mut used = HashSet::new();
         let mut found = Vec::new();
-        for s in &library.series {
-            let id = self.find_series(&s.keys())?;
+        for s in saved {
+            let id = self.find_series_of(kind, &s.keys())?;
             // Two series there can be one here. A merge puts them together; a replace keeps
             // them apart, as the backup has them.
             found.push(id.filter(|&id| used.insert(id) || mode == Mode::Merge));
         }
         let mut in_categories: Vec<(i64, i64)> = Vec::new();
         if mode == Mode::Replace {
-            if library.categories.is_none() {
-                let mut stmt = tx.prepare("SELECT series_id, category_id FROM series_category")?;
+            if keep_categories {
+                let mut stmt =
+                    conn.prepare("SELECT series_id, category_id FROM series_category")?;
                 let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 in_categories = rows.collect::<Result<_, _>>()?;
             }
-            tx.execute_batch(
+            conn.execute_batch(
                 "DELETE FROM series_category; DELETE FROM track_hold; DELETE FROM track_queue; DELETE FROM track_link;
                  DELETE FROM series_chapter; DELETE FROM series_source; DELETE FROM library;
                  DELETE FROM chapter_progress; DELETE FROM series_alias; DELETE FROM series;",
             )?;
         }
-        for (s, found) in library.series.iter().zip(found) {
+        for (s, found) in saved.iter().zip(found) {
             let id = found.unwrap_or_else(|| {
                 next += 1;
                 next - 1
             });
             if found.is_none() || mode == Mode::Replace {
-                tx.execute(
+                conn.execute(
                     "INSERT INTO series (id, key, title) VALUES (?1, ?2, ?3)",
                     params![id, s.key, s.title],
                 )?;
             }
             let changed = self.restore_series(id, s, roots)?;
             if changed || mode == Mode::Replace {
-                tx.execute(
+                conn.execute(
                     "INSERT OR IGNORE INTO track_hold (series_id) VALUES (?1)",
                     [id],
                 )?;
             }
-            ids.insert(s.key.clone(), id);
+            ids.insert((kind, s.key.clone()), id);
         }
-        // A backup that knows nothing of categories leaves the series here in theirs.
         for (series, category) in in_categories.iter().filter(|(id, _)| used.contains(id)) {
-            put_in(&tx, *series, *category)?;
+            put_in(conn, *series, *category)?;
         }
-        if let Some(saved) = &library.categories {
-            self.restore_categories(saved, &library.series, &ids, mode, settings)?;
-        }
-        self.restore_source_settings(&library.repos, mode, settings)?;
-        Ok(Restore { tx, ids })
+        Ok(())
     }
 
     /// A merge adds the backup's categories after the ones here, and its series to them. A
@@ -318,8 +253,8 @@ impl Db {
     fn restore_categories(
         &self,
         saved: &SavedCategories,
-        series: &[SavedSeries],
-        ids: &HashMap<String, i64>,
+        library: &Library,
+        ids: &Ids,
         mode: Mode,
         settings: Settings,
     ) -> anyhow::Result<()> {
@@ -361,18 +296,24 @@ impl Db {
                         "INSERT INTO category (id, name, position) VALUES (?1, ?2, ?3)",
                         params![next, name, position],
                     )?;
+                    self.empty_of_novels(next)?;
                     known.insert(name.to_lowercase(), next);
                     next += 1;
                 }
             }
         }
-        for s in series {
-            for name in &s.categories {
-                if let (Some(series), Some(category)) =
-                    (ids.get(&s.key), known.get(&name.to_lowercase()))
-                {
-                    put_in(&self.conn, *series, *category)?;
-                }
+        let manga = library.series.iter().map(|s| (Kind::Manga, s));
+        let novels = library.novels.iter().flatten().map(|s| (Kind::Novel, s));
+        for (kind, s) in manga.chain(novels) {
+            let Some(&series) = ids.get(&(kind, s.key.clone())) else {
+                continue;
+            };
+            for category in s
+                .categories
+                .iter()
+                .filter_map(|n| known.get(&n.to_lowercase()))
+            {
+                put_in(self.of(kind), series, *category)?;
             }
         }
         if settings.takes(mode, unset) {
@@ -430,7 +371,7 @@ impl Db {
     /// whether that's news to a tracker: chapters read, a link, or a place in the library.
     fn restore_series(&self, id: i64, s: &SavedSeries, roots: &[PathBuf]) -> anyhow::Result<bool> {
         let run = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> anyhow::Result<bool> {
-            Ok(self.conn.prepare_cached(sql)?.execute(params)? > 0)
+            Ok(self.at(id).prepare_cached(sql)?.execute(params)? > 0)
         };
         for key in s.keys() {
             run(
@@ -460,7 +401,7 @@ impl Db {
         }
         let here = self.progress(id)?;
         for theirs in &s.progress {
-            let chapter = ChapterNo::parse(&theirs.chapter)
+            let chapter = ChapterNo::parse_key(&theirs.chapter)
                 .with_context(|| format!("{:?} is not a chapter number", theirs.chapter))?;
             let ours = here.get(&chapter);
             let p = merged(ours, theirs);
@@ -483,15 +424,15 @@ impl Db {
                 ],
             )?;
         }
-        let here = |source: &str, path: &str| source != local::SLUG || within(roots, path);
-        for m in s.sources.iter().filter(|m| here(&m.source, &m.id)) {
+        let here = |path: Option<&str>| path.is_none_or(|path| within(roots, path));
+        for m in s.sources.iter().filter(|m| here(source_file(m))) {
             run(
                 "INSERT OR IGNORE INTO series_source (series_id, source, manga_id, title, url)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 &[&id, &m.source, &m.id, &m.title, &m.url],
             )?;
         }
-        for c in s.chapters.iter().filter(|c| here(&c.source, &c.id)) {
+        for c in s.chapters.iter().filter(|c| here(chapter_file(c))) {
             run(
                 "INSERT OR IGNORE INTO series_chapter
                    (series_id, chapter, title, published, found_at, source, source_chapter)
@@ -509,6 +450,132 @@ impl Db {
         }
         Ok(changed)
     }
+}
+
+/// Every series in one of the two files, with all a backup keeps of it.
+fn save_series(tx: &Transaction<'_>, categories: &[Category]) -> anyhow::Result<Vec<SavedSeries>> {
+    let mut series: Vec<SavedSeries> = Vec::new();
+    let mut at: HashMap<i64, usize> = HashMap::new();
+    let mut in_categories: HashMap<usize, HashSet<i64>> = HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT s.id, s.key, s.title, l.added_at
+             FROM series s LEFT JOIN library l ON l.series_id = s.id ORDER BY s.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            at.insert(r.get(0)?, series.len());
+            series.push(SavedSeries {
+                key: r.get(1)?,
+                title: r.get(2)?,
+                added_at: r.get(3)?,
+                ..SavedSeries::default()
+            });
+        }
+    }
+    each(
+        tx,
+        "SELECT series_id, key FROM series_alias ORDER BY key",
+        |id, r| {
+            let key: String = r.get(1)?;
+            if let Some(s) = at.get(&id).map(|&i| &mut series[i])
+                && key != s.key
+            {
+                s.aliases.push(key);
+            }
+            Ok(())
+        },
+    )?;
+    each(
+        tx,
+        "SELECT series_id, chapter, read, last_page, page_count, source, updated_at
+         FROM chapter_progress ORDER BY series_id, CAST(chapter AS REAL),
+                  CAST(substr(chapter, instr(chapter, ':') + 1) AS REAL)",
+        |id, r| {
+            let progress = SavedProgress {
+                chapter: r.get(1)?,
+                read: r.get(2)?,
+                last_page: r.get(3)?,
+                page_count: r.get(4)?,
+                source: r.get(5)?,
+                updated_at: r.get(6)?,
+            };
+            if let Some(&i) = at.get(&id) {
+                series[i].progress.push(progress);
+            }
+            Ok(())
+        },
+    )?;
+    each(
+        tx,
+        "SELECT series_id, source, manga_id, title, url FROM series_source
+         ORDER BY series_id, source",
+        |id, r| {
+            let source = SavedSource {
+                source: r.get(1)?,
+                id: r.get(2)?,
+                title: r.get(3)?,
+                url: r.get(4)?,
+            };
+            if let Some(&i) = at.get(&id) {
+                series[i].sources.push(source);
+            }
+            Ok(())
+        },
+    )?;
+    each(
+        tx,
+        "SELECT series_id, chapter, title, published, found_at, source, source_chapter
+         FROM series_chapter ORDER BY series_id, CAST(chapter AS REAL),
+                  CAST(substr(chapter, instr(chapter, ':') + 1) AS REAL)",
+        |id, r| {
+            let chapter = SavedChapter {
+                chapter: r.get(1)?,
+                title: r.get(2)?,
+                published: r.get(3)?,
+                found_at: r.get(4)?,
+                source: r.get(5)?,
+                id: r.get(6)?,
+            };
+            if let Some(&i) = at.get(&id) {
+                series[i].chapters.push(chapter);
+            }
+            Ok(())
+        },
+    )?;
+    each(
+        tx,
+        "SELECT series_id, tracker, account, remote_id, title FROM track_link
+         ORDER BY series_id, tracker, account",
+        |id, r| {
+            let link = SavedLink {
+                tracker: r.get(1)?,
+                account: r.get(2)?,
+                remote_id: r.get(3)?,
+                title: r.get(4)?,
+            };
+            if let Some(&i) = at.get(&id) {
+                series[i].links.push(link);
+            }
+            Ok(())
+        },
+    )?;
+    each(
+        tx,
+        "SELECT series_id, category_id FROM series_category",
+        |id, r| {
+            let category = r.get(1)?;
+            if let Some(&i) = at.get(&id) {
+                in_categories.entry(i).or_default().insert(category);
+            }
+            Ok(())
+        },
+    )?;
+    for (i, of) in in_categories {
+        let of = categories.iter().filter(|c| of.contains(&c.id));
+        series[i].categories = of.map(|c| c.name.clone()).collect();
+    }
+    Ok(series)
 }
 
 fn put_in(conn: &Connection, series: i64, category: i64) -> rusqlite::Result<()> {
@@ -556,6 +623,24 @@ fn merged(ours: Option<&Progress>, theirs: &SavedProgress) -> Progress {
         page_count: page.page_count,
         source: page.source.clone(),
         updated_at: ours.updated_at.max(theirs.updated_at),
+    }
+}
+
+/// The file or folder a series is read from; `None` when that's a site.
+fn source_file(m: &SavedSource) -> Option<&str> {
+    match m.source.as_str() {
+        local::SLUG => Some(&m.id),
+        // Its id is the title: the address is where the book is.
+        novels::SLUG => Some(&m.url),
+        _ => None,
+    }
+}
+
+fn chapter_file(c: &SavedChapter) -> Option<&str> {
+    match c.source.as_str() {
+        local::SLUG => Some(&c.id),
+        novels::SLUG => Some(c.id.split_once(':').map_or("", |(_, path)| path)),
+        _ => None,
     }
 }
 

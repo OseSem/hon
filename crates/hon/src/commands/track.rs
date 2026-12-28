@@ -19,7 +19,7 @@ use hon_core::track::anilist::{AUTHORIZE_URL, AniList, ENDPOINT};
 use hon_core::track::login::{self, Login};
 use hon_core::track::sync::Syncer;
 use hon_core::track::{
-    ANILIST, Match, TrackError, Tracker, apply_remote, local_number, queue_local,
+    ANILIST, Match, TrackError, Tracker, Unit, apply_remote, local_number, queue_local,
 };
 
 /// How long opening a series waits for AniList before going on without it.
@@ -131,8 +131,10 @@ pub fn match_line(m: &Match) -> String {
     if let Some(year) = m.year {
         parts.push(year.to_string());
     }
-    if let Some(chapters) = m.chapters {
-        parts.push(format!("{chapters} ch"));
+    match (m.chapters, m.volumes) {
+        (Some(chapters), _) => parts.push(format!("{chapters} ch")),
+        (None, Some(volumes)) => parts.push(format!("{volumes} vol")),
+        (None, None) => {}
     }
     parts.join(" · ")
 }
@@ -217,7 +219,7 @@ pub fn take_in(
 ) -> anyhow::Result<()> {
     apply_remote(db, series, chapters, remote)?;
     db.set_synced(series, ANILIST, &t.account(), id, remote)?;
-    if local_number(&db.progress(series)?) > remote {
+    if local_number(db, series)? > remote {
         t.read(db, series)?;
     }
     Ok(())
@@ -241,7 +243,7 @@ pub async fn link_and_pull(
         let Some(choose) = choose else {
             return Ok(notes);
         };
-        let matches = match with_timeout(t.tracker.search(&group.title)).await {
+        let matches = match with_timeout(t.tracker.search(&group.title, group.kind)).await {
             Ok(matches) => matches,
             Err(e) => return Ok(vec![note(&e)]),
         };
@@ -276,7 +278,7 @@ async fn pull(
     let Some(id) = link.and_then(|l| l.remote_id) else {
         return Ok(None);
     };
-    let entry = match with_timeout(t.tracker.entry(id)).await {
+    let entry = match with_timeout(t.tracker.entry(id, Unit::of(&ctx.db, series.id)?)).await {
         Ok(entry) => entry,
         Err(e) => return Ok(Some(note(&e))),
     };
@@ -404,9 +406,9 @@ pub async fn track(
     let source = source.map(|s| resolve_source(ctx, s)).transpose()?;
     let outcome = search_all(&ctx.sources, title).await;
     let (group, _) = resolve_title(&ctx.sources, title, source.as_ref(), &outcome)?;
-    let series = ctx.db.series(&group.keys, &group.title)?;
+    let series = ctx.db.series_of(group.kind, &group.keys, &group.title)?;
     let current = ctx.db.link(series.id, ANILIST, &t.account())?;
-    let matches = with_timeout(t.tracker.search(&group.title))
+    let matches = with_timeout(t.tracker.search(&group.title, group.kind))
         .await
         .context("searching AniList")?;
     let choice = choose(&group.title, &matches, current.as_ref())?;
@@ -450,6 +452,7 @@ mod tests {
             format: Some("ONE_SHOT".into()),
             year: Some(2018),
             chapters: Some(201),
+            volumes: None,
             cover: None,
         }
     }
@@ -568,7 +571,7 @@ mod tests {
             Entry {
                 progress: Some(3),
                 status: Some(Status::Current),
-                chapters: None,
+                total: None,
             },
         );
         let s = setup(fake).await;

@@ -12,8 +12,9 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::{AnyElement, Div, IntoElement, ParentElement, SharedString, Styled, div, px};
 use hon_core::db::Db;
+use hon_core::model::Kind;
 use hon_core::plugins::runtime::display_text;
-use hon_core::plugins::settings::{Kind, Setting, SettingValue};
+use hon_core::plugins::settings::{Kind as SettingKind, Setting, SettingValue};
 use hon_core::plugins::store::{RepoInfo, SourceRow, Status, Store, UpdateReport};
 use hon_core::sources::Source;
 use tokio::runtime::Handle;
@@ -900,6 +901,10 @@ impl Page {
             .child(small(repo))
             .child(small("·".into()))
             .child(ui::text(r.lang.to_uppercase(), 11., theme::BOLD).text_color(colors().muted))
+            .when(r.kind == Kind::Novel, |f| {
+                f.child(small("·".into()))
+                    .child(small("Light novels".into()))
+            })
             .when(!version.is_empty(), |f| {
                 f.child(small("·".into())).child(small(version))
             });
@@ -1026,7 +1031,7 @@ fn control(source: &str, s: &Setting) -> AnyElement {
         Message::Sources(Msg::Set(source.clone(), setting.clone(), Some(value)))
     };
     match (&s.def.kind, &s.value) {
-        (Kind::Choice { options, .. }, value) => {
+        (SettingKind::Choice { options, .. }, value) => {
             let ids: Vec<String> = options.iter().map(|o| o.id.clone()).collect();
             let now = value.to_string();
             ui::dropdown(
@@ -1038,7 +1043,7 @@ fn control(source: &str, s: &Setting) -> AnyElement {
             )
             .into_any_element()
         }
-        (Kind::Switch { .. }, value) => switch(
+        (SettingKind::Switch { .. }, value) => switch(
             SharedString::from(id),
             *value == SettingValue::Switch(true),
             send_with(move |on: bool| set(SettingValue::Switch(on).to_string())),
@@ -1295,6 +1300,7 @@ mod tests {
         let row = |id: &str, name: &str, lang: &str, repo: &str, installed| SourceRow {
             id: id.into(),
             name: name.into(),
+            kind: Kind::Manga,
             lang: lang.into(),
             repo: repo.into(),
             repo_location: format!("/repos/{repo}"),
@@ -1353,6 +1359,7 @@ mod tests {
         let row = |repo: &str, installed: Option<u32>| SourceRow {
             id: "mangadex".into(),
             name: "MangaDex".into(),
+            kind: Kind::Manga,
             lang: "en".into(),
             repo: repo.into(),
             repo_location: format!("/repos/{repo}"),
@@ -1544,6 +1551,7 @@ fn picker_snapshot() {
     let row = |id: &str, name: &str, repo: &str, installed: Option<u32>| SourceRow {
         id: id.into(),
         name: name.into(),
+        kind: Kind::Manga,
         lang: "en".into(),
         repo: repo.into(),
         repo_location: format!("/repos/{repo}"),

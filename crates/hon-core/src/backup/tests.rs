@@ -60,6 +60,30 @@ fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 #[test]
+fn only_novels_have_volumes() {
+    let with = |chapter: &str| {
+        let mut s = series("a");
+        s.progress[0].chapter = chapter.into();
+        s
+    };
+    let mut saved = library();
+    // The same title as a manga there.
+    saved.novels = Some(vec![with("3:7")]);
+    let read = reading(&encode(&contents(saved.clone())).unwrap()).unwrap();
+    assert_eq!(read.library, saved);
+    saved.novels = Some(vec![with("3:x")]);
+    let e = error(&encode(&contents(saved.clone())).unwrap());
+    assert!(e.contains("not a chapter number"), "{e}");
+    saved.novels = Some(vec![with("1"), with("1")]);
+    let e = error(&encode(&contents(saved.clone())).unwrap());
+    assert!(e.contains("more than once"), "{e}");
+    saved.novels = None;
+    saved.series = vec![with("3:7")];
+    let e = error(&encode(&contents(saved)).unwrap());
+    assert!(e.contains("not a chapter number"), "{e}");
+}
+
+#[test]
 fn a_backup_reads_back_as_it_was_written() {
     let saved = contents(library());
     let dir = tempfile::tempdir().unwrap();

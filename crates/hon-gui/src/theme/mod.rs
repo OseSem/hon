@@ -147,6 +147,12 @@ pub mod icon {
     pub const MINUS: char = '\u{e11f}';
     pub const MAXIMIZE: char = '\u{e16a}';
     pub const RESTORE: char = '\u{e0a2}';
+    pub const RIGHT: char = '\u{e073}';
+    pub const DOWN: char = '\u{e071}';
+    pub const HEADPHONES: char = '\u{e0f4}';
+    pub const TEXT_SIZE: char = '\u{e58b}';
+    pub const CONTENTS: char = '\u{e622}';
+    pub const EXPORT: char = '\u{e31a}';
     pub const TAG: char = '\u{e182}';
     pub const GRIP: char = '\u{e0ee}';
     pub const PENCIL: char = '\u{e1f8}';

@@ -8,7 +8,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::halfblocks::Halfblocks;
@@ -19,11 +19,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::app::{App, AppEvent, Fit, PageImage, Screen};
 use super::kitty::{self, Upload};
+use super::novel::{RowKind, TextView};
 use super::page::{Page, Scaled};
-use crate::commands::{gaps_text, track, updated_text};
+use crate::commands::{gaps_text, latest_text, novel_tag, track, updated_text};
 use crate::config::Reader;
 use hon_core::db::Progress;
-use hon_core::model::{ChapterNo, ChapterRef, SourceId};
+use hon_core::model::{ChapterNo, ChapterRef, Kind, SourceId};
 
 const SEARCH_HINTS: &str = "↑↓ move  ⇥ pick source  enter open  / new search  q quit";
 const EDIT_HINTS: &str = "enter search  esc cancel";
@@ -38,6 +39,10 @@ const TRACKED_VIEWER_CHAPTER_HINTS: &str =
     "enter open  o open in viewer  d download  m mark read  s switch source  t AniList  esc back";
 const FIRST_LINK_HINTS: &str = "↑↓ move  enter link  n/esc don't track";
 const LINK_HINTS: &str = "↑↓ move  enter link  n don't track  esc keep as is";
+const NOVEL_HINTS: &str =
+    "↑↓ scroll  space page  ←/→ chapter  +/− width  / find  t contents  q back";
+const FIND_HINTS: &str = "enter find  esc cancel";
+const FOUND_HINTS: &str = "n next  N previous  esc done";
 const READER_HINTS: &str = "←/→ page  f fit  o viewer  q back";
 /// Spaces between the reader's status and its key hints.
 const HINTS_GAP: usize = 6;
@@ -50,6 +55,9 @@ const CONTEXT_ROWS: usize = 2;
 
 pub fn draw(f: &mut Frame, app: &mut App, view: &mut PageView) {
     match app.screen {
+        Screen::Reader if app.reader.as_ref().is_some_and(|r| r.text.is_some()) => {
+            return draw_novel(f, app, view);
+        }
         Screen::Reader => return draw_reader(f, app, view),
         Screen::EndOfChapter => return draw_modal(f, end_lines(app)),
         Screen::SwitchSource => return draw_modal(f, switch_lines(app)),
@@ -162,7 +170,10 @@ fn draw_results(f: &mut Frame, area: Rect, app: &mut App) {
             first = lines.len();
         }
         let marker = if selected { " ▸ " } else { "   " };
-        lines.push(Line::raw(format!("{marker}{}", group.title)));
+        lines.push(Line::from(vec![
+            format!("{marker}{}", group.title).into(),
+            novel_tag(group).dim(),
+        ]));
         for (si, s) in group.sources.iter().enumerate() {
             let picked = selected && si == app.picked_source;
             let emphasis = if picked {
@@ -170,7 +181,6 @@ fn draw_results(f: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 Style::new()
             };
-            let latest = s.latest.map_or("–".to_string(), |n| n.to_string());
             let mut spans = vec![
                 "     ".into(),
                 Span::styled(
@@ -178,7 +188,7 @@ fn draw_results(f: &mut Frame, area: Rect, app: &mut App) {
                     emphasis.fg(Color::Green),
                 ),
                 format!("   {:>3} ch   latest ", s.chapters.len()).into(),
-                Span::styled(latest, emphasis),
+                Span::styled(latest_text(s), emphasis),
             ];
             if let Some(updated) = s.updated {
                 spans.push("   ".into());
@@ -288,13 +298,16 @@ fn chapter_line<'a>(app: &App, source: &SourceId, ch: &ChapterRef, selected: boo
         }) => "◐ ".fg(Color::Yellow),
         _ => "  ".into(),
     };
-    let mut label = format!("Ch {n}");
+    let mut label = format!("{n:#}");
     if let Some(title) = &ch.title {
         label += "  ";
         label += title;
     }
     let mut notes = Vec::new();
-    if let Some(Progress {
+    let novel = app.chosen.as_ref().map(|(g, _)| g.kind) == Some(Kind::Novel);
+    if let Some(p) = progress.filter(|p| novel && !p.read && p.last_page.is_some()) {
+        notes.push(format!("{}% · resume", p.percent()));
+    } else if let Some(Progress {
         read: false,
         last_page: Some(page),
         page_count,
@@ -344,8 +357,8 @@ fn draw_reader(f: &mut Frame, app: &mut App, view: &mut PageView) {
     let n = reader.ch.number;
     let shown = reader.page + 1;
     let message = match &reader.pages {
-        None => Line::raw(format!("loading Ch {n}…")).dim(),
-        Some(Err(e)) => Line::raw(format!("couldn't load Ch {n}: {e} (r to retry)")),
+        None => Line::raw(format!("loading {n:#}…")).dim(),
+        Some(Err(e)) => Line::raw(format!("couldn't load {n:#}: {e} (r to retry)")),
         Some(Ok(_)) => match reader.images.get(&reader.page) {
             Some(PageImage::Ready(image)) => {
                 let page = PageId {
@@ -363,6 +376,200 @@ fn draw_reader(f: &mut Frame, app: &mut App, view: &mut PageView) {
         },
     };
     draw_message(f, body, message);
+}
+
+/// A novel's chapter: the text in a column in the middle, with the title above it and where
+/// you are below.
+fn draw_novel(f: &mut Frame, app: &mut App, view: &mut PageView) {
+    let [header, _, body, _, bar] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    let width = app.text_width.min(body.width.saturating_sub(2));
+    let body = body.centered_horizontally(Constraint::Length(width));
+    let Some(reader) = &mut app.reader else {
+        return;
+    };
+    let Some(text) = &mut reader.text else {
+        return;
+    };
+    text.lay_out(body.width, body.height, view.picker.font_size());
+    let n = reader.ch.number;
+    match &text.text {
+        None => draw_message(f, body, Line::raw(format!("loading {n:#}…")).dim()),
+        Some(Err(e)) => {
+            let message = format!("couldn't load {n:#}: {e} (r to retry)");
+            draw_message(f, body, Line::raw(message));
+        }
+        Some(Ok(_)) => {
+            draw_text(f, body, text);
+            if let Some((block, rows)) = text.image_in_view() {
+                let area = Rect {
+                    y: body.y + rows.start as u16,
+                    height: rows.len() as u16,
+                    ..body
+                };
+                match reader.images.get(&block) {
+                    Some(PageImage::Ready(image)) => {
+                        let page = PageId {
+                            source: reader.ch.source.clone(),
+                            ch: n,
+                            page: block,
+                        };
+                        view.draw(f, area, page, image, Fit::Height, &mut 0);
+                    }
+                    Some(PageImage::Failed(e)) => {
+                        let message = format!("couldn't load the image: {e} (r to retry)");
+                        draw_message(f, area, Line::raw(message).dim());
+                    }
+                    _ => draw_message(f, area, Line::raw("loading an image…").dim()),
+                }
+            }
+        }
+    }
+    f.render_widget(novel_header(app), header);
+    draw_novel_bar(f, bar, app);
+    if let Some(lines) = contents_lines(app, f.area().height) {
+        draw_modal(f, lines);
+    }
+}
+
+fn draw_text(f: &mut Frame, area: Rect, text: &TextView) {
+    let rows = text.layout.rows.iter().skip(text.layout.top);
+    for (row, y) in rows.zip(area.top()..area.bottom()) {
+        let at = |x: u16| Rect {
+            x: area.x + x,
+            y,
+            width: area.width.saturating_sub(x),
+            height: 1,
+        };
+        match &row.kind {
+            RowKind::Blank | RowKind::Image(..) => {}
+            RowKind::Rule => f.render_widget(Line::raw("* * *").dim().centered(), at(0)),
+            RowKind::Text {
+                x,
+                range,
+                line,
+                quote,
+            } => {
+                f.render_widget(line, at(*x));
+                if *quote {
+                    f.render_widget("│".dim(), at(1));
+                }
+                let Some(find) = &text.find else { continue };
+                let shown: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                for (i, hit) in find.hits.iter().enumerate() {
+                    let from = hit.range.start.max(range.start);
+                    let to = hit.range.end.min(range.end);
+                    if hit.block != row.block || from >= to {
+                        continue;
+                    }
+                    let columns = |bytes: std::ops::Range<usize>| Span::raw(&shown[bytes]).width();
+                    let before = columns(0..from - range.start) as u16;
+                    let width = columns(from - range.start..to - range.start) as u16;
+                    let color = match i == find.current {
+                        true => Color::Yellow,
+                        false => Color::DarkGray,
+                    };
+                    let cells = Rect {
+                        width,
+                        ..at(x + before)
+                    };
+                    let style = Style::new().bg(color).fg(match i == find.current {
+                        true => Color::Black,
+                        false => Color::White,
+                    });
+                    f.buffer_mut().set_style(cells.intersection(area), style);
+                }
+            }
+        }
+    }
+}
+
+/// `Title  Ch 7  A Mad Tea-Party`
+fn novel_header(app: &App) -> Line<'_> {
+    let (Some((group, _)), Some(reader)) = (&app.chosen, &app.reader) else {
+        return Line::default();
+    };
+    let title = reader.ch.title.as_deref().unwrap_or_default();
+    Line::from(vec![
+        " ".into(),
+        group.title.as_str().bold(),
+        format!("  {:#}  {title}", reader.ch.number).dim(),
+    ])
+}
+
+/// Where you are (or what's being looked for, or what hon has to say), then the keys when
+/// there's room.
+fn draw_novel_bar(f: &mut Frame, area: Rect, app: &App) {
+    let Some(text) = app.reader.as_ref().and_then(|r| r.text.as_ref()) else {
+        return;
+    };
+    let mut hints = NOVEL_HINTS;
+    let mut spans = vec![Span::raw(" ")];
+    if let Some(find) = &text.find {
+        spans.push("/".dim());
+        spans.push(find.query.as_str().into());
+        if find.typing {
+            spans.push("▏".fg(Color::Blue));
+        }
+        let found = match find.hits.len() {
+            0 if find.query.trim().is_empty() => String::new(),
+            0 => "  not found".to_string(),
+            count => format!("  {} of {count}", find.current + 1),
+        };
+        spans.push(found.dim());
+        hints = if find.typing { FIND_HINTS } else { FOUND_HINTS };
+    } else if let Some(status) = &app.status {
+        spans.push(status.as_str().into());
+    } else if matches!(text.text, Some(Ok(_))) {
+        spans.push(format!("{}%", text.percent()).fg(Color::Yellow));
+        let left = match text.minutes_left() {
+            Some(minutes) => format!("  {minutes} min left"),
+            None => "  end of the chapter".to_string(),
+        };
+        spans.push(left.dim());
+    }
+    let line = Line::from(spans);
+    let hints = Line::raw(hints).dim();
+    if line.width() + HINTS_GAP + hints.width() < area.width.into() {
+        let hints_area = Rect {
+            width: area.width - 1,
+            ..area
+        };
+        f.render_widget(hints.right_aligned(), hints_area);
+    }
+    f.render_widget(line, area);
+}
+
+/// The chapters around the cursor, while the contents are open.
+fn contents_lines(app: &App, height: u16) -> Option<Vec<Line<'_>>> {
+    let cursor = app.reader.as_ref()?.text.as_ref()?.contents?;
+    let (_, source) = app.chosen.as_ref()?;
+    let chapters = app.chapters();
+    let room = usize::from(height.saturating_sub(6)).max(1);
+    let offset = scroll(
+        0,
+        cursor.saturating_sub(room / 2),
+        cursor,
+        chapters.len(),
+        room as u16,
+    )
+    .max((cursor + room / 2 + 1).saturating_sub(room))
+    .min(chapters.len().saturating_sub(room));
+    let shown = chapters.iter().enumerate().skip(offset).take(room);
+    let lines = shown.map(|(i, ch)| {
+        let line = chapter_line(app, source, ch, i == cursor);
+        match i == cursor {
+            true => line.style(Style::new().bg(Color::Blue)),
+            false => line,
+        }
+    });
+    Some(lines.collect())
 }
 
 /// One line, centered in `area`.
@@ -412,7 +619,7 @@ fn end_lines(app: &App) -> Vec<Line<'_>> {
     };
     let next = match app.next_chapter() {
         Some(ch) => {
-            let mut label = format!("  Next: Ch {}", ch.number);
+            let mut label = format!("  Next: {:#}", ch.number);
             if let Some(title) = &ch.title {
                 label += " · ";
                 label += title;
@@ -423,7 +630,7 @@ fn end_lines(app: &App) -> Vec<Line<'_>> {
     };
     vec![
         Line::from(vec![
-            format!("Finished Ch {}", reader.ch.number).bold(),
+            format!("Finished {:#}", reader.ch.number).bold(),
             "  ".into(),
             "✓ marked read".fg(Color::Green),
         ]),
@@ -442,7 +649,7 @@ fn switch_lines(app: &App) -> Vec<Line<'_>> {
         return Vec::new();
     };
     vec![Line::raw(format!(
-        "Ch {} isn't on {} — read it from {}? [y/n]",
+        "{:#} isn't on {} — read it from {}? [y/n]",
         ch.number,
         on.name(),
         ch.source.name()
@@ -461,6 +668,8 @@ fn draw_modal(f: &mut Frame, lines: Vec<Line>) {
         .border_type(BorderType::Rounded)
         .border_style(Color::Blue)
         .padding(Padding::horizontal(1));
+    // A novel's text is under its contents.
+    f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -818,9 +1027,11 @@ mod tests {
     use ratatui_image::picker::Picker;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+    use std::collections::HashMap;
+
     use super::*;
-    use crate::tui::app::AppEvent;
     use crate::tui::app::test_data::*;
+    use crate::tui::app::{AppEvent, Effect};
     use hon_core::db::Progress;
 
     fn view() -> (PageView, UnboundedReceiver<Encoded>) {
@@ -846,6 +1057,114 @@ mod tests {
 
     fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
         lines(&draw_buffer(app, &mut view().0, width, height))
+    }
+
+    fn words(count: usize) -> String {
+        let text =
+            |i| format!("<p>Paragraph {i} says <i>something</i> that goes on for a bit.</p>");
+        (1..=count).map(text).collect()
+    }
+
+    #[test]
+    fn a_novel_reads_in_a_column() {
+        let (mut app, _) = novel(&words(30), HashMap::new());
+        let screen = render(&mut app, 100, 14);
+        assert_eq!(screen[0], " Alice  Ch 2  Part 2");
+        let indent = " ".repeat(30);
+        assert_eq!(
+            screen[2],
+            format!("{indent}Paragraph 1 says something that goes on")
+        );
+        assert_eq!(screen[3], format!("{indent}for a bit."));
+        assert_eq!(screen[4], "");
+        assert!(screen[13].starts_with(" 0%  1 min left"), "{}", screen[13]);
+        assert!(screen[13].ends_with("t contents  q back"), "{}", screen[13]);
+
+        app.update(key(KeyCode::Char(' ')));
+        let screen = render(&mut app, 100, 14);
+        assert_contains(&screen, "Paragraph 4 says");
+        assert!(screen[13].starts_with(" 10%"), "{}", screen[13]);
+
+        app.update(key(KeyCode::Char('+')));
+        assert_eq!(app.text_width, 44);
+        let screen = render(&mut app, 60, 14);
+        assert!(!screen[13].contains("contents"), "no room for the keys");
+
+        app.update(key(KeyCode::Char('t')));
+        let screen = render(&mut app, 100, 14);
+        assert_contains(&screen, "▸ ◐ Ch 2  Part 2");
+        let mut boxed = screen.iter().filter_map(|l| l.split('│').nth(1));
+        let last = boxed.next_back().unwrap().trim_end();
+        assert!(last.ends_with("Ch 3  Part 3"), "text shows through: {last}");
+        app.update(key(KeyCode::Down));
+        let effects = app.update(key(KeyCode::Enter));
+        assert!(matches!(&effects[..], [Effect::GetText(_, ch)] if ch.number == n(3)));
+    }
+
+    #[test]
+    fn what_was_found_is_marked() {
+        let (mut app, _) = novel(&words(30), HashMap::new());
+        render(&mut app, 100, 14);
+        app.update(key(KeyCode::Char('/')));
+        typed(&mut app, "paragraph 2 says");
+        let (mut view, _) = view();
+        let buf = draw_buffer(&mut app, &mut view, 100, 14);
+        let marked: String = (0..100)
+            .filter(|&x| buf[(x, 5)].bg == Color::Yellow)
+            .map(|x| buf[(x, 5)].symbol())
+            .collect();
+        assert_eq!(marked, "Paragraph 2 says");
+        assert!(lines(&buf)[13].starts_with(" /paragraph 2 says▏  1 of 1"));
+        app.update(key(KeyCode::Enter));
+        assert_contains(&render(&mut app, 100, 14), "n next  N previous");
+        app.update(key(KeyCode::Esc));
+        assert_contains(&render(&mut app, 100, 14), "min left");
+    }
+
+    #[test]
+    fn the_end_of_a_novels_chapter_marks_it_read_and_goes_on() {
+        let halfway = HashMap::from([(n(2), in_progress(15, 30, beta()))]);
+        let (mut app, _) = novel(&words(30), halfway);
+        let screen = render(&mut app, 100, 14);
+        assert_contains(&screen, "Paragraph 16 says");
+        assert!(
+            screen[13].starts_with(" 50%"),
+            "another source's place holds"
+        );
+        let effects = app.update(key(KeyCode::End));
+        assert!(matches!(
+            &effects[..],
+            [Effect::SavePage { page_count: 30, .. }]
+        ));
+        assert_contains(&render(&mut app, 100, 14), "100%  end of the chapter");
+        assert_eq!(
+            app.update(key(KeyCode::Char(' '))),
+            [Effect::SetRead(n(2), true)]
+        );
+        assert_eq!(app.screen, Screen::EndOfChapter);
+        let effects = app.update(key(KeyCode::Enter));
+        assert!(matches!(&effects[..], [Effect::GetText(_, ch)] if ch.number == n(3)));
+    }
+
+    #[test]
+    fn images_in_a_novel_show_once_loaded() {
+        let html = format!("<img src='https://x.test/a.png'>{}", words(9));
+        let (mut app, effects) = novel(&html, HashMap::new());
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::FetchPage(_, 0, _))),
+            "{effects:?}"
+        );
+        assert_contains(&render(&mut app, 100, 30), "loading an image…");
+        let (mut view, mut rx) = view();
+        app.update(AppEvent::PageLoaded(0, Ok(page_image())));
+        draw_buffer(&mut app, &mut view, 100, 30);
+        view.finished(encoded(&mut rx), &mut Vec::new()).unwrap();
+        let buf = draw_buffer(&mut app, &mut view, 100, 30);
+        assert!(!image_columns(&buf, 2).is_empty());
+        let text = lines(&buf);
+        assert_contains(&text, "Paragraph 1 says");
     }
 
     fn assert_contains(screen: &[String], text: &str) {
