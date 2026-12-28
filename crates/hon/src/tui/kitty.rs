@@ -46,7 +46,7 @@ impl Upload {
     /// What draws the page once it's sent.
     pub fn placeholders(&self) -> anyhow::Result<Protocol> {
         let pixel = DynamicImage::new_rgba8(1, 1);
-        let kitty = Kitty::new(pixel, self.page.size, self.id, self.tmux, false)?;
+        let kitty = Kitty::new(pixel, self.page.size, self.id, self.tmux, false, false)?;
         let protocol = Protocol::Kitty(kitty);
         // The first render also sends that one pixel, which must not replace the page.
         let area = Rect::from((Position::ORIGIN, self.page.size));
@@ -75,7 +75,10 @@ impl Upload {
                 STANDARD.encode_string(chunk, &mut text);
                 write!(out, "{start}{escape}_Gq=2,")?;
                 if first {
+                    let cells = self.page.size;
                     write!(out, "i={},a=T,U=1,f=32,t=d,s={width},v={height},", self.id)?;
+                    // iTerm2 draws nothing without the size in cells.
+                    write!(out, "c={},r={},", cells.width, cells.height)?;
                     first = false;
                 }
                 write!(out, "m={};{text}{escape}\\{end}", u8::from(left > 0))?;
@@ -129,7 +132,10 @@ mod tests {
     fn a_page_is_sent_whole_in_small_chunks() {
         let sent = sent(false);
         let chunks = sequences(&sent, "\x1b_G", "\x1b\\");
-        assert_eq!(chunks[0].0, "q=2,i=7,a=T,U=1,f=32,t=d,s=150,v=180,m=1");
+        assert_eq!(
+            chunks[0].0,
+            "q=2,i=7,a=T,U=1,f=32,t=d,s=150,v=180,c=15,r=9,m=1"
+        );
         let (last, rest) = chunks.split_last().unwrap();
         assert_eq!(last.0, "q=2,m=0");
         assert!(rest[1..].iter().all(|c| c.0 == "q=2,m=1"));
