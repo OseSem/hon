@@ -55,9 +55,9 @@ def window(exe, not_pid=None):
         title, pid = ctypes.create_unicode_buffer(64), wintypes.DWORD()
         user32.GetWindowTextW(hwnd, title, 64)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if title.value == "hon" and user32.IsWindowVisible(hwnd) and pid.value != not_pid:
-            if program(pid.value) == exe:
-                found.append((hwnd, pid.value))
+        shown = title.value == "hon" and user32.IsWindowVisible(hwnd)
+        if shown and pid.value != not_pid and program(pid.value) == exe:
+            found.append((hwnd, pid.value))
         return True
 
     user32.EnumWindows(EnumProc(visit), 0)
@@ -125,8 +125,7 @@ def main(old, new):
     exe.write_bytes(old.read_bytes())
 
     def version():
-        said = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60)
-        return said.stdout.strip()
+        return subprocess.check_output([exe, "--version"], text=True, timeout=60).strip()
 
     was = version()
     assert was.startswith("hon-gui ") and was != "hon-gui 99.0.0", was
