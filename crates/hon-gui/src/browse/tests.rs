@@ -202,7 +202,8 @@ fn repo(site: &Site, harbor: &str) -> TempDir {
     }
     let index = json!({ "name": "Pier", "api": 2, "sources": listed, "libs": [] });
     let bytes = serde_json::to_vec(&index).unwrap();
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let kp =
+        minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let sig = minisign::sign(Some(&kp.pk), &kp.sk, Cursor::new(&bytes), None, None).unwrap();
     let write = |name: &str, bytes: &[u8]| std::fs::write(dir.path().join(name), bytes).unwrap();
     write("index.json", &bytes);
