@@ -4,5 +4,6 @@ pub mod host;
 pub mod index;
 pub mod repo;
 pub mod runtime;
+pub mod settings;
 pub mod source;
 pub mod store;

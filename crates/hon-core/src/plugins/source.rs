@@ -2,22 +2,32 @@
 //! normalized, since plugin output is untrusted.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
-use mlua::{IntoLua, Lua, LuaString, Table, Value};
+use mlua::{IntoLua, IntoLuaMulti, Lua, LuaString, MultiValue, Table, Value};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
-use crate::model::{ChapterNo, ChapterRef, MangaRef, PageRef, SourceId};
+use crate::model::{
+    BrowseEntry, BrowsePage, ChapterNo, ChapterRef, Cursor, MangaRef, Named, PageRef, SourceId,
+};
 use crate::plugins::host::LogSink;
 use crate::plugins::host::http::{BODY_CAP, Http, RetryPolicy};
 use crate::plugins::runtime::{HostConfig, LibSource, Manifest, Runtime, display_text};
+use crate::plugins::settings::{self, Setting};
 use crate::sources::Source;
 
 /// Results beyond this are dropped.
 pub const MAX_SEARCH_RESULTS: usize = 2_000;
+/// Results of one `browse` call beyond this are dropped.
+pub const MAX_BROWSE_RESULTS: usize = 500;
+/// The longest `next` a plugin may return.
+pub const MAX_CURSOR: usize = 4 << 10;
+/// The largest cover image hon downloads.
+pub const COVER_CAP: usize = 8 << 20;
 /// More chapters than this is an error.
 pub const MAX_CHAPTERS: usize = 20_000;
 /// More pages than this is an error.
@@ -42,6 +52,9 @@ pub struct LoadOpts {
     pub log: LogSink,
     /// How long a Luau state stays loaded after its last call.
     pub idle: Duration,
+    /// The values saved for the plugin's settings, by setting id. One that isn't a value the
+    /// setting takes is ignored.
+    pub saved: HashMap<String, String>,
 }
 
 impl Default for LoadOpts {
@@ -51,6 +64,7 @@ impl Default for LoadOpts {
             deadline: Duration::from_secs(60),
             log: Arc::new(|_, _| {}),
             idle: IDLE,
+            saved: HashMap::new(),
         }
     }
 }
@@ -229,6 +243,11 @@ pub struct PluginSource {
     required_modules: Vec<String>,
     pool: Pool,
     http: Arc<Http>,
+    /// The declared settings with the values this plugin runs with.
+    settings: Vec<Setting>,
+    /// Covers download two at a time, so a page of them waiting for the rate limit doesn't
+    /// hold up the chapters of the series someone just opened.
+    covers: Semaphore,
     /// The most bytes the plugin's own `fetch_page` may return.
     page_cap: usize,
 }
@@ -244,7 +263,8 @@ impl PluginSource {
     ) -> anyhow::Result<PluginSource> {
         let libs = libs.preload();
         let http = Arc::new(Http::new(opts.retry, BODY_CAP));
-        let host = HostConfig::new(opts.deadline, http.clone(), opts.log);
+        let mut host = HostConfig::new(opts.deadline, http.clone(), opts.log);
+        host.saved = Arc::new(opts.saved);
         let runtime = Runtime::load(code, chunk_name, libs.clone(), host.clone())
             .map_err(|e| one_line(chunk_name, &e))?;
         let m = &runtime.manifest;
@@ -263,6 +283,7 @@ impl PluginSource {
             bail!("{chunk_name}: plugin field `lang` contains a control character");
         }
         let (id, manifest) = (SourceId::new(&m.id, &m.name), m.clone());
+        let settings = settings::resolve(&manifest.settings, &host.saved);
         let required_modules = runtime.required_modules();
         // The first state stays for calls soon after loading and goes once idle.
         let mut slots = Slots {
@@ -287,6 +308,8 @@ impl PluginSource {
                 slots,
             },
             http,
+            settings,
+            covers: Semaphore::new(2),
             page_cap: BODY_CAP,
         })
     }
@@ -341,7 +364,7 @@ impl PluginSource {
 
     fn manga(&self, r: &Reader, i: usize, entry: Value) -> anyhow::Result<MangaRef> {
         let t = r.table(i, entry)?;
-        let what = |key| format!("search result #{i}: `{key}`");
+        let what = |key| format!("{} result #{i}: `{key}`", r.func);
         let id = r.required(&what("id"), r.get(&t, "id")?, Text::Ident)?;
         let title = r.required(&what("title"), r.get(&t, "title")?, Text::Display)?;
         let url = r.required(&what("url"), r.get(&t, "url")?, Text::Ident)?;
@@ -370,6 +393,34 @@ impl PluginSource {
             alt_titles,
             url,
         })
+    }
+
+    /// What `browse` returned; `from` is the `next` it was called with.
+    fn browse_page(&self, page: Value, from: Option<&Cursor>) -> anyhow::Result<BrowsePage> {
+        let r = self.reader("browse");
+        let Value::Table(page) = page else {
+            return Err(r.err("`browse` must return a table with `results`"));
+        };
+        let results = r.get(&page, "results")?;
+        if !matches!(results, Value::Table(_)) {
+            return Err(r.err("`browse` must return a table whose `results` is a list"));
+        }
+        let entries = r
+            .entries(results, MAX_BROWSE_RESULTS, true)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let cover = match &entry {
+                    Value::Table(t) => r.cover(r.get(t, "cover")?)?,
+                    _ => None,
+                };
+                let manga = self.manga(&r, i + 1, entry)?;
+                Ok(BrowseEntry { manga, cover })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        // The place just read again would go round forever.
+        let next = r.cursor(r.get(&page, "next")?)?.filter(|n| Some(n) != from);
+        Ok(BrowsePage { entries, next })
     }
 
     /// `None` when the chapter number doesn't parse.
@@ -479,7 +530,7 @@ impl Source for PluginSource {
         if !self.manifest.has_fetch_page {
             return self
                 .http
-                .fetch_bytes(&page.url)
+                .fetch_bytes(&page.url, None)
                 .await
                 .map_err(|e| one_line(self.name(), &e));
         }
@@ -499,6 +550,42 @@ impl Source for PluginSource {
             Ok(bytes.to_vec())
         })
         .await
+    }
+
+    fn lists(&self) -> &[Named] {
+        &self.manifest.lists
+    }
+
+    async fn browse(&self, list: &str, from: Option<&Cursor>) -> anyhow::Result<BrowsePage> {
+        let lists = &self.manifest.lists;
+        if !lists.iter().any(|l| l.id == list) {
+            let ids: Vec<&str> = lists.iter().map(|l| l.id.as_str()).collect();
+            match ids[..] {
+                [] => bail!("{}: the plugin has no lists to browse", self.name()),
+                _ => bail!(
+                    "{}: no list `{list}`; it has {}",
+                    self.name(),
+                    ids.join(", ")
+                ),
+            }
+        }
+        let arg = Arg::Browse(list.to_string(), from.cloned());
+        self.call("browse", arg, |page| self.browse_page(page, from))
+            .await
+    }
+
+    /// A GET with the plugin's headers, under its rate limit. Never the plugin's own
+    /// `fetch_page`, which is for pages.
+    async fn fetch_cover(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        let _turn = self.covers.acquire().await?;
+        self.http
+            .fetch_bytes(url, Some(COVER_CAP))
+            .await
+            .map_err(|e| one_line(self.name(), &e))
+    }
+
+    fn settings(&self) -> &[Setting] {
+        &self.settings
     }
 }
 
@@ -603,6 +690,45 @@ impl Reader<'_> {
         }
     }
 
+    /// An entry's `cover`: an absolute http or https URL. Anything else is no cover, since a
+    /// title is worth listing without one.
+    fn cover(&self, v: Value) -> anyhow::Result<Option<String>> {
+        let Value::String(s) = v else {
+            return Ok(None);
+        };
+        let bytes = s.as_bytes();
+        if bytes.len() > MAX_STRING {
+            return Ok(None);
+        }
+        self.spend(bytes.len())?;
+        let url = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| reqwest::Url::parse(s).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"));
+        Ok(url.map(String::from))
+    }
+
+    /// `next`: a string or a whole number. `nil` and `json.null` end the list.
+    fn cursor(&self, v: Value) -> anyhow::Result<Option<Cursor>> {
+        let what = "browse: `next`";
+        match v {
+            Value::Nil => Ok(None),
+            v if v.is_null() => Ok(None),
+            Value::Integer(n) => Ok(Some(Cursor::Number(n))),
+            // Past 2^53 a Lua number can't tell neighbours apart.
+            Value::Number(n) if n.fract() == 0.0 && n.abs() < 9e15 => {
+                Ok(Some(Cursor::Number(n as i64)))
+            }
+            Value::String(s) if s.as_bytes().len() > MAX_CURSOR => {
+                Err(self.err(format!("{what} is longer than 4 KiB")))
+            }
+            v @ Value::String(_) => self
+                .required(what, v, Text::Ident)
+                .map(|s| Some(Cursor::Text(s))),
+            _ => Err(self.err(format!("{what} must be a string or a whole number"))),
+        }
+    }
+
     /// A chapter number given as a string; `None` (the chapter is dropped) when it can't be
     /// one. Counts against the budget, since parsing reads it all.
     fn number(&self, s: &LuaString) -> anyhow::Result<Option<String>> {
@@ -653,23 +779,32 @@ impl Source for BrokenSource {
     }
 }
 
-/// What a plugin function is called with: the search query, or a table whose `None`
-/// fields are nil.
+/// What a plugin function is called with: the search query, the list to browse and where
+/// from, or a table whose `None` fields are nil.
 enum Arg {
     Query(String),
+    Browse(String, Option<Cursor>),
     Table(Vec<(&'static str, Option<String>)>),
 }
 
-impl IntoLua for Arg {
-    fn into_lua(self, lua: &Lua) -> mlua::Result<Value> {
+impl IntoLuaMulti for Arg {
+    fn into_lua_multi(self, lua: &Lua) -> mlua::Result<MultiValue> {
         match self {
-            Arg::Query(q) => q.into_lua(lua),
+            Arg::Query(q) => q.into_lua_multi(lua),
+            Arg::Browse(list, from) => {
+                let from = match from {
+                    None => Value::Nil,
+                    Some(Cursor::Text(s)) => s.into_lua(lua)?,
+                    Some(Cursor::Number(n)) => Value::Number(n as f64),
+                };
+                (list, from).into_lua_multi(lua)
+            }
             Arg::Table(fields) => {
                 let table = lua.create_table()?;
                 for (key, value) in fields {
                     table.raw_set(key, value)?;
                 }
-                Ok(Value::Table(table))
+                table.into_lua_multi(lua)
             }
         }
     }
@@ -1622,11 +1757,11 @@ mod tests {
 
     #[tokio::test]
     async fn newer_api_is_refused_before_other_manifest_errors() {
-        let code = r#"return { id = "t", api = 2 }"#;
+        let code = r#"return { id = "t", api = 3 }"#;
         let err = load_err(code);
         assert_eq!(
             err,
-            "t.lua: needs a newer hon (plugin api 2, this hon supports 1)"
+            "t.lua: needs a newer hon (plugin api 3, this hon supports 2)"
         );
     }
 
@@ -1659,6 +1794,315 @@ mod tests {
             let source = PluginSource::load(&code, "t.lua", no_libs(), fast_opts()).unwrap();
             assert_eq!(source.id().slug(), good);
         }
+    }
+
+    /// As [`code`], for `api = 2` and with a list `popular`.
+    fn browsing(base: &str, browse: &str) -> String {
+        let fields = format!(
+            r#"lists = {{ {{ id = "popular", name = "Popular" }} }},
+            browse = function(list, from) {browse} end, {DEFAULT_FUNCTIONS}"#
+        );
+        code(base, &fields).replace("api = 1", "api = 2")
+    }
+
+    fn load_code(code: &str) -> PluginSource {
+        PluginSource::load(code, "t.lua", no_libs(), fast_opts()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn browse_reads_entries_and_goes_on_from_next() {
+        let source = load_code(&browsing(
+            "https://example.com",
+            r#"
+            local page = from or 1
+            log.debug(tostring(from))
+            return {
+                results = {
+                    { id = list .. page, title = " Blue\n Harbor ", url = BASE .. "/m",
+                      alt_titles = { "Harbor" }, cover = BASE .. "/c.jpg" },
+                    { id = "b" .. page, title = "B", url = BASE .. "/b" },
+                },
+                next = page < 3 and page + 1 or nil,
+            }"#,
+        ));
+        assert_eq!(source.lists().len(), 1);
+        assert_eq!(source.lists()[0].name, "Popular");
+        let mut listing = crate::browse::Listing::default();
+        let mut pages = 0;
+        while !listing.done() {
+            let page = crate::browse::page(&source, "popular", listing.next()).await;
+            assert_eq!(listing.add(page.unwrap()), 2);
+            pages += 1;
+        }
+        assert_eq!(pages, 3);
+        let ids: Vec<&str> = listing.entries.iter().map(|e| &*e.manga.id).collect();
+        assert_eq!(ids, ["popular1", "b1", "popular2", "b2", "popular3", "b3"]);
+        let first = &listing.entries[0];
+        assert_eq!(first.manga.title, "Blue Harbor");
+        assert_eq!(first.manga.alt_titles, ["Harbor"]);
+        assert_eq!(first.manga.source, source.id());
+        assert_eq!(first.cover.as_deref(), Some("https://example.com/c.jpg"));
+        assert_eq!(listing.entries[1].cover, None);
+    }
+
+    #[tokio::test]
+    async fn next_is_handed_back_as_it_came() {
+        let source = load_code(&browsing(
+            "",
+            r#"
+            if from == nil then return { results = {}, next = "a=/+ b" } end
+            if from == "a=/+ b" then return { results = {}, next = 7 } end
+            if from == 7 then return { results = {}, next = json.null } end
+            error("from is " .. tostring(from), 0)"#,
+        ));
+        let mut from = None;
+        let mut seen = Vec::new();
+        loop {
+            let page = source.browse("popular", from.as_ref()).await.unwrap();
+            let Some(next) = page.next else { break };
+            seen.push(next.clone());
+            from = Some(next);
+        }
+        assert_eq!(seen, [Cursor::Text("a=/+ b".into()), Cursor::Number(7)]);
+    }
+
+    #[tokio::test]
+    async fn the_same_next_again_ends_the_list() {
+        let source = load_code(&browsing("", r#"return { results = {}, next = "x" }"#));
+        let next = source.browse("popular", None).await.unwrap().next.unwrap();
+        let again = source.browse("popular", Some(&next)).await.unwrap();
+        assert_eq!(again.next, None);
+    }
+
+    #[tokio::test]
+    async fn bad_browse_output_is_an_error_naming_what() {
+        let long = format!(
+            r#"return {{ results = {{}}, next = ("x"):rep({}) }}"#,
+            MAX_CURSOR + 1
+        );
+        for (body, expected) in [
+            ("return nil", "`browse` must return a table with `results`"),
+            (
+                "return {}",
+                "`browse` must return a table whose `results` is a list",
+            ),
+            (
+                "return { results = 1 }",
+                "`browse` must return a table whose `results` is a list",
+            ),
+            (
+                "return { results = { 1 } }",
+                "browse result #1 must be a table",
+            ),
+            (
+                r#"return { results = { { id = "a", url = "u" } } }"#,
+                "browse result #1: `title` must be a string",
+            ),
+            (
+                r#"return { results = { { id = "a\0", title = "A", url = "u" } } }"#,
+                "browse result #1: `id` contains a control character",
+            ),
+            (
+                "return { results = {}, next = {} }",
+                "browse: `next` must be a string or a whole number",
+            ),
+            (
+                "return { results = {}, next = 1.5 }",
+                "browse: `next` must be a string or a whole number",
+            ),
+            (
+                "return { results = {}, next = 0/0 }",
+                "browse: `next` must be a string or a whole number",
+            ),
+            (
+                "return { results = {}, next = true }",
+                "browse: `next` must be a string or a whole number",
+            ),
+            (
+                r#"return { results = {}, next = "" }"#,
+                "browse: `next` must not be empty",
+            ),
+            (&long, "browse: `next` is longer than 4 KiB"),
+            (r#"error("no such page", 0)"#, "no such page"),
+        ] {
+            let source = load_code(&browsing("", body));
+            let err = source.browse("popular", None).await.unwrap_err();
+            assert_eq!(err.to_string(), format!("T: {expected}"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_results_past_the_limit_are_dropped() {
+        let source = load_code(&browsing(
+            "",
+            r#"local out = {}
+            for i = 1, 501 do out[i] = { id = tostring(i), title = "T", url = "u" } end
+            return { results = out, next = 2 }"#,
+        ));
+        let page = source.browse("popular", None).await.unwrap();
+        assert_eq!(page.entries.len(), MAX_BROWSE_RESULTS);
+        assert_eq!(page.next, Some(Cursor::Number(2)));
+    }
+
+    #[tokio::test]
+    async fn an_unusable_cover_is_no_cover() {
+        for cover in [
+            r#""/covers/1.jpg""#,
+            r#""file:///etc/passwd""#,
+            r#""data:image/png;base64,AAAA""#,
+            r#""""#,
+            r#""\255""#,
+            "1",
+            "{}",
+            "json.null",
+        ] {
+            let source = load_code(&browsing(
+                "",
+                &format!(
+                    r#"return {{ results = {{ {{ id = "a", title = "A", url = "u", cover = {cover} }} }} }}"#
+                ),
+            ));
+            let page = source.browse("popular", None).await.unwrap();
+            assert_eq!(page.entries[0].cover, None, "{cover}");
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_stops_at_its_deadline() {
+        let opts = LoadOpts {
+            deadline: Duration::from_millis(100),
+            ..fast_opts()
+        };
+        let code = browsing("", "while true do end");
+        let source = PluginSource::load(&code, "t.lua", no_libs(), opts).unwrap();
+        let err = source.browse("popular", None).await.unwrap_err();
+        assert!(err.to_string().contains("time limit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn only_declared_lists_are_browsed() {
+        let source = load_code(&browsing("", "return { results = {} }"));
+        let err = source.browse("latest", None).await.unwrap_err();
+        assert_eq!(err.to_string(), "T: no list `latest`; it has popular");
+        let old = load("", DEFAULT_FUNCTIONS);
+        let err = old.browse("popular", None).await.unwrap_err();
+        assert_eq!(err.to_string(), "T: the plugin has no lists to browse");
+    }
+
+    /// An api 1 plugin may keep anything of its own under the names api 2 gave a meaning.
+    #[tokio::test]
+    async fn api_1_plugins_ignore_lists_browse_and_settings() {
+        let source = load(
+            "",
+            r#"lists = 5, browse = "mine", settings = { page = 1 },
+            search = function(query)
+                return { { id = "a", title = query, url = "u" } }
+            end,
+            chapters = function() return {} end,
+            pages = function() return {} end,"#,
+        );
+        assert!(source.lists().is_empty());
+        assert!(source.settings().is_empty());
+        assert_eq!(source.search("Q").await.unwrap()[0].title, "Q");
+    }
+
+    #[tokio::test]
+    async fn bad_lists_stop_the_plugin_loading() {
+        let with = |fields: &str| {
+            code("", &format!("{fields} {DEFAULT_FUNCTIONS}")).replace("api = 1", "api = 2")
+        };
+        let f = "browse = function() end,";
+        let seventeen: String = (0..17)
+            .map(|i| format!(r#"{{ id = "l{i}", name = "L" }},"#))
+            .collect();
+        for (fields, expected) in [
+            (
+                r#"lists = { { id = "a", name = "A" } },"#.to_string(),
+                "plugin has `lists` but is missing `browse`",
+            ),
+            (f.to_string(), "plugin has `browse` but is missing `lists`"),
+            (
+                "lists = {}, browse = 1,".into(),
+                "plugin field `browse` must be a function",
+            ),
+            (
+                format!("{f} lists = 1,"),
+                "plugin field `lists` must be a list",
+            ),
+            (
+                format!("{f} lists = {{}},"),
+                "plugin field `lists` must not be empty",
+            ),
+            (
+                format!(r#"{f} lists = {{ popular = "Popular" }},"#),
+                "plugin field `lists` must be a list",
+            ),
+            (
+                format!("{f} lists = {{ 1 }},"),
+                "plugin field `lists[1]` must be a table",
+            ),
+            (
+                format!(r#"{f} lists = {{ {{ id = "a" }} }},"#),
+                "plugin field `lists[1]` is missing `name`",
+            ),
+            (
+                format!(r#"{f} lists = {{ {{ id = "a", name = "\n" }} }},"#),
+                "plugin field `lists[1].name` must not be empty",
+            ),
+            (
+                format!(r#"{f} lists = {{ {{ id = "a", name = ("n"):rep(81) }} }},"#),
+                "plugin field `lists[1].name` is longer than 80 characters",
+            ),
+            (
+                format!(
+                    r#"{f} lists = {{ {{ id = "a", name = "A" }}, {{ id = "a", name = "B" }} }},"#
+                ),
+                "plugin field `lists[2].id` repeats the id `a`",
+            ),
+            (
+                format!("{f} lists = {{ {seventeen} }},"),
+                "plugin field `lists` has 17 entries; the limit is 16",
+            ),
+        ] {
+            assert_eq!(
+                load_err(&with(&fields)),
+                format!("t.lua: {expected}"),
+                "{fields}"
+            );
+        }
+        let err = load_err(&with(&format!(
+            r#"{f} lists = {{ {{ id = "A b", name = "A" }} }},"#
+        )));
+        assert!(
+            err.starts_with("t.lua: plugin field `lists[1].id` must be"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn covers_come_with_the_plugins_headers_and_a_cap() {
+        let server = MockServer::start().await;
+        Mock::given(path("/c.jpg"))
+            .and(header("referer", "https://example.com/"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"cover".to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(path("/big.jpg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![1; COVER_CAP + 1]))
+            .mount(&server)
+            .await;
+        let source = load(
+            "",
+            &format!(
+                r#"headers = {{ Referer = "https://example.com/" }},
+                fetch_page = function() error("not for covers") end, {DEFAULT_FUNCTIONS}"#
+            ),
+        );
+        let url = |p: &str| format!("{}{p}", server.uri());
+        assert_eq!(source.fetch_cover(&url("/c.jpg")).await.unwrap(), b"cover");
+        let err = source.fetch_cover(&url("/big.jpg")).await.unwrap_err();
+        assert!(err.to_string().ends_with("larger than 8 MiB"), "{err}");
+        assert!(source.fetch_cover(&url("/gone.jpg")).await.is_err());
     }
 
     #[tokio::test]

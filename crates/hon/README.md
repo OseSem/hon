@@ -10,6 +10,7 @@
   <a href="#keys">Keys</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="#anilist">AniList</a> ·
+  <a href="#backup">Backup</a> ·
   <a href="#sources">Sources</a>
 </p>
 
@@ -275,6 +276,45 @@ self-hosted trackers, not for AniList.
 
 The login lasts a year. hon saves it next to `hon.db`, readable only by you.
 
+## Backup
+
+```sh
+hon backup                       # hon-backup-2026-12-21.zip in this folder
+hon backup ~/Dropbox/hon.zip     # or give it a name; it never overwrites a file
+hon restore hon.zip              # add the backup to what's here
+hon restore hon.zip --settings   # and take its settings
+hon restore hon.zip --replace    # put the backup in place of what's here
+```
+
+A backup is a zip of JSON files with your library and its categories, reading progress,
+bookmarks, settings, AniList links, and which sources you installed from which repos, with
+what you set for each. Your AniList login, your downloads and cover images stay out. [hon-gui](../hon-gui) reads and writes the same files.
+
+A restore adds to your library. A chapter that's read on either side ends up read, and an
+unfinished one keeps the page saved last. Categories with the same name become one, and new
+ones go after yours. Your settings stay unless you haven't changed any yet or pass
+`--settings`. The same goes for each source's settings, and a source the restore installs
+gets the ones in the backup. `--replace` swaps the library, categories, progress, bookmarks,
+AniList links and settings for the backup's, and drops progress still waiting to go to
+AniList. It leaves your installed sources alone.
+
+- hon checks the whole file first. When it's damaged or a newer hon made it, or when the
+  restore fails, your data stays as it was.
+- Before each restore hon backs up what you have to `backups/`, next to `hon.db`, and keeps
+  the latest five. `hon restore --replace` with one of those takes a restore back.
+- Close other hon windows first. hon refuses to restore while one is open, since it would
+  save its old settings over the restored ones.
+- hon asks before it adds a source repo or takes a `viewer` command from a backup, because
+  both run code someone else may have written. It installs sources the way `hon source
+  install` does, signature and hashes included. Without a terminal to ask in, it leaves them
+  out, `--yes` or not.
+- Download, library and theme folders that don't exist on this computer are left out, and hon
+  lists them.
+- hon-gui fetches covers again. One that only a source has comes back when you next open the
+  series from that source's list under Discover.
+- Restoring sends nothing to AniList. A restored series goes there once you finish a chapter
+  of it.
+
 ## Sources
 
 hon has no sources built in. Each source is a Lua plugin from a source repo. Add a repo,
@@ -286,12 +326,15 @@ hon repo add --git <clone-url>  # anything git can clone, private repos too
 hon source list                 # what the added repos offer
 hon source install <id>
 hon source update               # refresh the repos and install newer versions
+hon source settings <id>        # what the source lets you set
+hon source settings <id> <setting> <value>
 ```
 
 Before running a source, hon checks the repo's signature and every file's hash. Plugins run
 in a sandbox with no file access and no commands, and they reach the network only through
 hon. Your library and history don't depend on which sources are installed. Install a
-source with the same id again and its saved pages come back.
+source with the same id again and its saved pages come back. Its settings don't: they stay
+through updates, and go when you remove the source.
 
 [docs/plugins.md](../../docs/plugins.md) covers writing a source and publishing a repo.
 

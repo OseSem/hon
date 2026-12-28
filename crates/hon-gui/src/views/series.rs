@@ -28,8 +28,8 @@ use hon_core::db::{Link, Progress, resume_page};
 use hon_core::model::{ChapterNo, ChapterRef, SourceId};
 
 use super::common::{
-    backdrop, column, cover, heading, is_new, library_button, meter, pill, row, seg_text,
-    segmented, synopsis, tip,
+    backdrop, categories_button, column, cover, heading, is_new, library_button, meter, pill, row,
+    seg_text, segmented, synopsis, tip,
 };
 use super::{Batch, CONTENT_MAX, COVER_RATIO, SourceChoice};
 use crate::downloads::{Msg as DownloadMsg, State as DownloadState};
@@ -127,6 +127,7 @@ struct Stamp<'a> {
     linking: bool,
     logged_in: bool,
     in_library: bool,
+    categories: Vec<String>,
     more: bool,
     newest_first: bool,
     unread_only: bool,
@@ -202,6 +203,9 @@ impl<'a> Stamp<'a> {
             linking: view.linking.is_some(),
             logged_in: app.logged_in(),
             in_library: app.in_library(series),
+            categories: (app.categories.names_of(series).iter())
+                .map(|n| n.to_string())
+                .collect(),
             more: tab.more,
             newest_first: app.newest_first,
             unread_only: app.unread_only,
@@ -237,6 +241,7 @@ impl<'a> Stamp<'a> {
             linking: self.linking,
             logged_in: self.logged_in,
             in_library: self.in_library,
+            categories: self.categories,
             more: self.more,
             newest_first: self.newest_first,
             unread_only: self.unread_only,
@@ -462,6 +467,7 @@ fn header(app: &App, tab: &Tab, color: Color) -> AnyElement {
         );
     }
     actions = actions.child(library_button(app, view.series.id));
+    actions = actions.children(categories_button(app, view.series.id));
     if let Some(anilist) = anilist_button(app, view) {
         actions = actions.child(anilist);
     }

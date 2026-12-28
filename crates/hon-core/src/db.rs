@@ -7,6 +7,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{ChapterNo, ChapterRef, MangaRef, SourceId};
 
+mod backup;
+mod categories;
+
+pub use backup::{Mode, Restore, Settings};
+pub(crate) use categories::tidy;
+pub use categories::{Category, NewSeries};
+
 const MIGRATIONS: &[&str] = &[
     "
     CREATE TABLE series (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, title TEXT NOT NULL);
@@ -44,6 +51,15 @@ const PLUGIN_TABLES: &str = "
       name TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (repo_id, name));
 ";
 
+/// The values set for installed plugins' settings, as text: an option's id, or `on`/`off`. Only
+/// what the user changed has a row. They go with the plugin, and an update keeps them. Not a
+/// migration, for the same reason as `PLUGIN_TABLES`.
+const PLUGIN_SETTING_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS plugin_setting (
+      source_id TEXT NOT NULL REFERENCES plugin_source(id) ON DELETE CASCADE,
+      setting TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (source_id, setting));
+";
+
 /// Which tracker entry each series is linked to and the progress waiting to be sent there.
 /// Not a migration, for the same reason as `PLUGIN_TABLES`. Rows belong to one tracker account:
 /// another account's links and queue are never used.
@@ -56,6 +72,12 @@ const TRACK_TABLES: &str = "
       series_id INTEGER NOT NULL REFERENCES series(id), tracker TEXT NOT NULL,
       account TEXT NOT NULL, progress INTEGER NOT NULL, queued_at INTEGER NOT NULL,
       PRIMARY KEY (series_id, tracker, account));
+";
+
+/// Series a restore changed: nothing about them is sent to a tracker until a chapter of
+/// theirs is read here. Not a migration, for the same reason as `PLUGIN_TABLES`.
+const HOLD_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS track_hold (series_id INTEGER PRIMARY KEY REFERENCES series(id));
 ";
 
 /// Where each series was found: its entry on each source, so opening it again fetches
@@ -231,10 +253,13 @@ impl Db {
             tx.commit()?;
         }
         conn.execute_batch(PLUGIN_TABLES)?;
+        conn.execute_batch(PLUGIN_SETTING_TABLE)?;
         conn.execute_batch(TRACK_TABLES)?;
+        conn.execute_batch(HOLD_TABLE)?;
         conn.execute_batch(SOURCE_TABLES)?;
         conn.execute_batch(LIBRARY_TABLE)?;
         conn.execute_batch(CHAPTER_TABLE)?;
+        conn.execute_batch(categories::CATEGORY_TABLES)?;
         Ok(Db {
             conn,
             unread: RefCell::default(),
@@ -353,7 +378,8 @@ impl Db {
         Ok(())
     }
 
-    /// Takes `series` out of the library. Its reading progress stays.
+    /// Takes `series` out of the library. Its reading progress stays, and its categories
+    /// wait for it to come back.
     pub fn remove_from_library(&self, series: i64) -> anyhow::Result<()> {
         self.conn
             .execute("DELETE FROM library WHERE series_id = ?1", [series])?;
@@ -610,7 +636,27 @@ impl Db {
         Ok(())
     }
 
+    /// Marks a chapter read or unread, as the user did. Reading one lets a restored series'
+    /// progress go to the tracker again.
     pub fn set_read(&self, series: i64, ch: ChapterNo, read: bool) -> anyhow::Result<()> {
+        self.mark(series, ch, read)?;
+        if read {
+            self.conn
+                .execute("DELETE FROM track_hold WHERE series_id = ?1", [series])?;
+        }
+        Ok(())
+    }
+
+    /// Whether a restore changed `series` and no chapter of it was read here since.
+    pub fn tracking_held(&self, series: i64) -> anyhow::Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM track_hold WHERE series_id = ?1)",
+            [series],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn mark(&self, series: i64, ch: ChapterNo, read: bool) -> anyhow::Result<()> {
         self.conn.execute(
             "INSERT INTO chapter_progress (series_id, chapter, read, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -623,11 +669,12 @@ impl Db {
         Ok(())
     }
 
-    /// Marks every chapter of `chapters` read in one transaction.
+    /// Marks every chapter of `chapters` read in one transaction, because the tracker says
+    /// so: a restored series' own progress still waits.
     pub fn set_all_read(&self, series: i64, chapters: &[ChapterNo]) -> anyhow::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         for &ch in chapters {
-            self.set_read(series, ch, true)?;
+            self.mark(series, ch, true)?;
         }
         tx.commit()?;
         Ok(())
@@ -839,6 +886,37 @@ impl Db {
             .conn
             .execute("DELETE FROM plugin_source WHERE id = ?1", [id])?;
         Ok(n > 0)
+    }
+
+    /// The saved settings of installed plugin `id`: setting to value.
+    pub fn plugin_settings(&self, id: &str) -> anyhow::Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT setting, value FROM plugin_setting WHERE source_id = ?1")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Saves a setting of installed plugin `id`, or with `None` forgets it, which leaves the
+    /// plugin's default.
+    pub fn set_plugin_setting(
+        &self,
+        id: &str,
+        setting: &str,
+        value: Option<&str>,
+    ) -> anyhow::Result<()> {
+        match value {
+            Some(value) => self.conn.execute(
+                "INSERT OR REPLACE INTO plugin_setting (source_id, setting, value)
+                 VALUES (?1, ?2, ?3)",
+                params![id, setting, value],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM plugin_setting WHERE source_id = ?1 AND setting = ?2",
+                params![id, setting],
+            )?,
+        };
+        Ok(())
     }
 
     /// Records a sync of repo `repo_id` in one transaction: its name and index, its installed

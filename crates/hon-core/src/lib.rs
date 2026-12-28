@@ -2,6 +2,8 @@
 //! them, the library database and chapter downloads.
 
 pub mod alloc;
+pub mod backup;
+pub mod browse;
 pub mod comicinfo;
 pub mod db;
 pub mod download;

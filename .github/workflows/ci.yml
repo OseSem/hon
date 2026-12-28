@@ -84,6 +84,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked -p hon-gui --all-targets -- -D warnings
       - run: cargo test --locked -p hon-gui
+      # Windows alone can't replace a running program, so there the updater is tried for real.
+      # Without debug assertions hon-gui has no console, as in a release.
+      - name: Update an old hon-gui to a new one
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          HON_LATEST_RELEASE_URL: http://127.0.0.1:8977/latest
+        run: |
+          build() {
+            cargo build "$@" -p hon-gui --features self-update \
+              --config profile.dev.package.hon-gui.debug-assertions=false
+          }
+          build --locked
+          cp target/debug/hon-gui.exe "$RUNNER_TEMP/old.exe"
+          sed -i 's/^version.workspace = true/version = "99.0.0"/' crates/hon-gui/Cargo.toml
+          build --offline
+          python .github/try-update.py "$RUNNER_TEMP/old.exe" target/debug/hon-gui.exe
 
   musl:
     # The release's x86_64-unknown-linux-musl build: dist cross-compiles it with
