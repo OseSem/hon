@@ -115,6 +115,35 @@ pub struct MangaRef {
     pub url: String,
 }
 
+/// Something a source names: a list to browse, or an option of a setting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub id: String,
+    pub name: String,
+}
+
+/// Where a list goes on, as the source said it; handed back to it unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Text(String),
+    Number(i64),
+}
+
+/// One page of a source's list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BrowsePage {
+    pub entries: Vec<BrowseEntry>,
+    /// `None` at the list's end.
+    pub next: Option<Cursor>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowseEntry {
+    pub manga: MangaRef,
+    /// An http or https URL, for [`Source::fetch_cover`](crate::sources::Source::fetch_cover).
+    pub cover: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChapterRef {
     pub source: SourceId,

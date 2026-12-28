@@ -24,6 +24,7 @@
 
 use std::ops::Range;
 
+use super::ValueHandler;
 use gpui::{
     AnyElement, App, IntoElement, ParentElement, RenderOnce, SharedString, StyleRefinement, Styled,
     UniformListScrollHandle, Window, div, uniform_list,
@@ -34,6 +35,19 @@ thread_local! {
         Default::default();
 }
 
+thread_local! {
+    /// What each list's `on_shown` last heard: the rows on screen, and how many there were.
+    static TOLD: std::cell::RefCell<std::collections::HashMap<String, (Range<usize>, usize)>> =
+        Default::default();
+}
+
+/// Has the list `id` start over when it's next drawn: at its top, and saying which rows are on
+/// screen even if they're the same ones. For a list whose rows are read again.
+pub fn start_over(id: &str) {
+    super::scroll::forget(id);
+    TOLD.with_borrow_mut(|t| t.remove(id));
+}
+
 type Row = Box<dyn Fn(usize, &mut Window, &mut App) -> AnyElement>;
 
 #[derive(IntoElement)]
@@ -42,6 +56,7 @@ pub struct Rows {
     count: usize,
     row: Row,
     outer: gpui::Div,
+    on_shown: Option<ValueHandler<Range<usize>>>,
 }
 
 pub fn rows(
@@ -54,6 +69,16 @@ pub fn rows(
         count,
         row: Box::new(row),
         outer: div(),
+        on_shown: None,
+    }
+}
+
+impl Rows {
+    /// Hears which rows are on screen, whenever other rows are or the list got longer or
+    /// shorter: for a list that reads on as its end nears.
+    pub fn on_shown(mut self, handler: ValueHandler<Range<usize>>) -> Self {
+        self.on_shown = Some(handler);
+        self
     }
 }
 
@@ -75,12 +100,26 @@ impl RenderOnce for Rows {
             h.entry(key.clone()).or_default().clone()
         });
         let base = handle.0.borrow().base_handle.clone();
+        let bar = format!("{key}-bar");
         super::scroll::adopt(&key, base.clone(), window.current_view());
         let row = self.row;
+        let (count, on_shown) = (self.count, self.on_shown);
         let list = uniform_list(
             self.id,
             self.count,
             move |range: Range<usize>, window, cx| {
+                // gpui also asks for the first row alone, to measure it.
+                if let Some(on_shown) = on_shown.clone()
+                    && (range != (0..1) || count == 1)
+                {
+                    let now = (range.clone(), count);
+                    let news =
+                        TOLD.with_borrow_mut(|t| t.insert(key.clone(), now.clone())) != Some(now);
+                    if news {
+                        let range = range.clone();
+                        window.defer(cx, move |window, cx| on_shown(range, window, cx));
+                    }
+                }
                 range.map(|i| row(i, window, cx)).collect::<Vec<_>>()
             },
         )
@@ -89,6 +128,6 @@ impl RenderOnce for Rows {
         self.outer
             .relative()
             .child(list)
-            .child(super::scroll::Bar::new(format!("{key}-bar"), base))
+            .child(super::scroll::Bar::new(bar, base))
     }
 }

@@ -102,8 +102,13 @@ pub enum Msg {
 }
 
 impl State {
-    /// `downloading` counts the chapters still downloading, which a restart would lose.
-    pub fn update(&mut self, msg: Msg, downloading: usize, notes: &mut Vec<String>) -> Task<Msg> {
+    /// `waits_for` says why hon can't restart yet, if it can't.
+    pub fn update(
+        &mut self,
+        msg: Msg,
+        waits_for: Option<String>,
+        notes: &mut Vec<String>,
+    ) -> Task<Msg> {
         match msg {
             Msg::Check => {
                 if matches!(self, State::Installing(..) | State::Installed(..)) {
@@ -178,15 +183,8 @@ impl State {
                 let State::Installed(_, path) = self else {
                     return Task::none();
                 };
-                if downloading > 0 {
-                    let chapters = match downloading {
-                        1 => "a chapter is".to_string(),
-                        n => format!("{n} chapters are"),
-                    };
-                    notes.push(format!(
-                        "Restarting now would lose downloads: {chapters} still on the way. \
-                         Wait for them, or stop them under Downloads."
-                    ));
+                if let Some(why) = waits_for {
+                    notes.push(why);
                     return Task::none();
                 }
                 let path = path.clone();
@@ -601,9 +599,9 @@ mod tests {
             asked,
             found: Err("offline".into()),
         };
-        let _ = state.update(failed(false), 0, &mut notes);
+        let _ = state.update(failed(false), None, &mut notes);
         assert_eq!(state, State::Unknown);
-        let _ = state.update(failed(true), 0, &mut notes);
+        let _ = state.update(failed(true), None, &mut notes);
         assert_eq!(state, State::Failed("offline".into()));
         assert!(notes.is_empty());
     }
@@ -616,20 +614,11 @@ mod tests {
             asked: false,
             found: Ok(None),
         };
-        let _ = state.update(late, 0, &mut notes);
+        let _ = state.update(late, None, &mut notes);
         assert_eq!(state, State::Installing(release("1.0.0"), 40));
-        let _ = state.update(Msg::Installed(Err("no room".into())), 0, &mut notes);
+        let _ = state.update(Msg::Installed(Err("no room".into())), None, &mut notes);
         assert_eq!(state, State::Available(release("1.0.0")));
         assert_eq!(notes, ["Couldn't update hon to 1.0.0: no room"]);
-    }
-
-    #[test]
-    fn a_restart_waits_for_chapters_downloading() {
-        let mut state = State::Installed(release("1.0.0"), "/x/hon.app".into());
-        let mut notes = Vec::new();
-        assert!(state.update(Msg::Restart, 2, &mut notes).is_none());
-        assert!(notes[0].contains("2 chapters are"), "{notes:?}");
-        assert!(!state.update(Msg::Restart, 0, &mut notes).is_none());
     }
 
     /// A release's archive holding a script that says `says`, and the old hon it replaces.

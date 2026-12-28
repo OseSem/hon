@@ -12,15 +12,23 @@ use mlua::chunk::ChunkMode;
 use mlua::{FromLuaMulti, IntoLuaMulti, Lua, RegistryKey, Table, Value, VmState};
 use sha2::{Digest, Sha256};
 
+use crate::model::Named;
 use crate::plugins::host::http::{self, Http};
 use crate::plugins::host::text::PluginId;
 use crate::plugins::host::{HostJobs, LogSink};
 use crate::plugins::host::{html, text};
 use crate::plugins::index::valid_lib_name;
+use crate::plugins::settings::{self, SettingDef, Values};
 
 /// The plugin interface version this hon implements. A plugin declaring a higher `api` needs a
 /// newer hon.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
+/// The first `api` whose plugins may have `lists`, `browse` and `settings`. In older ones the
+/// names mean nothing to hon, whatever the plugin keeps under them.
+pub const BROWSE_API: u32 = 2;
+
+/// More lists than this is an error.
+pub const MAX_LISTS: usize = 16;
 
 const DEFAULT_REQUESTS_PER_SECOND: f64 = 4.0;
 const REQUESTS_PER_SECOND_RANGE: std::ops::RangeInclusive<f64> = 0.1..=50.0;
@@ -38,6 +46,9 @@ pub struct Manifest {
     /// Sent on every request the plugin makes, sorted by name.
     pub headers: Vec<(String, String)>,
     pub has_fetch_page: bool,
+    /// What `browse` can list. Empty without a `browse`.
+    pub lists: Vec<Named>,
+    pub settings: Vec<SettingDef>,
 }
 
 /// Where `require("name")` finds `<name>.lua`.
@@ -95,6 +106,8 @@ pub struct HostConfig {
     pub http: Arc<Http>,
     /// Where `log.debug` goes. The default drops messages.
     pub log: LogSink,
+    /// The values saved for the plugin's settings, by setting id. See [`settings::resolve`].
+    pub saved: Arc<HashMap<String, String>>,
     /// Lets tests install their own host functions through the real install path.
     #[cfg(test)]
     test_install: Option<fn(&Lua) -> mlua::Result<()>>,
@@ -108,6 +121,7 @@ impl Default for HostConfig {
             memory_limit: 64 << 20,
             http: Arc::new(Http::default()),
             log: Arc::new(|_, _| {}),
+            saved: Arc::default(),
             #[cfg(test)]
             test_install: None,
         }
@@ -225,6 +239,10 @@ impl Runtime {
         drop(deadline);
         let (plugin, manifest) = loaded?;
         lua.set_app_data(PluginId(manifest.id.clone()));
+        lua.set_app_data(Values::new(&settings::resolve(
+            &manifest.settings,
+            &host.saved,
+        )));
         host.http
             .configure(&manifest)
             .map_err(|e| anyhow!("{chunk_name}: {e:#}"))?;
@@ -427,6 +445,11 @@ fn read_manifest(plugin: &Table) -> anyhow::Result<Manifest> {
         Some(Value::Boolean(b)) => b,
         Some(_) => bail!("plugin field `nsfw` must be a boolean"),
     };
+    let lists = lists(plugin, api)?;
+    let settings = match field(plugin, "settings")? {
+        Some(v) if api >= BROWSE_API => settings::read_settings(v)?,
+        _ => Vec::new(),
+    };
     Ok(Manifest {
         id: required_string(plugin, "id")?,
         name: display_name(plugin)?,
@@ -437,7 +460,39 @@ fn read_manifest(plugin: &Table) -> anyhow::Result<Manifest> {
         requests_per_second,
         headers: headers(plugin)?,
         has_fetch_page,
+        lists,
+        settings,
     })
+}
+
+/// The manifest's `lists`, which come with a `browse` function or not at all.
+fn lists(plugin: &Table, api: u32) -> anyhow::Result<Vec<Named>> {
+    if api < BROWSE_API {
+        return Ok(Vec::new());
+    }
+    let browse = match field(plugin, "browse")? {
+        Some(Value::Function(_)) => true,
+        Some(_) => bail!("plugin field `browse` must be a function"),
+        None => false,
+    };
+    match (field(plugin, "lists")?, browse) {
+        (Some(lists), true) => settings::read_named_up_to("lists", lists, MAX_LISTS),
+        (Some(_), false) => bail!("plugin has `lists` but is missing `browse`"),
+        (None, true) => bail!("plugin has `browse` but is missing `lists`"),
+        (None, false) => Ok(Vec::new()),
+    }
+}
+
+/// A copy of a string in the manifest that hon keeps: UTF-8 and at most 64 KiB.
+pub(crate) fn raw_text(s: &mlua::LuaString) -> anyhow::Result<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() > 64 << 10 {
+        bail!("it is longer than 64 KiB");
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(s) => Ok(s.to_string()),
+        Err(_) => bail!("it must be valid UTF-8"),
+    }
 }
 
 /// The name goes into every error and onto the screen, so control characters become spaces.

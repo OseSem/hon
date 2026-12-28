@@ -12,6 +12,7 @@ use super::common::{column, group, row, seg_text, segmented, setting, switch, ti
 use super::shell::SHORTCUTS;
 use crate::new_version::{self, Msg as VersionMsg, State};
 use crate::settings::{Backdrop, Fit, Mode};
+use crate::theme::source::Theme as _;
 use crate::theme::{self, Color, Palette, alpha, colors, icon};
 use crate::tracking::Msg as TrackingMsg;
 use crate::ui;
@@ -25,6 +26,7 @@ pub enum Pane {
     Appearance,
     Library,
     Tracking,
+    Backup,
     Window,
     Terminal,
     Keyboard,
@@ -32,11 +34,12 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 8] = [
+    pub const ALL: [Pane; 9] = [
         Pane::Reading,
         Pane::Appearance,
         Pane::Library,
         Pane::Tracking,
+        Pane::Backup,
         Pane::Window,
         Pane::Terminal,
         Pane::Keyboard,
@@ -49,6 +52,7 @@ impl Pane {
             Pane::Appearance => "Appearance",
             Pane::Library => "Library",
             Pane::Tracking => "Tracking",
+            Pane::Backup => "Backup",
             Pane::Window => "Window",
             Pane::Terminal => "Terminal app",
             Pane::Keyboard => "Keyboard",
@@ -62,6 +66,7 @@ impl Pane {
             Pane::Appearance => icon::PALETTE,
             Pane::Library => icon::LIBRARY,
             Pane::Tracking => icon::LINK,
+            Pane::Backup => icon::ARCHIVE,
             Pane::Window => icon::APP_WINDOW,
             Pane::Terminal => icon::TERMINAL,
             Pane::Keyboard => icon::KEYBOARD,
@@ -77,6 +82,7 @@ impl Pane {
             Pane::Tracking => {
                 "Reading progress kept on a tracker, where apps like Mihon see it too."
             }
+            Pane::Backup => "Your library in one file, for safekeeping or another computer.",
             Pane::Window => "Tabs, and what happens when hon is opened again.",
             Pane::Terminal => "Saved to config.toml, which hon in the terminal reads.",
             Pane::Keyboard => "Keys that work while reading and around the app.",
@@ -110,6 +116,7 @@ pub fn settings(app: &App, ctx: &Ctx) -> AnyElement {
         Pane::Appearance => appearance_settings(app),
         Pane::Library => library_settings(app),
         Pane::Tracking => tracking_settings(app, ctx),
+        Pane::Backup => crate::backup::pane(app),
         Pane::Window => window_settings(app),
         Pane::Terminal => terminal_settings(app),
         Pane::Keyboard => vec![group(None, keyboard_rows()).into_any_element()],

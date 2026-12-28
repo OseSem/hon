@@ -1,6 +1,7 @@
 //! What AniList knows about a series, kept on disk so each is asked for once: cover and
-//! banner art, a dominant color, and the facts a series page shows. Sources give none of
-//! this. Also AniList's trending manga, for the Discover screen.
+//! banner art, a dominant color, and the facts a series page shows. Of these a source gives
+//! at most a cover, which stands in where AniList has none. Also AniList's trending manga,
+//! for the Discover screen.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,6 +75,8 @@ pub struct Cover {
     pub info: Info,
     /// The art is the series folder's own cover file, which AniList's never replaces.
     pub own: bool,
+    /// AniList wasn't asked or didn't answer, so what it has may still replace this.
+    pub unanswered: bool,
     /// The file `image` names.
     file: Option<PathBuf>,
 }
@@ -83,6 +86,11 @@ impl Cover {
     pub fn wants_header(&self) -> Option<PathBuf> {
         let wanted = self.banner.is_none() && self.backdrop.is_none();
         self.file.clone().filter(|_| wanted)
+    }
+
+    fn stand_in(&mut self, file: Option<PathBuf>) {
+        self.image = file.as_ref().map(Picture::from_path);
+        self.file = file;
     }
 }
 
@@ -121,27 +129,60 @@ impl Covers {
     }
 
     /// What's known about the series under `key`: from disk, else from AniList by its
-    /// linked entry or by `title`. Empty on network errors, so it's tried again later.
+    /// linked entry or by `title`. A source's cover kept for it stands in for the one AniList
+    /// hasn't got.
     pub async fn get(&self, key: &str, title: &str, anilist_id: Option<i64>) -> Cover {
+        let Some(mut cover) = self.known(key, title, anilist_id).await else {
+            return self.kept(key);
+        };
+        if cover.image.is_none() {
+            cover.stand_in(self.kept(key).file);
+        }
+        cover
+    }
+
+    /// The cover a source gave for the series under `key`, if one was kept. Asks AniList
+    /// nothing.
+    pub fn kept(&self, key: &str) -> Cover {
+        let mut cover = Cover {
+            unanswered: true,
+            ..Cover::default()
+        };
+        cover.stand_in(Some(self.source_file(key)).filter(|file| file.exists()));
+        cover
+    }
+
+    /// Keeps the cover a source gave for the series under `key`, and shows it as `cover`.
+    pub async fn keep(&self, key: &str, bytes: Vec<u8>, cover: &mut Cover) {
+        let file = self.source_file(key);
+        if keep_small(bytes, file.clone()).await.is_some() {
+            cover.stand_in(Some(file));
+        }
+    }
+
+    fn source_file(&self, key: &str) -> PathBuf {
+        named(&self.base(key), "source.jpg")
+    }
+
+    /// What AniList knows about the series under `key`; nothing in it when it has no such
+    /// series. `None` on network errors, so it's tried again later.
+    async fn known(&self, key: &str, title: &str, anilist_id: Option<i64>) -> Option<Cover> {
         let base = self.base(key);
         if let Some(cover) = load(base.clone()).await {
-            return cover;
+            return Some(cover);
         }
         let _turn = self.gate.acquire().await;
         let body = match anilist_id {
             Some(id) => json!({ "query": format!("{BY_ID} {FIELDS}"), "variables": { "id": id } }),
             None => json!({ "query": format!("{BY_TITLE} {FIELDS}"), "variables": { "q": title } }),
         };
-        let media = match self.ask(body).await {
-            Ok(value) => value["data"]["Media"].clone(),
-            Err(_) => return Cover::default(),
-        };
+        let media = self.ask(body).await.ok()?["data"]["Media"].clone();
         if media.is_null() {
             let _ = save(&base, &Info::default(), None);
-            return Cover::default();
+            return Some(Cover::default());
         }
         self.store(&base, &media).await;
-        load(base).await.unwrap_or_default()
+        load(base).await
     }
 
     /// AniList's names for the series under `key`: from disk, else asked by its linked entry
@@ -169,12 +210,12 @@ impl Covers {
     }
 
     /// The cover of a series in the library folders: the cover image in its folder, else
-    /// AniList's when `anilist`, else its first page.
+    /// AniList's when `anilist`, else one a source gave, else its first page.
     pub async fn local(&self, key: &str, series: &LocalSeries, anilist: bool) -> Cover {
         let mut cover = if anilist {
             self.get(key, &series.title, None).await
         } else {
-            Cover::default()
+            self.kept(key)
         };
         let art = match &series.cover {
             Some(file) => self.own_cover(key, file).await,
@@ -182,9 +223,9 @@ impl Covers {
             None => None,
         };
         if let Some(file) = art {
-            cover.image = Some(Picture::from_path(&file));
-            cover.file = Some(file);
+            cover.stand_in(Some(file));
             cover.own = series.cover.is_some();
+            cover.unanswered = false;
         }
         cover
     }
@@ -420,6 +461,32 @@ fn clean(description: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The most memory decoding a cover from a source may take.
+const DECODE_CAP: u64 = 256 << 20;
+
+/// Writes an image a source gave to `file`, at the size covers are drawn. `None` when it's
+/// no image hon draws, or one too big to be a cover.
+pub async fn keep_small(bytes: Vec<u8>, file: PathBuf) -> Option<Picture> {
+    let made = tokio::task::spawn_blocking(move || {
+        let mut reader = ::image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = ::image::Limits::default();
+        limits.max_alloc = Some(DECODE_CAP);
+        reader.limits(limits);
+        let img = reader.decode().ok()?;
+        let fits = img.width() <= COVER_SIZE.0 && img.height() <= COVER_SIZE.1;
+        let small = if fits {
+            img
+        } else {
+            img.thumbnail(COVER_SIZE.0, COVER_SIZE.1)
+        };
+        write_jpeg(&file, &small)?;
+        Some(Picture::from_path(&file))
+    });
+    made.await.ok()?
+}
+
 fn write_jpeg(path: &Path, img: &::image::DynamicImage) -> Option<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).ok()?;
@@ -532,6 +599,7 @@ fn cached(base: &Path) -> Option<Cover> {
         color: info.color.as_deref().and_then(parse_hex),
         info,
         own: false,
+        unanswered: false,
         file,
     })
 }
@@ -578,6 +646,38 @@ mod tests {
         assert!(cover.image.is_some() && cover.own);
         series.cover = None;
         assert!(!covers.local("t", &series, false).await.own);
+    }
+
+    /// A source's cover shows where AniList has none or didn't answer, also after a restart,
+    /// and never in place of AniList's.
+    #[tokio::test]
+    async fn a_sources_cover_stands_in_for_anilists() {
+        let dir = tempfile::tempdir().unwrap();
+        let covers = Covers::new(dir.path().to_path_buf());
+        let png = hon_core::download::test_images::png;
+        assert!(covers.kept("t").image.is_none());
+        covers
+            .keep("t", b"no image".to_vec(), &mut Cover::default())
+            .await;
+        assert!(covers.kept("t").image.is_none());
+
+        let mut cover = Cover::default();
+        covers.keep("t", png(), &mut cover).await;
+        assert!(cover.image.is_some() && cover.wants_header().is_some());
+
+        let covers = Covers::new(dir.path().to_path_buf());
+        let kept = covers.kept("t");
+        assert!(kept.image == cover.image && kept.unanswered);
+
+        // AniList has no such series.
+        let base = covers.base("t");
+        save(&base, &Info::default(), None).unwrap();
+        let got = covers.get("t", "T", None).await;
+        assert!(got.image == cover.image && !got.unanswered);
+
+        save(&base, &Info::default(), Some(&png())).unwrap();
+        let got = covers.get("t", "T", None).await;
+        assert_eq!(got.file, Some(dir.path().join("t.png")));
     }
 
     /// A saved trending list comes back whatever its age, with whether it's still fresh.

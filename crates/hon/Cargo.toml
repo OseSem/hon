@@ -15,10 +15,13 @@ homepage.workspace = true
 [dependencies]
 hon-core = { workspace = true, features = ["clap"] }
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 clap_mangen.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
+# Scales pages for the screen in 8 bits a channel; `image` goes through 32-bit floats.
+fast_image_resize.workspace = true
 futures.workspace = true
 image.workspace = true
 jiff.workspace = true

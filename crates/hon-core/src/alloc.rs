@@ -1,9 +1,9 @@
-//! hon-gui's allocator on macOS: blocks of [`BIG`] bytes or more (decoded pictures, pages,
+//! hon's and hon-gui's allocator on macOS: blocks of [`BIG`] bytes or more (decoded pictures, pages,
 //! downloads) each get their own VM region, and everything smaller goes to the system malloc.
 //!
 //! macOS malloc keeps the pages of freed medium blocks: decoding a screenful of covers left
 //! about 25 MB of freed but still dirty heap on Home, counted in the app's memory for as long
-//! as it ran. A region of its own goes back to the system the moment it's freed.
+//! as it ran, and hon's reader 350 MB of freed pages. A region of its own goes back to the system the moment it's freed.
 //!
 //! The regions are purgeable, so a block can be marked volatile with [`set_volatile`]: macOS
 //! then doesn't count it as the app's memory, and may take its pages when memory runs short.
@@ -29,7 +29,7 @@ pub const BIG: usize = 128 << 10;
 pub fn map_big_blocks() {
     // SAFETY: mallopt only sets a tunable; nothing else is allocating yet.
     if unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, BIG as libc::c_int) } == 0 {
-        eprintln!("warning: glibc didn't take hon-gui's mmap threshold");
+        eprintln!("warning: glibc didn't take the mmap threshold");
     }
 }
 
@@ -160,7 +160,7 @@ mod mac {
         bytes.len() < BIG || set_state(bytes, VM_PURGABLE_NONVOLATILE) != VM_PURGABLE_EMPTY
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn purge(bytes: &[u8]) {
         if bytes.len() >= BIG {
             set_state(bytes, VM_PURGABLE_EMPTY);
@@ -170,6 +170,36 @@ mod mac {
 
 #[cfg(target_os = "macos")]
 pub use mac::Alloc;
+
+/// Starts the program again with macOS malloc in its space-efficient mode, which it reads only
+/// as a process starts. That mode keeps far less freed memory around: hon-gui's Home went from
+/// 83 to 71 MB, hon's reader from 16 to 6. Exec keeps the process, so to the shell, the Dock
+/// and LaunchServices it's the same one. Set `MallocSpaceEfficient=0` to run without it.
+///
+/// Call it first thing in `main`: it changes the environment, which no other thread may be
+/// reading.
+#[cfg(target_os = "macos")]
+pub fn space_efficient_malloc() {
+    use std::os::unix::process::CommandExt;
+
+    const VAR: &str = "MallocSpaceEfficient";
+    if std::env::var_os(VAR).is_some() {
+        // malloc has read it by now, and it isn't meant for the programs this one starts.
+        // SAFETY: the caller runs this before there are other threads.
+        unsafe { std::env::remove_var(VAR) };
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut args = std::env::args_os();
+    let mut again = std::process::Command::new(exe);
+    if let Some(name) = args.next() {
+        again.arg0(name);
+    }
+    let err = again.args(args).env(VAR, "1").exec();
+    eprintln!("warning: couldn't restart with space-efficient malloc: {err}");
+}
 
 /// Lets macOS leave `bytes` out of the app's memory, and take them when it's short. They must
 /// be the whole of one block from the allocator, and not be read until [`set_nonvolatile`].
@@ -195,7 +225,7 @@ pub fn set_nonvolatile(bytes: &[u8]) -> bool {
 
 /// Has macOS take `bytes` right away, as it may under memory pressure, for tests of what
 /// happens then. They're left volatile; nothing happens elsewhere, or to small blocks.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub fn purge(bytes: &[u8]) {
     #[cfg(target_os = "macos")]
     mac::purge(bytes);
@@ -206,6 +236,11 @@ pub fn purge(bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What hon and hon-gui do; without it no block here would be purgeable.
+    #[cfg(target_os = "macos")]
+    #[global_allocator]
+    static ALLOC: Alloc = Alloc;
 
     #[test]
     fn volatile_bytes_come_back_intact() {

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::task::Task;
+use hon_core::comicinfo::ComicInfo;
 use hon_core::download::{Format, chapter_path, fetch_pages, write_chapter};
 use hon_core::model::{ChapterNo, ChapterRef};
 use hon_core::sources::Source;
@@ -173,6 +174,7 @@ impl Queue {
         let id = job.id;
         let path = chapter_path(&dir, &job.title, job.chapter.number, format);
         let chapter = job.chapter.clone();
+        let info = ComicInfo::of(&job.title, &chapter, source.as_ref());
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let task = rt.spawn(async move {
             let progress = tx.clone();
@@ -182,7 +184,7 @@ impl Queue {
                 })
                 .await?;
                 tokio::task::spawn_blocking(move || {
-                    write_chapter(&pages, format, &path).map(|()| path)
+                    write_chapter(&pages, format, &path, &info).map(|()| path)
                 })
                 .await?
             }

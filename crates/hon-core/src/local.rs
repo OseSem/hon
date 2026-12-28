@@ -2,14 +2,16 @@
 //! app hands over. Each folder in a library folder is a series and each comic file or image
 //! folder in it a chapter; a comic file on its own is a one-shot series.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use regex::Regex;
 
+use crate::comicinfo::ComicInfo;
 use crate::download::{Chapter, SAVED_PAGES, is_chapter_file, is_image_file, natural};
 use crate::model::{ChapterNo, ChapterRef, MangaRef, PageRef, SourceId, normalize_title};
 use crate::sources::Source;
@@ -18,6 +20,11 @@ pub const SLUG: &str = "local";
 
 /// How deep series may sit in a library folder: `Library/Publisher/Series/Chapter.cbz`.
 const MAX_DEPTH: usize = 3;
+
+/// How long to go on opening a series' files for their titles. A thousand take well under a
+/// second on a disk in the machine, but maybe not on a slow network share, and chapters
+/// without a title beat a source that times out.
+const TITLES_WITHIN: Duration = Duration::from_secs(2);
 
 /// Page URLs of local pages start with this, then the page number and the file.
 const SCHEME: &str = "local:";
@@ -40,7 +47,8 @@ pub struct LocalSeries {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalChapter {
     pub number: ChapterNo,
-    /// Set when the file's name says more than its number, as volumes and unnumbered files do.
+    /// Set when the file's name says more than its number, as volumes and unnumbered files
+    /// do; `LocalSeries::read_titles` finds the others.
     pub title: Option<String>,
     pub path: PathBuf,
 }
@@ -78,6 +86,28 @@ impl LocalSeries {
     pub fn keys(&self) -> Vec<String> {
         vec![normalize_title(&self.title)]
     }
+
+    /// Fills in the titles only the files' ComicInfo knows. This opens every file, so
+    /// scanning a library doesn't do it.
+    pub fn read_titles(&mut self) {
+        let start = Instant::now();
+        for ch in self.chapters.iter_mut().filter(|c| c.title.is_none()) {
+            if start.elapsed() > TITLES_WITHIN {
+                return;
+            }
+            ch.title = ComicInfo::read(&ch.path)
+                .and_then(|info| info.title)
+                .filter(|title| !only_numbers(title, ch.number));
+        }
+    }
+}
+
+/// Whether a title is no more than `Chapter 12`, which many tools write for untitled ones.
+fn only_numbers(title: &str, number: ChapterNo) -> bool {
+    let rest = title.trim_start_matches(|c: char| !c.is_ascii_digit());
+    let label = normalize_title(&title[..title.len() - rest.len()]);
+    ["", "chapter", "ch", "episode", "ep"].contains(&label.as_str())
+        && ChapterNo::parse(rest) == Some(number)
 }
 
 fn modified(path: &Path) -> Option<jiff::Timestamp> {
@@ -143,7 +173,7 @@ pub fn series_at(path: &Path) -> Option<LocalSeries> {
                 title: None,
                 path: path.to_path_buf(),
             }],
-            title,
+            title: spelled_out(title, path),
             path: path.to_path_buf(),
             cover: None,
         });
@@ -172,9 +202,10 @@ pub fn series_at(path: &Path) -> Option<LocalSeries> {
     if files.is_empty() {
         files.push(path.to_path_buf());
     }
+    let chapters = number_chapters(&title, files);
     Some(LocalSeries {
-        chapters: number_chapters(&title, files),
-        title,
+        title: spelled_out(title, &chapters[0].path),
+        chapters,
         path: path.to_path_buf(),
         cover,
     })
@@ -191,6 +222,19 @@ fn title_of(path: &Path) -> String {
         .into_owned()
 }
 
+/// `title` as ComicInfo in the series' file `chapter` has it, when `title` looks to have lost
+/// characters a file name can't hold (`Re_Zero` for `Re:Zero`). Reading progress is kept under
+/// the normalized title, so a series ComicInfo files under any other keeps its own.
+fn spelled_out(title: String, chapter: &Path) -> String {
+    if !title.contains('_') {
+        return title;
+    }
+    ComicInfo::read(chapter)
+        .and_then(|info| info.series)
+        .filter(|series| normalize_title(series) == normalize_title(&title))
+        .unwrap_or(title)
+}
+
 fn has_images(dir: &Path) -> bool {
     entries(dir).iter().any(|p| p.is_file() && is_image_file(p))
 }
@@ -200,29 +244,15 @@ fn is_cover(path: &Path) -> bool {
     ["cover", "folder", "poster"].contains(&stem.to_lowercase().as_str())
 }
 
-/// Numbers chapters by their names; when some name has no number, or two the same one, by
+/// Numbers chapters by their names, and by ComicInfo the ones whose name has no number or
+/// the same one as another's. When that leaves a file without a number of its own, all go by
 /// their order instead, so every file still gets a chapter.
+///
+/// Reading progress is kept by number, so a name that works is never overruled: files that
+/// were numbered by name before hon read ComicInfo keep their numbers.
 fn number_chapters(series: &str, mut files: Vec<PathBuf>) -> Vec<LocalChapter> {
     files.sort_by_key(|p| natural(&p.file_name().unwrap_or_default().to_string_lossy()));
-    let named: Vec<Option<(ChapterNo, Option<String>)>> = files
-        .iter()
-        .map(|p| parse_name(series, &title_of(p)))
-        .collect();
-    let unique: HashSet<ChapterNo> = named.iter().flatten().map(|(n, _)| *n).collect();
-    let mut chapters: Vec<LocalChapter> = if unique.len() == files.len() {
-        files
-            .into_iter()
-            .zip(named)
-            .map(|(path, named)| {
-                let (number, title) = named.expect("every file has a number");
-                LocalChapter {
-                    number,
-                    title,
-                    path,
-                }
-            })
-            .collect()
-    } else {
+    let mut chapters = numbered(series, &files).unwrap_or_else(|| {
         files
             .into_iter()
             .enumerate()
@@ -232,9 +262,43 @@ fn number_chapters(series: &str, mut files: Vec<PathBuf>) -> Vec<LocalChapter> {
                 path,
             })
             .collect()
-    };
+    });
     chapters.sort_by_key(|c| c.number);
     chapters
+}
+
+/// The chapters by the numbers in their names and ComicInfo; `None` as soon as one has none
+/// of its own, so a library without ComicInfo has at most one file per series opened.
+fn numbered(series: &str, files: &[PathBuf]) -> Option<Vec<LocalChapter>> {
+    let named: Vec<Option<(ChapterNo, Option<String>)>> = files
+        .iter()
+        .map(|p| parse_name(series, &title_of(p)))
+        .collect();
+    let mut uses: HashMap<ChapterNo, usize> = HashMap::new();
+    for (number, _) in named.iter().flatten() {
+        *uses.entry(*number).or_default() += 1;
+    }
+    let mut taken = HashSet::new();
+    files
+        .iter()
+        .zip(named)
+        .map(|(path, named)| {
+            let (number, title) = match named {
+                Some((number, title)) if uses[&number] == 1 => (number, title),
+                _ => {
+                    let info = ComicInfo::read(path)?;
+                    let number = info.number?;
+                    let title = info.title.filter(|t| !only_numbers(t, number));
+                    (number, Some(title.unwrap_or_else(|| title_of(path))))
+                }
+            };
+            taken.insert(number).then(|| LocalChapter {
+                number,
+                title,
+                path: path.clone(),
+            })
+        })
+        .collect()
 }
 
 static BRACKETS: LazyLock<Regex> =
@@ -443,7 +507,12 @@ impl Source for LocalSource {
 
     async fn chapters(&self, manga: &MangaRef) -> anyhow::Result<Vec<ChapterRef>> {
         let path = PathBuf::from(&manga.id);
-        let series = tokio::task::spawn_blocking(move || series_at(&path)).await?;
+        let series = tokio::task::spawn_blocking(move || {
+            let mut series = series_at(&path)?;
+            series.read_titles();
+            Some(series)
+        })
+        .await?;
         let series = series.ok_or_else(|| anyhow!("{} has nothing to read anymore", manga.id))?;
         Ok(series.chapter_refs())
     }
@@ -460,6 +529,7 @@ impl Source for LocalSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comicinfo::NOTHING;
     use crate::download::{Format, chapter_path, test_images, write_chapter};
 
     fn no(n: &str) -> ChapterNo {
@@ -495,7 +565,7 @@ mod tests {
     }
 
     fn touch_cbz(path: &Path) {
-        write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, path).unwrap();
+        write_chapter(&[test_images::jpeg_rgb()], Format::Cbz, path, &NOTHING).unwrap();
     }
 
     #[test]
@@ -555,11 +625,169 @@ mod tests {
         );
     }
 
+    /// A cbz with `xml` as its ComicInfo.xml, or none.
+    fn cbz_with(path: &Path, xml: Option<&str>) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("001.png", options).unwrap();
+        zip.write_all(&test_images::png()).unwrap();
+        if let Some(xml) = xml {
+            zip.start_file("ComicInfo.xml", options).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn numbered(number: &str) -> String {
+        format!("<ComicInfo><Number>{number}</Number></ComicInfo>")
+    }
+
+    /// The chapters of a series folder `title` holding `files`, each with its ComicInfo.xml.
+    fn chapters_of(title: &str, files: &[(&str, Option<String>)]) -> Vec<(String, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join(title);
+        fs::create_dir(&series).unwrap();
+        for (name, xml) in files {
+            cbz_with(&series.join(name), xml.as_deref());
+        }
+        let found = series_at(&series).unwrap();
+        let name = |c: &LocalChapter| c.path.file_name().unwrap().to_string_lossy().into_owned();
+        (found.chapters.iter())
+            .map(|c| (c.number.to_string(), name(c)))
+            .collect()
+    }
+
+    fn listed(chapters: &[(&str, &str)]) -> Vec<(String, String)> {
+        (chapters.iter())
+            .map(|(n, name)| (n.to_string(), name.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_number_in_the_name_beats_comicinfos() {
+        let found = chapters_of(
+            "A",
+            &[
+                ("A c001.cbz", Some(numbered("7"))),
+                ("A c002.cbz", Some(numbered("8.5"))),
+            ],
+        );
+        assert_eq!(found, listed(&[("1", "A c001.cbz"), ("2", "A c002.cbz")]));
+    }
+
+    #[test]
+    fn comicinfo_numbers_the_files_whose_names_dont() {
+        let found = chapters_of(
+            "A",
+            &[
+                ("Ch 1.cbz", Some(numbered("99"))),
+                ("Extra.cbz", Some(numbered("1.5"))),
+                ("Prologue.cbz", Some(numbered("0"))),
+                ("v1 #3.cbz", Some(numbered("3"))),
+                ("v2 #3.cbz", Some(numbered("13"))),
+            ],
+        );
+        let want = listed(&[
+            ("0", "Prologue.cbz"),
+            ("1", "Ch 1.cbz"),
+            ("1.5", "Extra.cbz"),
+            ("3", "v1 #3.cbz"),
+            ("13", "v2 #3.cbz"),
+        ]);
+        assert_eq!(found, want);
+    }
+
+    #[test]
+    fn without_a_number_for_every_file_they_go_by_order_as_before() {
+        let by_order = listed(&[("1", "Extra.cbz"), ("2", "Finale.cbz")]);
+        let huge = format!("{}{}", numbered("9"), " ".repeat(2 << 20));
+        for bad in [
+            None,
+            Some("<ComicInfo><Number>9</Numb".to_string()),
+            Some(huge),
+            Some(numbered("nine")),
+            // The same number twice.
+            Some(numbered("5")),
+        ] {
+            let files = [("Extra.cbz", Some(numbered("5"))), ("Finale.cbz", bad)];
+            assert_eq!(chapters_of("A", &files), by_order, "{:?}", files[1].1);
+        }
+    }
+
+    #[tokio::test]
+    async fn chapters_take_their_titles_from_comicinfo() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("A");
+        fs::create_dir(&series).unwrap();
+        let titled = |t: &str| Some(format!("<ComicInfo><Title>{t}</Title></ComicInfo>"));
+        for (name, xml) in [
+            ("Ch 1.cbz", titled("The Fall")),
+            ("Ch 2.cbz", titled("Chapter 2")),
+            ("Ch 3.cbz", None),
+            ("Ch 4.cbz", Some("<oops".into())),
+            ("Vol 5.cbz", titled("The Rise")),
+            ("Ch 10.5.cbz", titled("Ch. 10.5")),
+        ] {
+            cbz_with(&series.join(name), xml.as_deref());
+        }
+        let source = LocalSource::new(vec![dir.path().to_path_buf()]);
+        let manga = source.search("a").await.unwrap().remove(0);
+        let chapters = source.chapters(&manga).await.unwrap();
+        let titles: Vec<Option<&str>> = chapters.iter().map(|c| c.title.as_deref()).collect();
+        assert_eq!(
+            titles,
+            [Some("The Fall"), None, None, None, Some("Volume 5"), None]
+        );
+    }
+
+    #[test]
+    fn an_unnumbered_file_shows_comicinfos_title_or_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("A");
+        fs::create_dir(&series).unwrap();
+        let xml = "<ComicInfo><Title>Before It All</Title><Number>0</Number></ComicInfo>";
+        cbz_with(&series.join("Prologue.cbz"), Some(xml));
+        let xml = "<ComicInfo><Title>Chapter 1.5</Title><Number>1.5</Number></ComicInfo>";
+        cbz_with(&series.join("Extra.cbz"), Some(xml));
+        let found = series_at(&series).unwrap();
+        let titles: Vec<Option<&str>> = found.chapters.iter().map(|c| c.title.as_deref()).collect();
+        assert_eq!(titles, [Some("Before It All"), Some("Extra")]);
+    }
+
+    /// Progress is kept under the title, so only one that's found under the same key will do.
+    #[test]
+    fn comicinfo_spells_a_file_safe_title_out_but_never_changes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |folder: &str, series: &str| {
+            let path = dir.path().join(folder);
+            fs::create_dir_all(&path).unwrap();
+            let xml = format!("<ComicInfo><Series>{series}</Series></ComicInfo>");
+            cbz_with(&path.join("Ch 1.cbz"), Some(&xml));
+            let found = series_at(&path).unwrap();
+            assert_eq!(found.keys(), [normalize_title(folder)]);
+            found.title
+        };
+        assert_eq!(of("Re_Zero", "Re:Zero"), "Re:Zero");
+        assert_eq!(of("What If_", "What If...?"), "What If...?");
+        assert_eq!(of("My_Folder", "Berserk"), "My_Folder");
+        assert_eq!(of("Berserk Digital", "Berserk"), "Berserk Digital");
+
+        let loose = dir.path().join("Fate_Zero.cbz");
+        cbz_with(
+            &loose,
+            Some("<ComicInfo><Series>Fate/Zero</Series><Number>4</Number></ComicInfo>"),
+        );
+        let one_shot = series_at(&loose).unwrap();
+        assert_eq!(one_shot.title, "Fate/Zero");
+        assert_eq!(one_shot.chapters[0].number, no("1"));
+    }
+
     #[test]
     fn a_folder_of_images_is_a_chapter_and_hons_downloads_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let path = chapter_path(dir.path(), "Solo Leveling", no("3"), Format::Images);
-        write_chapter(&[test_images::png()], Format::Images, &path).unwrap();
+        write_chapter(&[test_images::png()], Format::Images, &path, &NOTHING).unwrap();
         touch_cbz(&chapter_path(
             dir.path(),
             "Solo Leveling",
@@ -626,7 +854,7 @@ mod tests {
         let series = dir.path().join("Solo Leveling");
         fs::create_dir(&series).unwrap();
         let pages = vec![test_images::jpeg_rgb(), test_images::png()];
-        write_chapter(&pages, Format::Cbz, &series.join("Ch 1.cbz")).unwrap();
+        write_chapter(&pages, Format::Cbz, &series.join("Ch 1.cbz"), &NOTHING).unwrap();
         let source = LocalSource::new(vec![dir.path().to_path_buf()]);
 
         let found = source.search("solo").await.unwrap();

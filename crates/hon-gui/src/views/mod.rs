@@ -11,6 +11,7 @@ use crate::theme::{self, colors, icon};
 use crate::ui;
 use crate::{App, Message, Screen, send};
 
+pub mod categories;
 pub mod common;
 pub mod discover;
 pub mod downloads;
@@ -22,6 +23,7 @@ pub mod settings;
 pub mod shell;
 pub mod updates;
 
+pub use categories::category_popup;
 pub use discover::discover;
 pub use downloads::downloads;
 pub use history::history;

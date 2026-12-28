@@ -196,8 +196,15 @@ pub struct Field {
 
 impl RenderOnce for TextInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let field = window.use_keyed_state(ElementId::Name(self.id.clone()), cx, |_, cx| {
-            Field::new(cx.focus_handle())
+        let value = self.value.clone();
+        let field = window.use_keyed_state(ElementId::Name(self.id.clone()), cx, move |_, cx| {
+            // Text it starts with, as a name being changed, has the caret after it.
+            Field {
+                content: value.to_string(),
+                reported: value.to_string(),
+                selected: value.len()..value.len(),
+                ..Field::new(cx.focus_handle())
+            }
         });
         let focus = field.read(cx).focus.clone();
         let focused = focus.is_focused(window);
