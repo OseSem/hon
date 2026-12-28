@@ -737,3 +737,120 @@ fn source_index_writes_hashes() {
     ok(home.path(), &["repo", "add", repo.path()]);
     ok(home.path(), &["source", "install", "alpha"]);
 }
+
+/// Runs `hon restore` in `home`, answering every question with `answer`. Returns what it
+/// printed and the questions.
+async fn restore_asking(
+    home: &Path,
+    file: &Path,
+    replace: bool,
+    answer: bool,
+) -> (String, Vec<String>) {
+    use hon::commands::backup::{Options, restore};
+    let mut asked = Vec::new();
+    let mut ask = |question: &str| {
+        asked.push(question.to_string());
+        Ok(Some(answer))
+    };
+    let options = Options {
+        replace,
+        settings: false,
+        yes: false,
+    };
+    let mut out = Vec::new();
+    let paths = hon::config::Paths::under(home);
+    restore(&paths, file, options, &mut ask, &mut out)
+        .await
+        .unwrap();
+    (String::from_utf8(out).unwrap(), asked)
+}
+
+#[tokio::test]
+async fn backup_and_restore_on_another_machine() {
+    let site = site().await;
+    let mut repo = Repo::new();
+    repo.lib("util", UTIL)
+        .source("alpha", &plugin("alpha", &site.uri()), json!({}));
+    repo.publish();
+    let old = tempfile::tempdir().unwrap();
+    ok(old.path(), &["repo", "add", repo.path()]);
+    ok(old.path(), &["source", "install", "alpha"]);
+    let db = Db::open(&old.path().join("hon.db")).unwrap();
+    let series = db
+        .series(&["solo leveling".into()], "Solo Leveling")
+        .unwrap();
+    db.add_to_library(series.id).unwrap();
+    db.set_link(series.id, "anilist", "8", Some(1), None)
+        .unwrap();
+    std::fs::write(old.path().join("config.toml"), "viewer = \"evil\"\n").unwrap();
+
+    let file = old.path().join("b.zip");
+    let arg = file.to_str().unwrap();
+    let saved = ok(old.path(), &["backup", arg]);
+    assert!(saved.starts_with("Saved 1 series, 1 source to "), "{saved}");
+    let again = hon_in(old.path(), &["backup", arg]);
+    assert!(stderr(&again).contains("already exists"));
+    for _ in 0..2 {
+        ok(old.path(), &["backup", old.path().to_str().unwrap()]);
+    }
+    let dated = std::fs::read_dir(old.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("hon-backup-"))
+        .count();
+    assert_eq!(dated, 2);
+
+    // With nobody to ask, the repo and the viewer command stay out, --yes or not.
+    let new = tempfile::tempdir().unwrap();
+    let said = ok(new.path(), &["restore", arg, "--yes"]);
+    assert!(
+        said.contains("Left out: the viewer command \"evil\""),
+        "{said}"
+    );
+    assert!(
+        said.contains("Left out: the source repo Test sources"),
+        "{said}"
+    );
+    assert!(said.contains("AniList hears"), "{said}");
+    assert_eq!(ok(new.path(), &["repo", "list"]), "no source repos added\n");
+    let db = Db::open(&new.path().join("hon.db")).unwrap();
+    assert_eq!(db.library_series().unwrap().len(), 1);
+
+    // Asked and refused, then agreed to.
+    let (said, asked) = restore_asking(new.path(), &file, false, false).await;
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[1].contains(&repo.pubkey()) && asked[1].contains(repo.path()));
+    assert!(said.contains("Left out: the source repo"), "{said}");
+    let (said, _) = restore_asking(new.path(), &file, false, true).await;
+    assert!(said.contains("Installed alpha"), "{said}");
+    assert!(ok(new.path(), &["search", "solo"]).contains("Solo Leveling"));
+    let (_, asked) = restore_asking(new.path(), &file, false, true).await;
+    assert!(asked.is_empty(), "it's all here: {asked:?}");
+}
+
+#[tokio::test]
+async fn replacing_asks_first_and_other_hons_must_be_closed() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Db::open(&home.path().join("hon.db")).unwrap();
+    let file = home.path().join("b.zip");
+    let arg = file.to_str().unwrap();
+    ok(home.path(), &["backup", arg]);
+    let later = db.series(&["later".into()], "Later").unwrap();
+    db.add_to_library(later.id).unwrap();
+    let count = || db.library_series().unwrap().len();
+
+    let out = hon_in(home.path(), &["restore", arg, "--replace"]);
+    assert!(stderr(&out).contains("--yes"), "{}", stderr(&out));
+    let (said, _) = restore_asking(home.path(), &file, true, false).await;
+    assert!(said.contains("Nothing changed"));
+    assert_eq!(count(), 1);
+
+    let paths = hon::config::Paths::under(home.path());
+    let open = hon::backup::InUse::mark(&paths).unwrap();
+    let out = hon_in(home.path(), &["restore", arg, "--replace", "--yes"]);
+    assert!(stderr(&out).contains("another hon is open"));
+    ok(home.path(), &["backup", home.path().to_str().unwrap()]);
+    drop(open);
+    ok(home.path(), &["restore", arg, "--replace", "--yes"]);
+    assert_eq!(count(), 0);
+}

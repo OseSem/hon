@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `hon backup` saves your library, categories, reading progress, bookmarks, settings, AniList
+  links and list of sources to a zip. `hon restore` brings it back, here or on another
+  computer. It adds to what you have, or takes its place with `--replace`, and backs up what
+  was there first. The [README](https://github.com/OseSem/hon/tree/main/crates/hon#backup) has the
+  details.
+- hon-gui does the same under Settings → Backup.
 - Sources can have settings, such as which image server to use. Change them in hon-gui under
   Sources, or with `hon source settings <id> <setting> <value>`. They stay when a source
   updates.

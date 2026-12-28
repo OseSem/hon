@@ -214,7 +214,7 @@ impl Db {
 
     /// `name` as a category keeps it, if no category but `own` has it.
     fn free_name(&self, name: &str, own: Option<i64>) -> anyhow::Result<String> {
-        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let name = tidy(name);
         if name.is_empty() {
             bail!("A category needs a name.");
         }
@@ -229,6 +229,11 @@ impl Db {
         }
         Ok(name)
     }
+}
+
+/// A category's name as it's kept.
+pub(crate) fn tidy(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn put_in(conn: &Connection, series: i64, categories: &[i64]) -> anyhow::Result<()> {
