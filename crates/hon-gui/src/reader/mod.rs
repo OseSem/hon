@@ -726,7 +726,7 @@ impl Reader {
     }
 
     fn look(&self) -> Look {
-        self.settings.look()
+        crate::settings::look(&self.settings)
     }
 
     /// Opens a chapter in place of everything shown.

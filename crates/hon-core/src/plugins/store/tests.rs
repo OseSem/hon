@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 
@@ -8,6 +9,8 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
+use crate::backup::Library;
+use crate::db::{Mode, Settings};
 use crate::plugins::repo::canonical_dir;
 use crate::plugins::runtime::sha256_hex;
 
@@ -24,7 +27,7 @@ impl Repo {
     fn new(name: &str) -> Repo {
         Repo {
             dir: tempfile::tempdir().unwrap(),
-            kp: KeyPair::generate_unencrypted_keypair().unwrap(),
+            kp: KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap(),
             name: name.to_string(),
             sources: Vec::new(),
             libs: Vec::new(),
@@ -258,7 +261,7 @@ async fn add_repo_with_wrong_key_flag_refused() {
     let env = Env::new();
     let store = env.store();
     let repo = repo_with_t("http://unused");
-    let other = KeyPair::generate_unencrypted_keypair().unwrap();
+    let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let err = store
         .add_repo(repo.path(), false, Some(&other.pk.to_base64()))
         .await
@@ -337,7 +340,7 @@ async fn install_refuses_non_en_and_newer_api() {
         "new",
         1,
         &plugin("new", "http://unused"),
-        json!({ "api": 3 }),
+        json!({ "api": API_VERSION + 1 }),
     );
     repo.publish();
     store.add_repo(repo.path(), false, None).await.unwrap();
@@ -447,7 +450,12 @@ async fn update_available_shows_after_refresh() {
     store.install("t").await.unwrap();
 
     // An update that needs a newer hon keeps the installed version.
-    repo.source("t", 2, &format!("--\n{code}"), json!({ "api": 3 }));
+    repo.source(
+        "t",
+        2,
+        &format!("--\n{code}"),
+        json!({ "api": API_VERSION + 1 }),
+    );
     repo.publish();
     assert!(updated(&store, None).await.is_empty());
     let rows = store.list_sources(false).unwrap();
@@ -514,7 +522,7 @@ async fn update_reports_each_repo() {
     store.install("t").await.unwrap();
     store.install("u").await.unwrap();
 
-    a.kp = KeyPair::generate_unencrypted_keypair().unwrap();
+    a.kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     a.source(
         "t",
         2,
@@ -644,7 +652,7 @@ async fn sync_recovers_folder_left_aside() {
         std::fs::rename(repo.dir.path().join(format!("{name}.x")), to).unwrap();
     };
     let real_key = std::fs::read(repo.dir.path().join("key.pub")).unwrap();
-    let other_key = KeyPair::generate_unencrypted_keypair().unwrap();
+    let other_key = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     type Step<'a> = &'a dyn Fn();
     let failures: [(&str, Step, Step); 3] = [
         ("index.json", &|| hide("index.json"), &|| {
@@ -768,11 +776,11 @@ async fn a_broken_novel_source_stays_among_the_novels() {
     let store = env.store();
     let mut repo = Repo::new("Novels");
     let code = r#"return {
-        id = "n", name = "N", lang = "en", api = 2, kind = "novel",
+        id = "n", name = "N", lang = "en", api = 3, kind = "novel",
         search = function() return {} end, chapters = function() return {} end,
         text = function() return "" end,
     }"#;
-    repo.source("n", 1, code, json!({ "api": 2, "kind": "novel" }));
+    repo.source("n", 1, code, json!({ "api": 3, "kind": "novel" }));
     repo.publish();
     store.add_repo(repo.path(), false, None).await.unwrap();
     store.install("n").await.unwrap();
@@ -1161,4 +1169,355 @@ fn installed_paths_come_from_ids_not_index_files() {
     ] {
         assert_eq!(lib_name(bad), None, "{bad}");
     }
+}
+
+fn saved(repo: &Repo, sources: &[&str]) -> SavedRepo {
+    SavedRepo {
+        name: repo.name.clone(),
+        location: canonical_dir(repo.dir.path())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string(),
+        pubkey: repo.pubkey(),
+        sources: sources.iter().map(|s| s.to_string()).collect(),
+        settings: None,
+    }
+}
+
+/// Restores `library`'s side of the database, as both apps do.
+fn restored(env: &Env, library: &Library, mode: Mode, settings: Settings) {
+    env.db
+        .restore_library(library, mode, settings, &[])
+        .unwrap()
+        .commit()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_backup_brings_the_settings_of_its_sources() {
+    let mut repo = Repo::new("R");
+    let api = json!({ "api": 2 });
+    for id in ["t", "other"] {
+        let code = with_settings(id, &["main", "backup"]);
+        repo.source(id, 1, &code, api.clone());
+    }
+    repo.publish();
+    let old = Env::new();
+    let store = old.store();
+    store.add_repo(repo.path(), false, None).await.unwrap();
+    store.install("t").await.unwrap();
+    store.install("other").await.unwrap();
+    store.set_setting("t", "server", Some("backup")).unwrap();
+    store.set_setting("t", "small", Some("on")).unwrap();
+    let library = old.db.save_library().unwrap();
+    assert!(library.has_settings());
+
+    // On a hon without the sources: they come with their settings, once agreed to.
+    let new = Env::new();
+    let store = new.store();
+    restored(&new, &library, Mode::Merge, Settings::No);
+    let Wanted::Install { repo: wanted, .. } = store.wanted(&library.repos[0]).unwrap() else {
+        panic!("it should ask for the repo");
+    };
+    let done = store.install_saved(&wanted).await;
+    assert!(done.failed.is_empty(), "{done:?}");
+    assert_eq!(new.db.save_library().unwrap().repos, library.repos);
+    let found = store.load_source("t").unwrap().search("").await.unwrap();
+    assert_eq!(found[0].title, "backup true");
+
+    // On one that has them, set another way.
+    let set = |id: &str| new.db.plugin_settings(id).unwrap();
+    let mine = || {
+        store.set_setting("t", "server", Some("main")).unwrap();
+        store.set_setting("t", "small", None).unwrap();
+        store.set_setting("other", "small", Some("on")).unwrap();
+    };
+    let theirs = HashMap::from([
+        ("server".to_string(), "backup".to_string()),
+        ("small".to_string(), "on".to_string()),
+    ]);
+    for settings in [Settings::IfUnset, Settings::No] {
+        mine();
+        restored(&new, &library, Mode::Merge, settings);
+        assert_eq!(set("t")["server"], "main", "{settings:?}");
+        assert_eq!((set("t").len(), set("other").len()), (1, 1));
+    }
+    for (mode, settings) in [
+        (Mode::Merge, Settings::Yes),
+        (Mode::Replace, Settings::IfUnset),
+    ] {
+        mine();
+        restored(&new, &library, mode, settings);
+        assert_eq!(set("t"), theirs, "{mode:?}");
+        assert!(set("other").is_empty(), "as the backup has it");
+    }
+    // Where nothing is set, a merge takes the backup's unless told not to.
+    for (settings, taken) in [(Settings::No, 0), (Settings::IfUnset, 2)] {
+        store.set_setting("t", "server", None).unwrap();
+        store.set_setting("t", "small", None).unwrap();
+        restored(&new, &library, Mode::Merge, settings);
+        assert_eq!(set("t").len(), taken, "{settings:?}");
+    }
+
+    // A backup from before settings says nothing about them, and one of another repo that
+    // has a source by the same name isn't about this one.
+    let mut before = library.clone();
+    before.repos[0].settings = None;
+    restored(&new, &before, Mode::Replace, Settings::Yes);
+    assert_eq!(set("t"), theirs);
+    let mut elsewhere = library.clone();
+    elsewhere.repos[0].location = "https://elsewhere.invalid/index.json".into();
+    elsewhere.repos[0].settings = Some(Default::default());
+    restored(&new, &elsewhere, Mode::Replace, Settings::Yes);
+    assert_eq!(set("t"), theirs);
+}
+
+#[tokio::test]
+async fn a_backups_repo_installs_through_the_usual_checks() {
+    let site = site().await;
+    let repo = repo_with_t(&site.uri());
+    let env = Env::new();
+    let store = env.store();
+    let wanted = saved(&repo, &["t", "gone"]);
+    assert_eq!(
+        store.wanted(&wanted).unwrap(),
+        Wanted::Install {
+            repo: wanted.clone(),
+            new: true
+        }
+    );
+    assert!(
+        store.list_repos().unwrap().is_empty(),
+        "asking adds nothing"
+    );
+    let done = store.install_saved(&wanted).await;
+    assert_eq!(done.sources, ["t"]);
+    assert_eq!(done.failed.len(), 1);
+    assert_eq!(done.failed[0].0, "gone");
+    assert_eq!(store.load_installed().unwrap().len(), 1);
+    assert_eq!(
+        store.wanted(&saved(&repo, &["t"])).unwrap(),
+        Wanted::Nothing
+    );
+}
+
+#[tokio::test]
+async fn a_backup_cant_get_round_signatures_or_hashes() {
+    let site = site().await;
+    let repo = repo_with_t(&site.uri());
+    let env = Env::new();
+    let store = env.store();
+    let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+
+    let mut wrong_key = saved(&repo, &["t"]);
+    wrong_key.pubkey = other.pk.to_base64();
+    let done = store.install_saved(&wrong_key).await;
+    assert!(
+        done.sources.is_empty() && done.failed.len() == 1,
+        "{done:?}"
+    );
+    assert!(store.list_repos().unwrap().is_empty());
+
+    repo.write("sources/t.lua", b"return 'tampered'");
+    let done = store.install_saved(&saved(&repo, &["t"])).await;
+    assert!(
+        done.sources.is_empty() && done.failed.len() == 1,
+        "{done:?}"
+    );
+    assert!(store.load_installed().unwrap().is_empty());
+
+    // The repo is here now, with its own key: the backup can't swap it.
+    let refused = store.wanted(&wrong_key).unwrap();
+    assert!(matches!(refused, Wanted::Unavailable(_)), "{refused:?}");
+    store.install_saved(&wrong_key).await;
+    assert_eq!(store.list_repos().unwrap()[0].pubkey, repo.pubkey());
+}
+
+#[test]
+fn a_backups_repo_must_be_reachable_here() {
+    let env = Env::new();
+    let store = env.store();
+    let key = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+        .unwrap()
+        .pk;
+    for location in [
+        "/no/such/folder",
+        "relative",
+        "http://example.com/index.json",
+        "git:ext::sh -c evil",
+        "https://example.com/r",
+    ] {
+        let repo = SavedRepo {
+            name: "R".into(),
+            location: location.into(),
+            pubkey: key.to_base64(),
+            sources: Vec::new(),
+            settings: None,
+        };
+        let wanted = store.wanted(&repo).unwrap();
+        assert!(
+            matches!(wanted, Wanted::Unavailable(_)),
+            "{location}: {wanted:?}"
+        );
+    }
+}
+
+/// Plugin `t` for api 2 with a switch `small` and a choice `server` out of `servers`, whose
+/// search returns one result titled by their values.
+fn with_settings(id: &str, servers: &[&str]) -> String {
+    let options: String = servers
+        .iter()
+        .map(|s| format!(r#"{{ id = "{s}", name = "{s}" }},"#))
+        .collect();
+    format!(
+        r#"return {{
+            id = "{id}", name = "{id}", lang = "en", api = 2,
+            settings = {{
+                {{ id = "server", type = "choice", name = "Server", options = {{ {options} }},
+                  default = "{}" }},
+                {{ id = "small", type = "switch", name = "Small", default = false }},
+            }},
+            search = function()
+                local s = hon.settings
+                return {{ {{ id = "a", url = "u", title = s.server .. " " .. tostring(s.small) }} }}
+            end,
+            chapters = function(manga) return {{}} end,
+            pages = function(chapter) return {{}} end,
+        }}"#,
+        servers[0],
+    )
+}
+
+#[tokio::test]
+async fn settings_survive_updates_and_go_with_the_source() {
+    let env = Env::new();
+    let store = env.store();
+    let mut repo = Repo::new("R");
+    let api = json!({ "api": 2 });
+    repo.source(
+        "t",
+        1,
+        &with_settings("t", &["main", "backup"]),
+        api.clone(),
+    )
+    .source(
+        "other",
+        1,
+        &with_settings("other", &["main", "backup"]),
+        api.clone(),
+    );
+    repo.publish();
+    store.add_repo(repo.path(), false, None).await.unwrap();
+    store.install("t").await.unwrap();
+    store.install("other").await.unwrap();
+    let title = async |id: &str| {
+        let found = store.load_source(id).unwrap().search("").await.unwrap();
+        found[0].title.clone()
+    };
+    assert_eq!(title("t").await, "main false");
+
+    store.set_setting("t", "server", Some("backup")).unwrap();
+    store.set_setting("t", "small", Some("on")).unwrap();
+    assert_eq!(title("t").await, "backup true");
+    assert_eq!(
+        title("other").await,
+        "main false",
+        "another source's settings"
+    );
+
+    // An update that keeps the option keeps the choice.
+    let v2 = with_settings("t", &["main", "third", "backup"]);
+    repo.source("t", 2, &v2, api.clone()).publish();
+    assert_eq!(updated(&store, None).await, ["t"]);
+    assert_eq!(title("t").await, "backup true");
+
+    // One that drops it falls back to the default, and one that brings it back finds it.
+    let v3 = with_settings("t", &["third", "main"]);
+    repo.source("t", 3, &v3, api.clone()).publish();
+    updated(&store, None).await;
+    assert_eq!(title("t").await, "third true");
+    let values = store.settings("t").unwrap();
+    assert_eq!(values[0].value.to_string(), "third");
+    repo.source("t", 4, &v2, api.clone()).publish();
+    updated(&store, None).await;
+    assert_eq!(title("t").await, "backup true");
+
+    store.set_setting("t", "server", None).unwrap();
+    assert_eq!(title("t").await, "main true");
+
+    store.remove("t").unwrap();
+    assert!(env.db.plugin_settings("t").unwrap().is_empty());
+    store.install("t").await.unwrap();
+    assert_eq!(title("t").await, "main false");
+
+    store.set_setting("other", "small", Some("on")).unwrap();
+    store.remove_repo(repo.path()).unwrap();
+    assert!(env.db.plugin_settings("other").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn set_setting_takes_only_what_the_source_declares() {
+    let env = Env::new();
+    let store = env.store();
+    let mut repo = Repo::new("R");
+    repo.source(
+        "t",
+        1,
+        &with_settings("t", &["main", "backup"]),
+        json!({ "api": 2 }),
+    )
+    .source(
+        "old",
+        1,
+        &plugin("old", "http://unused"),
+        json!({ "libs": ["lib/util.lua"] }),
+    )
+    .lib("util", &util("v1"));
+    repo.publish();
+    store.add_repo(repo.path(), false, None).await.unwrap();
+    store.install("t").await.unwrap();
+    store.install("old").await.unwrap();
+    let err = |id: &str, setting: &str, value: &str| {
+        store
+            .set_setting(id, setting, Some(value))
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        err("t", "server", "x"),
+        "`server` can be main, backup, not `x`"
+    );
+    assert_eq!(
+        err("t", "small", "true"),
+        "`small` can be on, off, not `true`"
+    );
+    assert_eq!(
+        err("t", "sever", "x"),
+        "t has no setting `sever`; it has server, small"
+    );
+    assert_eq!(err("old", "server", "x"), "old has no settings");
+    assert_eq!(err("gone", "server", "x"), "gone is not installed");
+    assert!(env.db.plugin_settings("t").unwrap().is_empty());
+}
+
+/// What an older hon does with a source that moved to an `api` it doesn't have, seen from
+/// this one: the installed version stays and works.
+#[tokio::test]
+async fn a_source_that_needs_a_newer_hon_keeps_its_installed_version() {
+    let server = site().await;
+    let env = Env::new();
+    let store = env.store();
+    let mut repo = repo_with_t(&server.uri());
+    store.add_repo(repo.path(), false, None).await.unwrap();
+    store.install("t").await.unwrap();
+    let extra = json!({ "api": API_VERSION + 1, "libs": ["lib/util.lua"] });
+    repo.source("t", 2, "return { api = 99 }", extra).publish();
+    assert!(updated(&store, None).await.is_empty());
+    assert_eq!(status_of(&store, "t"), "needs a newer hon");
+    assert_eq!(env.row("t").version, 1);
+    assert_eq!(
+        first_title(&store.load_installed().unwrap()).await.unwrap(),
+        "v1"
+    );
 }

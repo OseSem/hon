@@ -100,6 +100,11 @@ pub fn pubkey_from_file(key_pub: &str) -> anyhow::Result<String> {
     Ok(line.to_string())
 }
 
+/// Whether `key` is a base64 minisign public key, as `repo add` pins it.
+pub(crate) fn valid_pubkey(key: &str) -> bool {
+    key.trim() == key && PublicKey::from_base64(key).is_ok()
+}
+
 fn check_fields(index: &mut Index) -> anyhow::Result<()> {
     index.name = display_text(&index.name);
     if index.name.is_empty() {
@@ -242,7 +247,7 @@ mod tests {
 
     /// Signs `index` with a fresh key and runs `verify` on it.
     fn verify_signed(index: &Value) -> anyhow::Result<Index> {
-        let kp = KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         let bytes = serde_json::to_vec(index).unwrap();
         verify(&bytes, &sign(&kp, &bytes), &kp.pk.to_base64())
     }
@@ -282,7 +287,7 @@ mod tests {
 
     #[test]
     fn verify_rejects_tampered_index_and_wrong_key() {
-        let kp = KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         let bytes = serde_json::to_vec(&sample()).unwrap();
         let sig = sign(&kp, &bytes);
 
@@ -295,7 +300,7 @@ mod tests {
             "{err}"
         );
 
-        let other = KeyPair::generate_unencrypted_keypair().unwrap();
+        let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         let err = verify(&bytes, &sig, &other.pk.to_base64()).unwrap_err();
         assert!(
             err.to_string().starts_with("repo signature check failed: "),
@@ -389,7 +394,7 @@ mod tests {
 
     #[test]
     fn verify_rejects_signed_non_json() {
-        let kp = KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         let bytes = b"not json at all";
         let err = verify(bytes, &sign(&kp, bytes), &kp.pk.to_base64())
             .unwrap_err()
@@ -410,7 +415,7 @@ mod tests {
 
     #[test]
     fn pubkey_from_file_returns_key_line() {
-        let kp = KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         let file = kp.pk.to_box().unwrap().to_string();
         assert!(file.starts_with("untrusted comment:"), "{file}");
         assert_eq!(pubkey_from_file(&file).unwrap(), kp.pk.to_base64());

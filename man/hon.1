@@ -184,8 +184,24 @@ Remove an installed source
 .TP
 <\fIID\fR>
 The installed source\*(Aqs id
+.SS "hon source settings"
+\fBhon source settings\fR [\fB\-\-reset\fR] <\fIID\fR> [\fISETTING\fR] [\fIVALUE\fR] 
+.PP
+Show an installed source\*(Aqs settings, or change one
+.TP
+\fB\-\-reset\fR
+Put the setting back to the source\*(Aqs default
+.TP
+<\fIID\fR>
+The installed source\*(Aqs id
+.TP
+[\fISETTING\fR]
+The setting to change
+.TP
+[\fIVALUE\fR]
+Its new value
 .SS "hon source test"
-\fBhon source test\fR [\fB\-\-lib\-dir\fR] <\fB\-\-search\fR|\fB\-\-chapters\fR|\fB\-\-pages\fR|\fB\-\-text\fR> <\fIFILE.LUA\fR> 
+\fBhon source test\fR [\fB\-\-lib\-dir\fR] [\fB\-\-from\fR] [\fB\-\-set\fR] <\fB\-\-search\fR|\fB\-\-chapters\fR|\fB\-\-pages\fR|\fB\-\-text\fR|\fB\-\-browse\fR> <\fIFILE.LUA\fR> 
 .PP
 Run one function of a plugin file without installing it
 .TP
@@ -204,6 +220,15 @@ Run `pages` for this chapter id
 \fB\-\-text\fR \fI<CHAPTER\-ID>\fR
 Run `text` for this chapter id and print the text as hon reads it
 .TP
+\fB\-\-browse\fR \fI<LIST\-ID>\fR
+Run `browse` for this list id and print its first page
+.TP
+\fB\-\-from\fR \fI<NEXT>\fR
+With `\-\-browse`, the page to read: the `next` an earlier page printed
+.TP
+\fB\-\-set\fR \fI<SETTING=VALUE>\fR
+Run with this setting instead of its default; can be repeated
+.TP
 <\fIFILE.LUA\fR>
 The plugin file
 .SS "hon source index"
@@ -213,5 +238,32 @@ Write a repo folder\*(Aqs index.json from its sources/*.lua and lib/*.lua
 .TP
 <\fIREPO\-DIR\fR>
 The repo folder, holding sources/ and lib/
+.SS "hon backup"
+\fBhon backup\fR [\fIFILE\fR] 
+.PP
+Save the library, reading progress, settings and list of sources to a file
+.PP
+The AniList login and downloaded chapters aren\*(Aqt in it. Unzip it to read what is.
+.TP
+[\fIFILE\fR]
+The file to write, or a folder to put it in (default: hon\-backup\-<date>.zip here)
+.SS "hon restore"
+\fBhon restore\fR [\fB\-\-replace\fR] [\fB\-\-settings\fR] [\fB\-\-yes\fR] <\fIFILE\fR> 
+.PP
+Restore a backup made with `hon backup` or in hon\-gui
+.PP
+What\*(Aqs in the backup is added to what\*(Aqs here, and nothing is removed: a chapter read on either side is read. hon first backs up what\*(Aqs here, and says where. Other hons have to be closed.
+.TP
+\fB\-\-replace\fR
+Make the library, categories, progress, bookmarks, AniList links and settings what the backup has, instead of adding to them
+.TP
+\fB\-\-settings\fR
+Take the backup\*(Aqs settings even when this hon has its own
+.TP
+\fB\-\-yes\fR
+Don\*(Aqt ask before replacing. New repos and a `viewer` command are still asked about, and left out when there\*(Aqs no terminal to ask on
+.TP
+<\fIFILE\fR>
+The backup
 .SH VERSION
 v0.2.2

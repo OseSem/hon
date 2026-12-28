@@ -100,6 +100,34 @@ pub enum Command {
         #[command(subcommand)]
         command: SourceCommand,
     },
+    /// Save the library, reading progress, settings and list of sources to a file
+    ///
+    /// The AniList login and downloaded chapters aren't in it. Unzip it to read what is.
+    Backup {
+        /// The file to write, or a folder to put it in (default:
+        /// hon-backup-<date>.zip here)
+        file: Option<PathBuf>,
+    },
+    /// Restore a backup made with `hon backup` or in hon-gui
+    ///
+    /// What's in the backup is added to what's here, and nothing is removed: a chapter read
+    /// on either side is read. hon first backs up what's here, and says where. Other hons
+    /// have to be closed.
+    Restore {
+        /// The backup
+        file: PathBuf,
+        /// Make the library, categories, progress, bookmarks, AniList links and settings what
+        /// the backup has, instead of adding to them
+        #[arg(long)]
+        replace: bool,
+        /// Take the backup's settings even when this hon has its own
+        #[arg(long)]
+        settings: bool,
+        /// Don't ask before replacing. New repos and a `viewer` command are still asked
+        /// about, and left out when there's no terminal to ask on
+        #[arg(long)]
+        yes: bool,
+    },
     #[command(hide = true)]
     Man,
 }
@@ -158,6 +186,20 @@ pub enum SourceCommand {
         /// The installed source's id
         id: String,
     },
+    /// Show an installed source's settings, or change one
+    Settings {
+        /// The installed source's id
+        id: String,
+        /// The setting to change
+        #[arg(requires = "change")]
+        setting: Option<String>,
+        /// Its new value
+        #[arg(group = "change")]
+        value: Option<String>,
+        /// Put the setting back to the source's default
+        #[arg(long, group = "change", requires = "setting")]
+        reset: bool,
+    },
     /// Run one function of a plugin file without installing it
     Test {
         /// The plugin file
@@ -168,6 +210,12 @@ pub enum SourceCommand {
         lib_dir: Option<PathBuf>,
         #[command(flatten)]
         call: TestCall,
+        /// With `--browse`, the page to read: the `next` an earlier page printed
+        #[arg(long, value_name = "NEXT", conflicts_with_all = ["search", "chapters", "pages"])]
+        from: Option<String>,
+        /// Run with this setting instead of its default; can be repeated
+        #[arg(long, value_name = "SETTING=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
     },
     /// Write a repo folder's index.json from its sources/*.lua and lib/*.lua
     Index {
@@ -193,6 +241,15 @@ pub struct TestCall {
     /// Run `text` for this chapter id and print the text as hon reads it
     #[arg(long, value_name = "CHAPTER-ID")]
     pub text: Option<String>,
+    /// Run `browse` for this list id and print its first page
+    #[arg(long, value_name = "LIST-ID")]
+    pub browse: Option<String>,
+}
+
+fn parse_set(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(setting, value)| (setting.to_string(), value.to_string()))
+        .ok_or_else(|| format!("{s:?} isn't SETTING=VALUE"))
 }
 
 /// Inclusive chapter ranges; `None` as the end means open-ended.
@@ -375,10 +432,13 @@ mod tests {
             ".SS \"hon repo\"",
             ".SS \"hon source\"",
             ".SS \"hon repo add\"",
+            ".SS \"hon source settings\"",
             ".SS \"hon source test\"",
             ".SS \"hon source index\"",
             ".SS \"hon login\"",
             ".SS \"hon track\"",
+            ".SS \"hon backup\"",
+            ".SS \"hon restore\"",
         ] {
             assert!(page.contains(heading), "{heading} missing:\n{page}");
         }

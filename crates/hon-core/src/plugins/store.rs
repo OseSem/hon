@@ -10,11 +10,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 
+use crate::backup::SavedRepo;
 use crate::db::{Db, PluginRepo, PluginRow};
 use crate::model::{Kind, SourceId};
 use crate::plugins::index::{self, Index, IndexSource, lib_name, valid_lib_name};
 use crate::plugins::repo::{RepoLocation, repo_http_client};
 use crate::plugins::runtime::{API_VERSION, LibSource, display_text, sha256_hex};
+use crate::plugins::settings::{Setting, SettingValue};
 use crate::plugins::source::{BrokenSource, LoadOpts, PluginSource, valid_id};
 use crate::sources::Source;
 
@@ -90,6 +92,26 @@ struct Staged {
     changed: Vec<String>,
 }
 
+/// What a backup's repo would take to have here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wanted {
+    /// The repo and all its sources are here.
+    Nothing,
+    /// Adding the repo when it's `new`, and installing the sources left in it. That fetches
+    /// from an address and trusts a key the backup gave, so it's the user's call.
+    Install { repo: SavedRepo, new: bool },
+    /// It can't be had here, and why.
+    Unavailable(String),
+}
+
+/// What installing a backup's repo did: the sources installed, and what failed (the source,
+/// or the repo's address) with a one-line error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Installed {
+    pub sources: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
 impl<'a> Store<'a> {
     /// Fetches repos with [`repo_http_client`]: no cookies, and no redirect hop off https.
     pub fn new(db: &'a Db, plugins_dir: impl Into<PathBuf>) -> Store<'a> {
@@ -156,6 +178,91 @@ impl<'a> Store<'a> {
             location,
             pubkey,
         })
+    }
+
+    /// What it takes to have the backup's repo `saved` here. Fetches nothing.
+    pub fn wanted(&self, saved: &SavedRepo) -> anyhow::Result<Wanted> {
+        let here = self.db.plugin_repos()?;
+        let known = here.iter().find(|r| r.location == saved.location);
+        if known.is_some_and(|r| r.pubkey != saved.pubkey) {
+            return Ok(Wanted::Unavailable(
+                "the backup has another signing key for it than you do".into(),
+            ));
+        }
+        if known.is_none()
+            && let Err(e) = self.saved_location(&saved.location)
+        {
+            return Ok(Wanted::Unavailable(format!("{e:#}")));
+        }
+        let installed = self.db.plugin_sources()?;
+        let mut repo = saved.clone();
+        repo.sources
+            .retain(|id| !installed.iter().any(|r| r.id == *id));
+        if known.is_some() && repo.sources.is_empty() {
+            return Ok(Wanted::Nothing);
+        }
+        Ok(Wanted::Install {
+            repo,
+            new: known.is_none(),
+        })
+    }
+
+    /// What `repo add` would be given to store a repo under `location`, and whether that's
+    /// with `--git`.
+    fn saved_location<'l>(&self, location: &'l str) -> anyhow::Result<(&'l str, bool)> {
+        let (input, git) = match location.strip_prefix("git:") {
+            Some(url) => (url, true),
+            None => (location, false),
+        };
+        let url = git || input.starts_with("https://") || input.starts_with("http://");
+        // Looking for a folder on a network share logs in to it.
+        if !url && (network_path(input) || !Path::new(input).is_dir()) {
+            bail!("the folder isn't on this computer");
+        }
+        let (_, canonical) = canonical(&RepoLocation::parse(input, git, &self.checkouts())?)?;
+        if canonical != location {
+            bail!("the address isn't one hon writes");
+        }
+        Ok((input, git))
+    }
+
+    /// Adds the backup's repo `saved` with the key it has there, unless it's here already,
+    /// and installs its sources. Everything is fetched and checked as `repo add` and `source
+    /// install` do. Each then gets the settings it has in the backup; one its plugin doesn't
+    /// take reads as the default. Ask the user first: see [`Wanted::Install`].
+    pub async fn install_saved(&self, saved: &SavedRepo) -> Installed {
+        let mut done = Installed::default();
+        let line = |e: anyhow::Error| display_text(&format!("{e:#}"));
+        let added = async {
+            match self.wanted(saved)? {
+                Wanted::Unavailable(why) => bail!(why),
+                Wanted::Install { new: true, .. } => {
+                    let (input, git) = self.saved_location(&saved.location)?;
+                    self.add_repo(input, git, Some(&saved.pubkey)).await?;
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        if let Err(e) = added.await {
+            done.failed.push((saved.location.clone(), line(e)));
+            return done;
+        }
+        for id in &saved.sources {
+            let set = saved.settings.as_ref().and_then(|s| s.get(id));
+            let installed = async {
+                self.install_from(id, Some(&saved.location)).await?;
+                for (setting, value) in set.into_iter().flatten() {
+                    self.db.set_plugin_setting(id, setting, Some(value))?;
+                }
+                anyhow::Ok(())
+            };
+            match installed.await {
+                Ok(()) => done.sources.push(id.clone()),
+                Err(e) => done.failed.push((id.clone(), line(e))),
+            }
+        }
+        done
     }
 
     pub fn list_repos(&self) -> anyhow::Result<Vec<RepoInfo>> {
@@ -321,9 +428,7 @@ impl<'a> Store<'a> {
     pub async fn update(&self, id: Option<&str>) -> anyhow::Result<UpdateReport> {
         let mut repos = self.db.plugin_repos()?;
         if let Some(id) = id {
-            let row = self
-                .installed(id)?
-                .with_context(|| format!("{id} is not installed"))?;
+            let row = self.need_installed(id)?;
             repos.retain(|r| r.id == row.repo_id);
             if repos.is_empty() {
                 bail!("{id}'s repo is gone");
@@ -343,9 +448,7 @@ impl<'a> Store<'a> {
     }
 
     pub fn remove(&self, id: &str) -> anyhow::Result<()> {
-        let row = self
-            .installed(id)?
-            .with_context(|| format!("{id} is not installed"))?;
+        let row = self.need_installed(id)?;
         self.db.remove_plugin_source(id)?;
         let path = source_file(&self.repo_dir(row.repo_id), &row.id)?;
         match std::fs::remove_file(&path) {
@@ -367,17 +470,68 @@ impl<'a> Store<'a> {
         let repos = self.db.plugin_repos().context("reading the plugin repos")?;
         Ok(rows
             .iter()
-            .map(|row| match self.load_one(row, &repos) {
-                Ok(source) => Arc::new(source) as Arc<dyn Source>,
-                Err(e) => Arc::new(
-                    BrokenSource::new(
-                        SourceId::new(&row.id, &row.name),
-                        display_text(&format!("{e:#}")),
-                    )
-                    .with_kind(listed_kind(row, &repos)),
-                ),
-            })
+            .map(|row| self.load_or_broken(row, &repos))
             .collect())
+    }
+
+    /// Installed source `id` as [`Store::load_installed`] loads it, with the settings saved
+    /// now.
+    pub fn load_source(&self, id: &str) -> anyhow::Result<Arc<dyn Source>> {
+        Ok(self.load_or_broken(&self.need_installed(id)?, &self.db.plugin_repos()?))
+    }
+
+    fn load_or_broken(&self, row: &PluginRow, repos: &[PluginRepo]) -> Arc<dyn Source> {
+        match self.load_one(row, repos) {
+            Ok(source) => Arc::new(source),
+            Err(e) => {
+                let id = SourceId::new(&row.id, &row.name);
+                let broken = BrokenSource::new(id, display_text(&format!("{e:#}")));
+                Arc::new(broken.with_kind(listed_kind(row, repos)))
+            }
+        }
+    }
+
+    /// The settings installed source `id` declares, with their values now. Loads the plugin,
+    /// since only it knows its settings.
+    pub fn settings(&self, id: &str) -> anyhow::Result<Vec<Setting>> {
+        let row = self.need_installed(id)?;
+        let source = self.load_one(&row, &self.db.plugin_repos()?)?;
+        Ok(source.settings().to_vec())
+    }
+
+    /// Saves `value` for a setting of installed source `id`, or with `None` puts it back to
+    /// the plugin's default. A plugin already loaded keeps the value it was loaded with: load
+    /// it again to use this one.
+    pub fn set_setting(
+        &self,
+        id: &str,
+        setting: &str,
+        value: Option<&str>,
+    ) -> anyhow::Result<SettingValue> {
+        let settings = self.settings(id)?;
+        let Some(def) = settings.iter().map(|s| &s.def).find(|d| d.id == setting) else {
+            if settings.is_empty() {
+                bail!("{id} has no settings");
+            }
+            let ids: Vec<&str> = settings.iter().map(|s| s.def.id.as_str()).collect();
+            bail!("{id} has no setting `{setting}`; it has {}", ids.join(", "));
+        };
+        let new = match value {
+            None => def.default(),
+            Some(text) => def.parse(text).with_context(|| {
+                format!(
+                    "`{setting}` can be {}, not `{text}`",
+                    def.values().join(", ")
+                )
+            })?,
+        };
+        self.db.set_plugin_setting(id, setting, value)?;
+        Ok(new)
+    }
+
+    fn need_installed(&self, id: &str) -> anyhow::Result<PluginRow> {
+        self.installed(id)?
+            .with_context(|| format!("{id} is not installed"))
     }
 
     fn load_one(&self, row: &PluginRow, repos: &[PluginRepo]) -> anyhow::Result<PluginSource> {
@@ -399,7 +553,11 @@ impl<'a> Store<'a> {
             dir: folder.join("lib"),
             hashes: self.db.plugin_libs(row.repo_id)?,
         };
-        let source = PluginSource::load(&code, &row.id, libs, LoadOpts::default())?;
+        let opts = LoadOpts {
+            saved: self.db.plugin_settings(&row.id)?,
+            ..LoadOpts::default()
+        };
+        let source = PluginSource::load(&code, &row.id, libs, opts)?;
         let declared = &source.manifest().id;
         if *declared != row.id {
             bail!(
@@ -668,6 +826,12 @@ fn canonical(loc: &RepoLocation) -> anyhow::Result<(&'static str, String)> {
         ),
         RepoLocation::Git { url, .. } => ("git", format!("git:{url}")),
     })
+}
+
+/// Whether `path` names a Windows network share, which Windows logs in to when anything
+/// looks at it.
+pub fn network_path(path: &str) -> bool {
+    cfg!(windows) && (path.starts_with(r"\\") || path.starts_with("//"))
 }
 
 /// The base64 key a `--key` value names.

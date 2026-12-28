@@ -116,6 +116,7 @@ fn library() -> Library {
     let data = dir.path().to_path_buf();
     let novels = Arc::new(LocalNovels::new(config.local_roots()));
     let started = Started {
+        in_use: crate::InUse::mark_or_warn(&paths),
         latest: Rc::new(RefCell::new(ctx.clone())),
         ctx,
         sources: vec![novels.clone()],

@@ -6,7 +6,10 @@
 // the warnings.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod backup;
 mod books;
+mod browse;
+mod categories;
 mod chrome;
 mod covers;
 mod downloads;
@@ -19,6 +22,7 @@ mod instance;
 mod local;
 mod look;
 mod menus;
+mod new_version;
 mod novel;
 mod on_disk;
 mod reader;
@@ -46,6 +50,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::AnyElement;
+use hon::backup::InUse;
 use hon::commands::Ctx;
 use hon::commands::all_chapters;
 use hon::commands::track::{Choice as LinkChoice, Tracking, note, record, take_in, with_timeout};
@@ -56,10 +61,12 @@ use hon_core::db::{
 };
 use hon_core::download::{delete_chapter, downloaded, existing_download};
 use hon_core::local::{LocalSeries, LocalSource};
-use hon_core::model::{ChapterNo, ChapterRef, Kind, MangaRef, SourceId, normalize_title};
+use hon_core::model::{
+    BrowseEntry, ChapterNo, ChapterRef, Kind, MangaRef, SourceId, normalize_title,
+};
 use hon_core::novels::{LocalNovels, NovelSeries};
 use hon_core::plugins::store::Store;
-use hon_core::search::{SearchOutcome, TitleGroup, known, search_all, search_progress};
+use hon_core::search::{SearchOutcome, TitleGroup, known, search_all, search_progress, title_keys};
 use hon_core::sources::{Source, of_kind};
 use hon_core::track::library::{first_status, missing_from_list, take_in_list};
 use hon_core::track::{ANILIST, Listed, Match, Unit, local_number};
@@ -73,7 +80,7 @@ use crate::reading::Reading;
 pub use crate::root::{read_app, send, send_with};
 use crate::settings::{Backdrop, Fit, Magnifier, Mode, OpenTab, Prefs, Shows, Sort, View};
 use crate::task::{Task, window};
-use crate::theme::source::{Choice, Loaded, Places, Source as Look};
+use crate::theme::source::{Choice, Loaded, Places, Source as Look, Theme as _};
 use crate::theme::watch::Desktop;
 use crate::ui::Picture;
 use crate::ui::keyboard::{self, Key, Named};
@@ -119,12 +126,20 @@ const UPDATES_SHOWN: usize = 200;
 static ALLOC: alloc::Alloc = alloc::Alloc;
 
 fn main() {
+    // Before anything else: an update runs the new version with this to see that it can.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("hon-gui {}", new_version::VERSION);
+        return;
+    }
     #[cfg(target_os = "macos")]
     alloc::space_efficient_malloc();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     alloc::map_big_blocks();
     abort_on_panic();
-    std::thread::spawn(reader::kept::sweep);
+    std::thread::spawn(|| {
+        reader::kept::sweep();
+        new_version::sweep();
+    });
     let launch = Launch::parse(std::env::args().skip(1));
     let data = Paths::detect()
         .ok()
@@ -342,6 +357,8 @@ impl Launch {
 }
 
 pub(crate) struct Started {
+    /// Keeps a restore in another hon from running while this one is open.
+    in_use: InUse,
     ctx: Rc<Ctx>,
     /// The context in use, which logging in or out of AniList swaps: sent from at exit.
     latest: Rc<RefCell<Rc<Ctx>>>,
@@ -361,7 +378,12 @@ pub(crate) struct Started {
 /// plus the GUI's cover cache and settings next to the database. Must run inside the tokio
 /// runtime: plugins and the tracking syncer start here.
 fn start() -> anyhow::Result<Started> {
-    let paths = Paths::detect()?;
+    start_in(Paths::detect()?)
+}
+
+/// As [`start`], with hon's files at `paths`.
+fn start_in(paths: Paths) -> anyhow::Result<Started> {
+    let in_use = InUse::mark_or_warn(&paths);
     let config = Config::load(&paths)?;
     let db = Db::open(&paths.db_file)?;
     let mut sources = installed_sources(&db, &paths.plugins_dir)?;
@@ -386,6 +408,7 @@ fn start() -> anyhow::Result<Started> {
         tracking,
     });
     Ok(Started {
+        in_use,
         latest: Rc::new(RefCell::new(ctx.clone())),
         ctx,
         sources,
@@ -441,6 +464,8 @@ pub enum Shelf {
     Reading,
     /// Series in the library folders and the downloads.
     Local,
+    /// Library series in the user's category with this id.
+    Category(i64),
 }
 
 /// A series a library screen shows: one with progress, or one on disk not opened yet.
@@ -485,6 +510,7 @@ pub enum Pref {
     CoverColors(bool),
     Glass(bool),
     CheckOnStart(bool),
+    CheckVersion(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -515,8 +541,10 @@ pub enum Message {
     WindowMode(window::Mode),
     /// Goes through the welcome again, from Settings.
     RunWelcome,
-    /// Adds the series to the library, or takes it out when it's in.
+    /// Adds the series to the library, or takes it out when it's in. Adding asks for its
+    /// categories first, unless there are none or the setting says where new series go.
     ToggleLibrary(i64),
+    Categories(categories::Msg),
     /// The library's search, as it's typed.
     LibrarySearch(String),
     UnreadOnly(bool),
@@ -550,6 +578,8 @@ pub enum Message {
     /// The art behind a series' header, by cover key.
     HeaderLoaded(String, covers::Header),
     Trending(Kind, Vec<Trend>),
+    /// Discover's source tabs.
+    Browse(browse::Msg),
     /// Searches the sources for a title picked on Discover.
     SearchFor(String),
     /// Shows a series' whole description, or folds it again.
@@ -616,6 +646,7 @@ pub enum Message {
     /// The viewer command, as it's typed.
     ViewerDraft(String),
     Tracking(tracking::Msg),
+    Backup(backup::Msg),
     /// AniList's matches for a series opened before it was linked, by series id.
     LinkMatches(i64, Result<Vec<Match>, String>),
     /// The AniList entry picked for a series, or not tracking it.
@@ -650,6 +681,8 @@ pub enum Message {
     CheckUpdates,
     /// A library series as its sources list it now.
     Checked(i64, Box<Looked>),
+    /// A newer hon-gui: looking for one, and installing it.
+    NewVersion(new_version::Msg),
 }
 
 impl Message {
@@ -664,6 +697,7 @@ impl Message {
                 | Message::OpenPath(..)
                 | Message::Launched(_)
                 | Message::SearchFor(_)
+                | Message::Browse(browse::Msg::Open(_))
                 | Message::Read(..)
                 | Message::Continue
                 | Message::SelectTab(_)
@@ -677,6 +711,8 @@ pub struct App {
     ctx: Result<Rc<Ctx>, String>,
     /// Shared with `main`, which sends queued progress from it at exit.
     latest: Option<Rc<RefCell<Rc<Ctx>>>>,
+    in_use: Option<InUse>,
+    backup: backup::Page,
     tracking: tracking::Page,
     /// Series whose AniList question got "Not now": not asked again until hon restarts.
     not_now: HashSet<i64>,
@@ -722,6 +758,7 @@ pub struct App {
     library: Vec<LibraryEntry>,
     /// The series added to the library, most recently first.
     saved: Vec<Series>,
+    pub categories: categories::State,
     library_search: String,
     query: String,
     searching: bool,
@@ -744,6 +781,7 @@ pub struct App {
     notes: Vec<String>,
     trending: Vec<Trend>,
     trending_novels: Vec<Trend>,
+    browse: browse::Browse,
     /// Keys whose header art was asked for.
     banners: HashSet<String>,
     /// Open the first result of the next search and resume reading it.
@@ -767,6 +805,7 @@ pub struct App {
     pub checking: Option<Checking>,
     /// New chapters found since the Updates screen was last shown.
     pub unseen: usize,
+    pub new_version: new_version::State,
 }
 
 /// A novel being written as one EPUB.
@@ -844,6 +883,8 @@ pub struct SeriesView {
     pub group: Option<TitleGroup>,
     pub failed: Option<String>,
     pub source: Option<SourceId>,
+    /// The source it was opened on from its list, chosen over the one last read on.
+    opened_on: Option<SourceId>,
     pub progress: HashMap<ChapterNo, Progress>,
     /// Downloaded chapters and their files.
     pub downloads: Vec<(ChapterNo, PathBuf)>,
@@ -869,6 +910,7 @@ impl SeriesView {
             group: None,
             failed: None,
             source: None,
+            opened_on: None,
             progress,
             downloads,
             chapters: Vec::new(),
@@ -886,10 +928,24 @@ impl SeriesView {
     }
 
     fn set_group(&mut self, group: TitleGroup) {
-        self.source = Some(starting_source(&group, &self.progress));
+        let opened_on = self.opened_on.clone().filter(|s| group.source(s).is_some());
+        let source = opened_on.unwrap_or_else(|| starting_source(&group, &self.progress));
+        self.source = Some(source);
         self.group = Some(group);
         self.failed = None;
         self.rebuild();
+    }
+
+    /// Shows the series on `source`, now or once it answers.
+    fn open_on(&mut self, source: SourceId) {
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|g| g.source(&source).is_some())
+        {
+            self.set_source(source.clone());
+        }
+        self.opened_on = Some(source);
     }
 
     /// Takes in the chapter titles read from `series`' files since it was opened.
@@ -1127,35 +1183,46 @@ pub fn cover_key(kind: Kind, title: &str) -> String {
 impl App {
     fn boot(started: Result<Started, String>, launch: Launch, rt: Handle) -> (App, Task<Message>) {
         let mut app = App::assemble(started, &launch, rt);
-        if app.welcome.is_some()
-            && let (Some(page), Ok(ctx)) = (&mut app.sources_page, &app.ctx)
+        let task = app.begin(launch);
+        (app, task)
+    }
+
+    /// What hon does as it opens.
+    fn begin(&mut self, launch: Launch) -> Task<Message> {
+        if self.welcome.is_some()
+            && let (Some(page), Ok(ctx)) = (&mut self.sources_page, &self.ctx)
         {
             page.refresh(&ctx.db);
         }
-        app.desktop = theme::watch::desktop_now();
+        self.show_source_settings();
+        self.desktop = theme::watch::desktop_now();
         let mut tasks = vec![
-            app.apply_theme(),
-            app.refresh_library(),
-            app.load_trending(),
-            app.rescan(),
+            self.apply_theme(),
+            self.refresh_library(),
+            self.load_trending(),
+            self.rescan(),
         ];
-        if let Ok(ctx) = app.ctx.clone() {
-            tasks.push(app.restore_tabs(&ctx));
+        if let Ok(ctx) = self.ctx.clone() {
+            tasks.push(self.restore_tabs(&ctx));
         }
-        if let Ok(ctx) = app.ctx.clone() {
-            tasks.push(app.sync_list(&ctx));
+        if let Ok(ctx) = self.ctx.clone() {
+            tasks.push(self.sync_list(&ctx));
         }
-        if let Ok(ctx) = app.ctx.clone() {
-            tasks.push(app.launch(&ctx, launch));
+        if let Ok(ctx) = self.ctx.clone() {
+            tasks.push(self.launch(&ctx, launch));
         }
-        if app.welcome.is_none() && app.check_due() {
+        if self.welcome.is_none() && self.check_due() {
             // After the tab being read has its first pages: the look-ups go to the same
             // sources, and run at once they held resuming up by about a tenth of a second
             // or more.
             let wait = async { tokio::time::sleep(CHECK_AFTER).await };
             tasks.push(Task::perform(wait, |()| Message::CheckUpdates));
         }
-        (app, Task::batch(tasks))
+        // Not in tests, which run what starting does and mustn't ask GitHub.
+        if new_version::ENABLED && !cfg!(test) && self.prefs.check_version {
+            tasks.push(new_version::check(false).map(Message::NewVersion));
+        }
+        Task::batch(tasks)
     }
 
     /// An app with nothing in it, that has done nothing: to hold a place.
@@ -1166,10 +1233,11 @@ impl App {
 
     /// The app's state from what `start` found, before anything runs.
     fn assemble(started: Result<Started, String>, launch: &Launch, rt: Handle) -> App {
-        let (ctx, latest, sources, page, covers, store, paths, config, local, novels) =
+        let (ctx, in_use, latest, sources, page, covers, store, paths, config, local, novels) =
             match started {
                 Ok(s) => (
                     Ok(s.ctx),
+                    Some(s.in_use),
                     Some(s.latest),
                     s.sources,
                     Some(s.sources_page),
@@ -1182,6 +1250,7 @@ impl App {
                 ),
                 Err(e) => (
                     Err(e),
+                    None,
                     None,
                     Vec::new(),
                     None,
@@ -1214,6 +1283,8 @@ impl App {
             rt,
             ctx,
             latest,
+            in_use,
+            backup: backup::Page::default(),
             tracking: tracking::Page::default(),
             not_now: HashSet::new(),
             sources,
@@ -1243,6 +1314,7 @@ impl App {
             unread_only: false,
             library: Vec::new(),
             saved: Vec::new(),
+            categories: categories::State::default(),
             library_search: String::new(),
             query: String::new(),
             searching: false,
@@ -1258,6 +1330,7 @@ impl App {
             notes: Vec::new(),
             trending: Vec::new(),
             trending_novels: Vec::new(),
+            browse: browse::Browse::default(),
             banners: HashSet::new(),
             read_first: false,
             read_at: None,
@@ -1271,6 +1344,7 @@ impl App {
             updates: Vec::new(),
             checking: None,
             unseen: 0,
+            new_version: new_version::State::default(),
         }
     }
 
@@ -1345,7 +1419,7 @@ impl App {
     }
 
     fn refresh_library(&mut self) -> Task<Message> {
-        let Ok(ctx) = &self.ctx else {
+        let Ok(ctx) = self.ctx.clone() else {
             return Task::none();
         };
         match ctx.db.library() {
@@ -1360,9 +1434,10 @@ impl App {
             Ok(unread) => self.unread = unread,
             Err(e) => self.notes.push(format!("{e:#}")),
         }
+        self.refresh_categories(&ctx);
         for item in &mut self.shelf_local {
             if item.id.is_none() {
-                item.id = found_id(ctx, &item.series);
+                item.id = found_id(&ctx, &item.series);
             }
         }
         self.refresh_updates();
@@ -1447,21 +1522,29 @@ impl App {
         Some((series.kind(), series.title.clone()))
     }
 
-    /// Fetches the covers not asked for yet.
+    /// Fetches the covers not asked for yet. With AniList off, only those sources gave before.
     fn want_covers(&mut self, wanted: Vec<Wanted>) -> Task<Message> {
         let (Ok(ctx), Some(covers)) = (&self.ctx, &self.covers) else {
             return Task::none();
         };
-        if !self.prefs.covers {
-            return Task::none();
-        }
         let mut tasks = Vec::new();
         for Wanted { kind, title, id } in wanted {
             let key = cover_key(kind, &title);
-            if self.cover_cache.contains_key(&key) {
+            let known = self.cover_cache.get_mut(&key);
+            if !self.prefs.covers {
+                let kept = known.is_none().then(|| covers.kept(&key));
+                if let Some(kept) = kept.filter(|c| c.image.is_some()) {
+                    self.cover_cache.insert(key, Some(kept));
+                }
                 continue;
             }
-            self.cover_cache.insert(key.clone(), None);
+            match known {
+                Some(Some(cover)) if cover.unanswered => cover.unanswered = false,
+                Some(_) => continue,
+                None => {
+                    self.cover_cache.insert(key.clone(), None);
+                }
+            }
             let anilist = id.and_then(|id| linked_anilist(ctx, id));
             let covers = covers.clone();
             let job = self.rt.spawn({
@@ -1630,23 +1713,43 @@ impl App {
         &self.library_search
     }
 
-    /// The series a shelf shows, in the chosen order and narrowed by the library's search.
-    /// All and Reading hold what was added to the library; Downloaded, the library folders
-    /// and downloads.
-    pub fn shelf(&self, shelf: Shelf) -> Vec<Item<'_>> {
-        let entry = |id: Option<i64>| {
-            let id = id?;
-            self.library.iter().find(|e| e.series.id == id)
-        };
+    /// Whether the library's search, and what it's set to show, let a series through.
+    fn searched(&self) -> impl Fn(Kind, &str) -> bool {
         let query = self.library_search.trim().to_lowercase();
-        let wanted = |kind: Kind, title: &str| {
-            let shown = match self.prefs.shows {
+        let shows = self.prefs.shows;
+        move |kind, title| {
+            let shown = match shows {
                 Shows::All => true,
                 Shows::Manga => kind == Kind::Manga,
                 Shows::Novels => kind == Kind::Novel,
             };
             shown && (query.is_empty() || title.to_lowercase().contains(&query))
+        }
+    }
+
+    /// How many series each category's shelf shows, in the categories' order.
+    pub fn category_counts(&self) -> Vec<usize> {
+        let wanted = self.searched();
+        let mut counts: HashMap<i64, usize> = HashMap::new();
+        for s in self.saved.iter().filter(|s| wanted(s.kind(), &s.title)) {
+            for &id in self.categories.of.get(&s.id).into_iter().flatten() {
+                *counts.entry(id).or_default() += 1;
+            }
+        }
+        let all = self.categories.all.iter();
+        all.map(|c| counts.get(&c.id).copied().unwrap_or(0))
+            .collect()
+    }
+
+    /// The series a shelf shows, in the chosen order and narrowed by the library's search.
+    /// All, Reading and the categories hold what was added to the library; Downloaded, the
+    /// library folders and downloads.
+    pub fn shelf(&self, shelf: Shelf) -> Vec<Item<'_>> {
+        let entry = |id: Option<i64>| {
+            let id = id?;
+            self.library.iter().find(|e| e.series.id == id)
         };
+        let wanted = self.searched();
         if shelf == Shelf::Local {
             return self
                 .shelf_local
@@ -1659,6 +1762,13 @@ impl App {
             .saved
             .iter()
             .filter(|s| wanted(s.kind(), &s.title))
+            .filter(|s| match shelf {
+                Shelf::Category(id) => {
+                    let of = self.categories.of.get(&s.id);
+                    of.is_some_and(|of| of.contains(&id))
+                }
+                _ => true,
+            })
             .map(|s| entry(Some(s.id)).map_or(Item::Saved(s), Item::Entry))
             .filter(|item| match (shelf, item) {
                 (Shelf::Reading, Item::Entry(e)) => {
@@ -1717,6 +1827,12 @@ impl App {
             || self.plugin_sources().iter().any(|s| novel(s.kind()))
     }
 
+    /// What the source with this slug has.
+    pub fn kind_of_source(&self, slug: &str) -> Kind {
+        let source = self.sources.iter().find(|s| s.id().slug() == slug);
+        source.map_or(Kind::Manga, |s| s.kind())
+    }
+
     /// Installed plugin sources, leaving out the library folders.
     pub fn plugin_sources(&self) -> Vec<&Arc<dyn Source>> {
         self.sources.iter().filter(|s| !on_disk(&s.id())).collect()
@@ -1724,7 +1840,12 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
-        Task::batch([task, self.reader_shown(), self.look_in_books()])
+        Task::batch([
+            task,
+            self.reader_shown(),
+            self.look_in_books(),
+            self.browse_shown(),
+        ])
     }
 
     /// Reads what the files of the novel shown say, those not read yet.
@@ -1751,6 +1872,98 @@ impl App {
 
     pub fn facts(&self, series: i64) -> Option<&books::Facts> {
         self.facts.get(&series)
+    }
+
+    /// Reads the list picked on Discover once it's on screen, if it wasn't read yet.
+    fn browse_shown(&mut self) -> Task<Message> {
+        let searched = self.searching || self.outcome.is_some();
+        let on_screen = self.ctx.is_ok()
+            && self.welcome.is_none()
+            && self.active.is_none()
+            && self.screen == Screen::Discover
+            && !searched;
+        if !on_screen {
+            return Task::none();
+        }
+        self.browse
+            .start(&self.sources, &self.rt)
+            .map(Message::Browse)
+    }
+
+    /// Opens a series from a source's list, on that source: its other sources known from
+    /// before stay to pick from.
+    fn open_listed(&mut self, ctx: &Ctx, entry: BrowseEntry) -> Task<Message> {
+        let BrowseEntry { manga, cover } = entry;
+        let mut keys: Vec<String> = title_keys(&manga).collect();
+        // A title with no letters or digits has no key of its own.
+        if keys.is_empty() {
+            keys.push(manga.title.clone());
+        }
+        let kind = self.kind_of_source(manga.source.slug());
+        let series = ctx.db.series_of(kind, &keys, &manga.title);
+        let remembered = series.and_then(|series| {
+            ctx.db
+                .set_series_sources(series.id, std::slice::from_ref(&manga))?;
+            Ok(series)
+        });
+        let series = match remembered {
+            Ok(series) => series,
+            Err(e) => {
+                self.notes.push(format!("{e:#}"));
+                return Task::none();
+            }
+        };
+        let cover = match cover {
+            Some(url) => self.want_listed_cover(ctx, &series, &manga.source, url),
+            None => Task::none(),
+        };
+        let task = self.open_by_id(ctx, series.id, false, None);
+        if let Some(i) = self.tab_of(series.id) {
+            self.tabs[i].series.open_on(manga.source);
+        }
+        Task::batch([cover, task])
+    }
+
+    /// Fetches the cover of a series opened from a source's list: AniList's, else the one
+    /// the source has at `url`, which is kept.
+    fn want_listed_cover(
+        &mut self,
+        ctx: &Ctx,
+        series: &Series,
+        source: &SourceId,
+        url: String,
+    ) -> Task<Message> {
+        let source = self.sources.iter().find(|s| s.id() == *source).cloned();
+        let (Some(covers), Some(source)) = (self.covers.clone(), source) else {
+            return Task::none();
+        };
+        let (kind, title) = (series.kind(), series.title.clone());
+        let key = cover_key(kind, &title);
+        if self.cover(kind, &title).is_some_and(|c| c.image.is_some()) {
+            return Task::none();
+        }
+        self.cover_cache.insert(key.clone(), None);
+        let look_up = self.prefs.covers;
+        let anilist = linked_anilist(ctx, series.id);
+        let job = self.rt.spawn({
+            let key = key.clone();
+            async move {
+                let mut cover = if look_up {
+                    covers.get(&key, kind, &title, anilist).await
+                } else {
+                    covers.kept(&key)
+                };
+                if cover.image.is_none()
+                    && let Ok(bytes) = source.fetch_cover(&url).await
+                {
+                    covers.keep(&key, bytes, &mut cover).await;
+                }
+                cover
+            }
+        });
+        Task::perform(job, move |cover| {
+            Message::CoverLoaded(key.clone(), Box::new(cover.unwrap_or_default()))
+        })
     }
 
     /// The reader on screen and how it's wrapped: its widgets, and the strip's scroll
@@ -1797,6 +2010,7 @@ impl App {
         };
         if message.navigates() {
             self.ahead.clear();
+            self.categories.popup = None;
         }
         match message {
             Message::Nav(screen) => {
@@ -1835,6 +2049,7 @@ impl App {
                     Pref::CoverColors(on) => self.prefs.cover_colors = on,
                     Pref::Glass(on) => self.prefs.glass = on,
                     Pref::CheckOnStart(on) => self.prefs.check_on_start = on,
+                    Pref::CheckVersion(on) => self.prefs.check_version = on,
                     Pref::Tabs(on) => {
                         self.prefs.tabs = on;
                         // Without tabs only the one shown stays open.
@@ -1982,16 +2197,19 @@ impl App {
             }
             Message::ToggleLibrary(id) => {
                 let changed = if self.in_library(id) {
-                    ctx.db.remove_from_library(id)
+                    ctx.db.remove_from_library(id).map(|()| true)
                 } else {
-                    ctx.db.add_to_library(id)
+                    ctx.db.add_as_new(id)
                 };
-                if let Err(e) = changed {
-                    self.notes.push(format!("{e:#}"));
+                match changed {
+                    Ok(true) => {}
+                    Ok(false) => return self.ask_categories(&ctx, id),
+                    Err(e) => self.notes.push(format!("{e:#}")),
                 }
                 let library = self.refresh_library();
                 Task::batch([library, self.send_to_list(&ctx, id)])
             }
+            Message::Categories(msg) => self.change_categories(&ctx, msg),
             Message::LibrarySearch(query) => {
                 self.library_search = query;
                 Task::none()
@@ -2109,6 +2327,25 @@ impl App {
                 Task::none()
             }
             Message::OpenEntry { id, read } => self.open_by_id(&ctx, id, read, None),
+            Message::Browse(browse::Msg::Open(entry)) => self.open_listed(&ctx, *entry),
+            Message::Browse(msg) => {
+                let (task, wanted) = self.browse.update(msg, &self.sources, &self.rt);
+                let wanted = wanted
+                    .into_iter()
+                    .map(|m| (self.kind_of_source(m.source.slug()), m))
+                    .filter(|(kind, m)| !self.cover_cache.contains_key(&cover_key(*kind, &m.title)))
+                    .map(|(kind, m)| {
+                        let keys: Vec<String> = title_keys(&m).collect();
+                        Wanted {
+                            kind,
+                            title: m.title,
+                            id: ctx.db.find_series_of(kind, &keys).ok().flatten(),
+                        }
+                    })
+                    .collect();
+                let covers = self.want_covers(wanted);
+                Task::batch([task.map(Message::Browse), covers])
+            }
             Message::OpenPath(path, page) => self.open_path(&ctx, &path, page),
             Message::Launched(launch) => {
                 let focus = window::gain_focus();
@@ -2198,15 +2435,20 @@ impl App {
             }
             Message::CoverLoaded(key, cover) => {
                 let found = cover.image.is_some();
-                let own = matches!(self.cover_cache.get(&key), Some(Some(c)) if c.own);
                 let empty = !found && cover.info == covers::Info::default();
-                if empty {
+                let showing = self.cover_cache.get_mut(&key).and_then(Option::as_mut);
+                match showing.filter(|c| c.image.is_some()) {
+                    Some(c) if !found || (c.own && !cover.own) => {}
+                    Some(c) if cover.unanswered => c.unanswered = true,
                     // A network error looks like this too: ask again next time it's wanted.
-                    self.cover_cache.remove(&key);
-                } else if !own || cover.own {
-                    // Its header is made from the cover now in.
-                    self.banners.remove(&key);
-                    self.cover_cache.insert(key, Some(*cover));
+                    None if empty => {
+                        self.cover_cache.remove(&key);
+                    }
+                    _ => {
+                        // Its header is made from the cover now in.
+                        self.banners.remove(&key);
+                        self.cover_cache.insert(key, Some(*cover));
+                    }
                 }
                 // A series on disk that AniList had no cover for has its own.
                 let local = if found {
@@ -2401,6 +2643,12 @@ impl App {
                 self.save_prefs();
                 self.refresh_library()
             }
+            Message::NewVersion(msg) => {
+                let waits_for = self.restart_waits_for();
+                self.new_version
+                    .update(msg, waits_for, &mut self.notes)
+                    .map(Message::NewVersion)
+            }
             Message::SortChapters => {
                 let order = match self.series().map(|v| v.series.kind()) {
                     Some(Kind::Novel) => &mut self.novels_newest_first,
@@ -2526,8 +2774,10 @@ impl App {
                     return Task::none();
                 };
                 let (task, changed) = page.update(msg, &ctx.db, &self.rt);
-                if changed {
-                    self.reload_sources(&ctx);
+                match changed {
+                    sources::Changed::Nothing => {}
+                    sources::Changed::Installed => self.reload_sources(&ctx),
+                    sources::Changed::Setting(id) => self.reload_source(&ctx, &id),
                 }
                 task.map(Message::Sources)
             }
@@ -2641,6 +2891,18 @@ impl App {
                     tracking::Outcome::Sync => self.sync_list(&ctx),
                 };
                 Task::batch([task.map(Message::Tracking), next])
+            }
+            Message::Backup(backup::Msg::Restore) => self.restore_backup(&ctx),
+            Message::Backup(msg) => {
+                let Some(paths) = self.paths.clone() else {
+                    return Task::none();
+                };
+                let installed = matches!(msg, backup::Msg::Installed(_));
+                let task = self.backup.update(msg, &paths, &ctx.db, &self.rt);
+                if installed {
+                    self.reload_sources(&ctx);
+                }
+                task.map(Message::Backup)
             }
             Message::LinkMatches(series, matches) => {
                 let Some(p) = self
@@ -2946,12 +3208,127 @@ impl App {
         Task::batch([library, sent])
     }
 
-    /// Puts the library series on the AniList list when it's linked and not on it yet.
+    /// What a restore has to wait for: work under way that would end up in the restored
+    /// library.
+    pub fn restore_waits_for(&self) -> Option<&'static str> {
+        if self.downloads.pending() > 0 {
+            return Some("Waiting for your downloads to finish.");
+        }
+        if self.checking.is_some() {
+            return Some("Waiting for hon to finish looking for new chapters.");
+        }
+        if self.tracking.syncing {
+            return Some("Waiting for hon to finish syncing with AniList.");
+        }
+        if self.sources_page.as_ref().is_some_and(|p| p.is_busy()) {
+            return Some("Waiting for a source to finish installing.");
+        }
+        if self.exporting.is_some() {
+            return Some("Waiting for your EPUB to be written.");
+        }
+        None
+    }
+
+    /// Why hon can't restart into an update yet: work under way that would be cut short, and
+    /// isn't picked up again when hon starts. A restore itself is one go on the UI thread;
+    /// installing its sources afterwards isn't.
+    fn restart_waits_for(&self) -> Option<String> {
+        match self.downloads.pending() {
+            0 => {}
+            n => {
+                let chapters = match n {
+                    1 => "a chapter is".to_string(),
+                    n => format!("{n} chapters are"),
+                };
+                return Some(format!(
+                    "Restarting now would lose downloads: {chapters} still on the way. Wait for \
+                     them, or stop them under Downloads."
+                ));
+            }
+        }
+        let installing = self.sources_page.as_ref().is_some_and(|p| p.is_busy());
+        let busy = self
+            .backup
+            .busy_with()
+            .or(installing.then_some("installing a source"))
+            .or(self.exporting.is_some().then_some("exporting an EPUB"))
+            .or(self.getting_font.then_some("downloading a font"))?;
+        Some(format!("hon is still {busy}. Restart once that's done."))
+    }
+
+    /// Restores the backup chosen in the settings and starts over with it. All in one go on
+    /// the UI thread: a message in between could save what's still in memory over it.
+    fn restore_backup(&mut self, ctx: &Ctx) -> Task<Message> {
+        if self.restore_waits_for().is_some() {
+            return Task::none();
+        }
+        let (Some(r), Some(in_use), Some(paths)) =
+            (self.backup.ready(), &mut self.in_use, &self.paths)
+        else {
+            return Task::none();
+        };
+        let restored = in_use.alone().and_then(|alone| {
+            r.backup
+                .restore(paths, &ctx.db, &r.choices(), &r.from, &alone)
+        });
+        let report = match restored {
+            Ok(report) => report,
+            Err(e) => {
+                self.backup.failed(format!("Nothing was restored: {e:#}"));
+                return Task::none();
+            }
+        };
+        let paths = paths.clone();
+        let reloaded = match self.start_over(paths.clone()) {
+            Ok(task) => task,
+            Err(e) => {
+                self.backup.failed(format!(
+                    "The backup is restored, but hon couldn't open it; quit hon and start it \
+                     again: {e:#}"
+                ));
+                return Task::none();
+            }
+        };
+        let install = self.backup.restored(&report, &paths, &self.rt);
+        Task::batch([reloaded, install.map(Message::Backup)])
+    }
+
+    /// Reads all of hon's files again, as when it opens, and stays on the same screen.
+    fn start_over(&mut self, paths: Paths) -> anyhow::Result<Task<Message>> {
+        let mut started = {
+            let _inside = self.rt.enter();
+            start_in(paths)?
+        };
+        if let Some(latest) = &self.latest {
+            *latest.borrow_mut() = started.ctx.clone();
+            started.latest = latest.clone();
+        }
+        let app = App::assemble(Ok(started), &Launch::default(), self.rt.clone());
+        let old = std::mem::replace(self, app);
+        // Answers still on their way to the old tabs and search mustn't reach new ones.
+        self.next_tab = old.next_tab;
+        self.generation = old.generation + 1;
+        self.backup = old.backup;
+        self.downloads = old.downloads;
+        self.new_version = old.new_version;
+        self.window = old.window;
+        self.scale = old.scale;
+        self.screen = old.screen;
+        self.settings_pane = old.settings_pane;
+        Ok(self.begin(Launch::default()))
+    }
+
+    pub fn backup(&self) -> &backup::Page {
+        &self.backup
+    }
+
+    /// Puts the library series on the AniList list when it's linked and not on it yet, but
+    /// not a restored one before it's read again.
     fn send_to_list(&self, ctx: &Ctx, series: i64) -> Task<Message> {
         let (Some(t), Some(id)) = (&ctx.tracking, linked_anilist(ctx, series)) else {
             return Task::none();
         };
-        if !self.in_library(series) {
+        if !self.in_library(series) || ctx.db.tracking_held(series).unwrap_or(true) {
             return Task::none();
         }
         let number = local_number(&ctx.db, series).unwrap_or(0);
@@ -3317,6 +3694,33 @@ impl App {
                 self.sources = sources;
             }
             Err(e) => self.notes.push(format!("{e:#}")),
+        }
+        self.browse.forget(None);
+        self.show_source_settings();
+    }
+
+    /// Loads one installed plugin again, to run with the settings saved for it now.
+    fn reload_source(&mut self, ctx: &Ctx, id: &str) {
+        let Some(page) = &self.sources_page else {
+            return;
+        };
+        let _inside = self.rt.enter();
+        match Store::new(&ctx.db, page.plugins_dir()).load_source(id) {
+            Ok(source) => {
+                if let Some(old) = self.sources.iter_mut().find(|s| s.id().slug() == id) {
+                    *old = source;
+                }
+            }
+            Err(e) => self.notes.push(format!("{e:#}")),
+        }
+        self.browse.forget(Some(id));
+        self.show_source_settings();
+    }
+
+    /// Hands the Sources screen what each source can be set to, and is.
+    fn show_source_settings(&mut self) {
+        if let Some(page) = &mut self.sources_page {
+            page.take_settings(&self.sources);
         }
     }
 
@@ -4031,7 +4435,11 @@ impl App {
         if self.welcome.is_some() {
             return self.update(Message::Welcome(welcome::Msg::Back));
         }
-        if let Some(task) = self.picking_key(&Key::Named(Named::Escape)) {
+        let escape = Key::Named(Named::Escape);
+        if let Some(task) = self.category_key(&escape) {
+            return task;
+        }
+        if let Some(task) = self.picking_key(&escape) {
             return task;
         }
         self.back()
@@ -4039,7 +4447,7 @@ impl App {
 
     /// Goes again where Back last left, while nothing else was gone to since.
     fn forward(&mut self, ctx: &Ctx) -> Task<Message> {
-        if self.welcome.is_some() || self.help {
+        if self.welcome.is_some() || self.help || self.categories.popup.is_some() {
             return Task::none();
         }
         let Some(next) = self.ahead.pop() else {
@@ -4119,6 +4527,9 @@ impl App {
                 Key::Named(Named::Escape) => self.update(Message::Welcome(welcome::Msg::Back)),
                 _ => Task::none(),
             };
+        }
+        if let Some(task) = self.category_key(&key) {
+            return task;
         }
         if let Some(task) = self.picking_key(&key) {
             return task;
@@ -4323,6 +4734,10 @@ impl App {
             .and_then(|t| Some((t.series.linking.as_ref()?, &t.series)))
         {
             Some((picking, view)) => views::link_popup(screen, picking, view),
+            None => screen,
+        };
+        let screen = match &self.categories.popup {
+            Some(popup) => views::category_popup(self, screen, popup),
             None => screen,
         };
         let screen = if self.help {
@@ -4657,6 +5072,156 @@ mod tests {
         }
     }
 
+    /// hon open on the files in `home`.
+    fn open_at(home: &Path) -> crate::snapshots::Harness {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let started = {
+            let _inside = rt.enter();
+            start_in(Paths::under(home)).unwrap()
+        };
+        let mut h = crate::snapshots::Harness::from(started, rt);
+        h.app.welcome = None;
+        h.send(Message::Nav(Screen::Settings));
+        h.send(Message::SettingsPane(views::Pane::Backup));
+        h
+    }
+
+    fn in_library(home: &Path, title: &str) -> i64 {
+        let db = Db::open(&Paths::under(home).db_file).unwrap();
+        let id = db.series(&[title.to_lowercase()], title).unwrap().id;
+        db.add_to_library(id).unwrap();
+        id
+    }
+
+    #[test]
+    fn a_restore_in_the_window_starts_over_with_the_backup() {
+        use crate::backup::Msg;
+        use crate::settings::Bookmark;
+        let mark = |page| Bookmark {
+            chapter: "1".into(),
+            page,
+        };
+        let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let theirs = in_library(old.path(), "Theirs");
+        let file_under = |home: &Path, series: i64, name: &str| {
+            let db = Db::open(&Paths::under(home).db_file).unwrap();
+            let category = db.create_category(name).unwrap().id;
+            db.set_series_categories(series, &[category]).unwrap();
+        };
+        file_under(old.path(), theirs, "Weekly");
+        let prefs = Prefs {
+            covers: false,
+            sort: Sort::Title,
+            bookmarks: [(theirs, vec![mark(4)])].into(),
+            ..Prefs::default()
+        };
+        settings::Store::new(old.path()).save(&prefs).unwrap();
+        let file = old.path().join("backup.zip");
+        let mut h = open_at(old.path());
+        h.send(Message::Backup(Msg::SaveTo(Some(file.clone()))));
+        drop(h);
+        let mut contents = hon_core::backup::read(&file).unwrap();
+        contents.library.repos.push(hon_core::backup::SavedRepo {
+            name: "repo".into(),
+            location: "https://repo.invalid/index.json".into(),
+            pubkey: "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3".into(),
+            sources: vec!["alpha".into()],
+            settings: None,
+        });
+        let bytes = hon_core::backup::encode(&contents).unwrap();
+        hon_core::backup::write(&file, &bytes, true).unwrap();
+
+        let mine = in_library(new.path(), "Mine");
+        in_library(new.path(), "Mine too");
+        file_under(new.path(), mine, "Done");
+        let prefs = Prefs {
+            covers: false,
+            bookmarks: [(mine, vec![mark(2)])].into(),
+            open_tabs: vec![OpenTab {
+                series: mine,
+                reading: true,
+            }],
+            ..Prefs::default()
+        };
+        settings::Store::new(new.path()).save(&prefs).unwrap();
+        let mut h = open_at(new.path());
+        assert_eq!(h.app.tabs.len(), 1);
+        let titles = |h: &crate::snapshots::Harness| {
+            let mut titles: Vec<String> = h.app.saved.iter().map(|s| s.title.clone()).collect();
+            titles.sort();
+            titles
+        };
+        h.send(Message::Backup(Msg::Chosen(Some(file.clone()))));
+        assert_eq!(titles(&h), ["Mine", "Mine too"], "choosing changes nothing");
+        let asked = h.app.backup.ready().unwrap();
+        assert_eq!(asked.plan.repos.len(), 1, "it asks about the repo");
+
+        // Not while another hon has the library open, or a chapter is downloading.
+        let other = InUse::mark(&Paths::under(new.path())).unwrap();
+        h.send(Message::Backup(Msg::Restore));
+        assert_eq!(titles(&h), ["Mine", "Mine too"]);
+        drop(other);
+        h.app.checking = Some(Checking {
+            done: 0,
+            total: 1,
+            found: 0,
+        });
+        h.send(Message::Backup(Msg::Restore));
+        assert_eq!(titles(&h), ["Mine", "Mine too"]);
+        h.app.checking = None;
+
+        assert!(h.app.backup.ready().is_some(), "it can be tried again");
+        let (tab, generation) = (h.app.next_tab, h.app.generation);
+        let updated = new_version::State::Installed(
+            new_version::Release::fake("9.9.9", true),
+            "/nowhere/hon-gui".into(),
+        );
+        h.app.new_version = updated.clone();
+        h.send(Message::Backup(Msg::Restore));
+        assert_eq!(h.app.new_version, updated, "the update still waits");
+        assert_eq!(titles(&h), ["Mine", "Mine too", "Theirs"]);
+        let categories = |h: &crate::snapshots::Harness| {
+            let all = h.app.categories.all.iter();
+            (
+                all.map(|c| c.name.clone()).collect::<Vec<_>>(),
+                h.app.categories.of.len(),
+            )
+        };
+        assert_eq!(categories(&h), (vec!["Done".into(), "Weekly".into()], 2));
+        assert_eq!(h.app.prefs.bookmarks.len(), 2);
+        assert_eq!(h.app.prefs.sort, Prefs::default().sort, "settings stay");
+        assert_eq!(h.app.screen, Screen::Settings);
+        let left_out = "Left out: the source repo https://repo.invalid/index.json.";
+        assert!(h.app.backup.details().contains(&left_out.to_string()));
+        let ctx = h.app.ctx.as_ref().unwrap();
+        assert!(ctx.db.plugin_repos().unwrap().is_empty(), "not agreed to");
+        assert!(h.app.tabs[0].id > tab, "an answer to the old tab misses it");
+        assert!(h.app.generation > generation);
+
+        h.send(Message::Backup(Msg::Chosen(Some(file))));
+        h.send(Message::Backup(Msg::Replace(true)));
+        h.send(Message::Backup(Msg::Restore));
+        assert_eq!(titles(&h), ["Theirs"]);
+        assert_eq!(categories(&h), (vec!["Weekly".into()], 1));
+        assert!(h.app.tabs.is_empty());
+        let id = h.app.saved[0].id;
+        let restored = Prefs {
+            covers: false,
+            sort: Sort::Title,
+            bookmarks: [(id, vec![mark(4)])].into(),
+            ..Prefs::default()
+        };
+        assert_eq!(h.app.prefs, restored);
+        // What hon saves next keeps what was restored.
+        h.send(Message::Pref(Pref::Tabs(false)));
+        let saved = settings::Store::new(new.path()).load();
+        assert_eq!(saved.bookmarks, restored.bookmarks);
+        assert_eq!(saved.sort, Sort::Title);
+        // And hon still keeps other restores out.
+        let mut command = InUse::unmarked(&Paths::under(new.path())).unwrap();
+        assert!(command.alone().is_err());
+    }
+
     /// What a search found before every source answered shows while it goes on; what an
     /// earlier search found doesn't.
     #[test]
@@ -4673,6 +5238,7 @@ mod tests {
         });
         let data = dir.path().to_path_buf();
         let started = Started {
+            in_use: InUse::mark_or_warn(&paths),
             latest: Rc::new(RefCell::new(ctx.clone())),
             ctx,
             sources: Vec::new(),
@@ -4740,6 +5306,58 @@ mod tests {
         assert_eq!(on_sources(&h), 2);
     }
 
+    #[test]
+    fn a_restart_into_an_update_waits_for_work_it_would_cut_short() {
+        use crate::backup::Msg;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gui.json"), r#"{"covers": false}"#).unwrap();
+        let mut h = open_at(dir.path());
+        assert_eq!(h.app.restart_waits_for(), None);
+
+        // Under way until its answer is in, which nothing here waits for.
+        let file = dir.path().join("backup.zip");
+        let _saving = h.app.update(Message::Backup(Msg::SaveTo(Some(file))));
+        h.app.new_version = new_version::State::Installed(
+            new_version::Release::fake("9.9.9", true),
+            "/nowhere/hon-gui".into(),
+        );
+        let restart = Message::NewVersion(new_version::Msg::Restart);
+        assert!(h.app.update(restart).is_none());
+        assert_eq!(
+            h.app.notes,
+            ["hon is still saving a backup. Restart once that's done."]
+        );
+        h.send(Message::Backup(Msg::Saved(Ok("Saved.".into()))));
+        assert_eq!(h.app.restart_waits_for(), None);
+
+        let (_, handle) = Task::<Message>::none().abortable();
+        h.app.exporting = Some(Exporting {
+            series: 1,
+            done: 0,
+            total: 9,
+            dest: "/nowhere/A Novel.epub".into(),
+            _task: handle.abort_on_drop(),
+        });
+        let why = h.app.restart_waits_for().unwrap();
+        assert!(why.contains("exporting an EPUB"), "{why}");
+        assert!(h.app.restore_waits_for().is_some());
+        h.send(Message::StopExport);
+        assert_eq!(h.app.restart_waits_for(), None);
+
+        for n in ["1", "2"] {
+            let chapter = ChapterRef {
+                source: local::id(),
+                id: n.into(),
+                number: ChapterNo::parse(n).unwrap(),
+                title: None,
+                published: None,
+            };
+            h.app.downloads.push(1, "Title", chapter);
+        }
+        let why = h.app.restart_waits_for().unwrap();
+        assert!(why.contains("2 chapters are still on the way"), "{why}");
+    }
+
     /// A tab restored at start reads from the chapters saved last time, before the look-up
     /// is back; a chapter the look-up finds then is one the reader can go on to.
     #[test]
@@ -4774,6 +5392,7 @@ mod tests {
         });
         let data = dir.path().to_path_buf();
         let started = Started {
+            in_use: InUse::mark_or_warn(&paths),
             latest: Rc::new(RefCell::new(ctx.clone())),
             ctx,
             sources: Vec::new(),
@@ -4841,6 +5460,7 @@ mod tests {
         });
         let data = dir.path().to_path_buf();
         let started = Started {
+            in_use: InUse::mark_or_warn(&paths),
             latest: Rc::new(RefCell::new(ctx.clone())),
             ctx,
             sources: Vec::new(),
@@ -4897,6 +5517,7 @@ mod tests {
         });
         let data = dir.path().to_path_buf();
         let started = Started {
+            in_use: InUse::mark_or_warn(&paths),
             latest: Rc::new(RefCell::new(ctx.clone())),
             ctx: ctx.clone(),
             sources: Vec::new(),
@@ -4948,6 +5569,7 @@ mod tests {
         });
         let data = dir.path().to_path_buf();
         let started = Started {
+            in_use: InUse::mark_or_warn(&paths),
             latest: Rc::new(RefCell::new(ctx.clone())),
             ctx: ctx.clone(),
             sources: Vec::new(),
@@ -5057,6 +5679,7 @@ mod tests {
         });
         let data = dir.path().to_path_buf();
         let started = Started {
+            in_use: InUse::mark_or_warn(&paths),
             latest: Rc::new(RefCell::new(ctx.clone())),
             ctx,
             sources: Vec::new(),

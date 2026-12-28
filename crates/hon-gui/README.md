@@ -11,7 +11,8 @@
   <a href="#light-novels">Light novels</a> ·
   <a href="#opening-files-from-other-apps">Opening files</a> ·
   <a href="#looks">Looks</a> ·
-  <a href="#anilist">AniList</a>
+  <a href="#anilist">AniList</a> ·
+  <a href="#backup">Backup</a>
 </p>
 
 ![hon-gui's home screen, continuing Pepper&Carrot chapter 4](../../docs/images/desktop-home.jpg)
@@ -61,6 +62,21 @@ The archive holds `hon-gui` and `hon-gui.desktop`. It needs glibc 2.35 or newer 
 22.04, Debian 12, Fedora 36 and later). Put `hon-gui` on your `PATH`, for example in
 `~/.local/bin`, and see [Opening files from other apps](#opening-files-from-other-apps) for
 the desktop file.
+
+### New versions
+
+hon-gui from the releases page or the Homebrew cask updates itself. When there's a new
+version, a button for it shows at the bottom of the sidebar and under Settings → About.
+Click it to install the update, then restart when it suits you. A switch there turns off the
+look for a new version when hon starts.
+
+hon checks the download against the checksum GitHub lists, and starts the new version once to
+see that it runs, before it replaces the old one. When hon can't write to the folder it's in,
+the button opens the releases page instead. Versions up to 0.2.2 can't do this yet, so get the
+next one by hand or with `brew upgrade --cask hon-gui`.
+
+A hon-gui you built yourself doesn't look for new versions. Packagers get that too, unless they
+build with the `self-update` feature.
 
 ### From source
 
@@ -132,11 +148,33 @@ turn into series and volumes.
 - Chapters from a source download as EPUB. Export as EPUB on the series' page joins what's
   downloaded, or every chapter, into one book for an e-reader.
 
+### Discover
+
+Discover shows the manga and novels trending on AniList, and has a tab for each source with
+lists of its own, such as popular and latest. A list loads more as you scroll. Pick a series to open it
+on that source.
+
+### Source settings
+
+A source with something to set, such as which image server to use, has a settings button on
+the Sources screen.
+
 ### Library and history
 
 As in Mihon, the library holds what you add with "Add to library" on a series' page, and
 the same button takes it out again. Reading a series doesn't add it. Everything you've
 read is in History, by the day you last read it.
+
+Sort the library into categories of your own with New category (Edit once you have some) at
+the top of the Library screen. There you also rename them, drag them into order and delete
+them. Each one is a tab under All, Reading and Downloaded, and All always has every series.
+A series can be in several, or in none. Choose them with the button beside "In library" on
+its page, or right-click it in the library.
+
+"Add to library" asks for a series' categories once you have any. "New series go to", under
+Edit, can answer for you: always one category, or none. Series that join from AniList don't
+ask. Deleting a category keeps its series in the library, with your progress. A series you
+take out of the library gets its categories back when you add it again.
 
 ### Downloads
 
@@ -227,8 +265,20 @@ entry go on your list as Planning, or as Reading once you've read some. An entry
 library once, so one you take out stays out.
 
 Banners, scores, genres and synopses come from AniList too, whether you're logged in or not,
-and so do covers unless a series folder has its own `cover.jpg`. A switch in Settings turns
-every AniList lookup off, and covers then come from the first page.
+and so do covers unless a series folder has its own `cover.jpg`. A series opened from a
+source's list shows that source's cover where AniList has none. A switch in Settings turns
+every AniList lookup off, and covers then come from the source or the first page.
+
+## Backup
+
+Settings → Backup saves your library, categories, progress, bookmarks and settings to a zip,
+and restores one from this computer or another. Pick Merge to add the backup to what's here,
+or Replace to swap it in. A backup's source repos and viewer command stay off until you turn
+them on. [Backup in hon for the terminal](../hon#backup) uses the same files and lists what
+goes in them.
+
+hon-gui backs up what you have before it restores. It waits for downloads and for the look
+for new chapters to finish, and every other hon has to be closed.
 
 ## Rendering screens without a window
 
@@ -239,6 +289,9 @@ Leave out `anilist.json`, or reading to the end of a chapter sends progress to A
 ```sh
 HON_HOME=/tmp/hon-copy HON_SNAPSHOTS=/tmp/shots cargo test -p hon-gui snapshots -- --ignored --test-threads=1
 ```
+
+`browse::tests::browsing` renders Discover's source tabs and a source's settings from a
+made-up source it serves itself, so it needs only `HON_SNAPSHOTS`.
 
 `snapshots::readme` makes this page's screenshots. Its doc comment says how to set up the
 library it expects.

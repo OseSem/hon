@@ -5,7 +5,7 @@
 ### Added
 
 - Light novels, in both apps. hon reads the EPUB files in your library folders, and source
-  plugins can offer novels (`kind = "novel"`, plugin API 2). A novel shows as text, its
+  plugins can offer novels (`kind = "novel"`, plugin `api = 3`). A novel shows as text, its
   chapters can sit in volumes (`3:7` is volume 3, chapter 7), and hon remembers the
   paragraph you stopped at. AniList keeps track of novels too.
 - hon-gui scrolls a novel or turns its pages, with your font, size, spacing, margins and
@@ -16,6 +16,18 @@
   `hon export` joins them into one book. In hon-gui that's Export as EPUB on the series'
   page. `text_width` in `config.toml` sets how wide the terminal shows the text.
 - `--novel` for `hon read` and `hon download`, for a novel with the same title as a manga.
+- `hon backup` saves your library, categories, reading progress, bookmarks, settings, AniList
+  links and list of sources to a zip. `hon restore` brings it back, here or on another
+  computer. It adds to what you have, or takes its place with `--replace`, and backs up what
+  was there first. The [README](https://github.com/OseSem/hon/tree/main/crates/hon#backup) has the
+  details.
+- hon-gui does the same under Settings → Backup.
+- Sources can have settings, such as which image server to use. Change them in hon-gui under
+  Sources, or with `hon source settings <id> <setting> <value>`. They stay when a source
+  updates.
+- Source plugins can offer lists to browse and settings, with `api = 2`. Plugins with
+  `api = 1` work as before. [Writing source plugins](https://github.com/OseSem/hon/blob/main/docs/plugins.md)
+  describes both, and `hon source test` has `--browse`, `--from` and `--set` to try them.
 - Chapters downloaded as `.cbz` contain a `ComicInfo.xml` with the series, chapter number,
   title and language, so Komga, Kavita, YACReader and similar apps show them right. Files
   you already have aren't changed.
@@ -31,6 +43,24 @@
   6 MB, and 18 screens into a long strip from 480 MB to 9 MB. It no longer grows as you read.
 - In terminals with the Kitty graphics protocol (Kitty, Ghostty), hon has the terminal drop
   each page once you leave it. The terminal used to keep them all, about 7 MB a page.
+
+### hon-gui
+
+- hon-gui updates itself. When a new version is out, a button in the sidebar and under
+  Settings → About installs it, and a restart starts it. This works in the release downloads
+  and the Homebrew cask, from this version on. A switch under Settings → About turns off the
+  look for new versions when hon starts.
+- `hon-gui --version` prints the version.
+- Discover has a tab for each source with lists of its own, such as popular and latest. A
+  list loads more as you scroll, and picking a series opens it on that source. Its cover in
+  the list is kept, and shows wherever AniList has none for it.
+- Categories for the library: make, rename, reorder and delete your own, and put a series in
+  as many as you like, from its page or with a right click in the library. Each shows as a
+  tab under All, Reading and Downloaded. Your library stays as it is until you make one.
+- "Add to library" asks for a series' categories once you have any, or puts it where "New
+  series go to" says.
+- Icons sit in the middle of their buttons. They were drawn too far left, most visibly the
+  arrow on Back and the play buttons.
 
 ## 0.2.2
 

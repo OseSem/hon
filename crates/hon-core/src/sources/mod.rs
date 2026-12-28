@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use anyhow::bail;
 
-use crate::model::{ChapterRef, Kind, MangaRef, PageRef, SourceId};
+use crate::model::{BrowsePage, ChapterRef, Cursor, Kind, MangaRef, Named, PageRef, SourceId};
+use crate::plugins::settings::Setting;
 use crate::text::ChapterText;
 
 pub const USER_AGENT: &str = concat!("hon/", env!("CARGO_PKG_VERSION"));
@@ -32,6 +33,28 @@ pub trait Source: Send + Sync {
 
     async fn text(&self, _chapter: &ChapterRef) -> anyhow::Result<ChapterText> {
         bail!("{} has no novels", self.id().name())
+    }
+
+    /// The lists `browse` takes, in the order to show them. None for a source that can only
+    /// be searched.
+    fn lists(&self) -> &[Named] {
+        &[]
+    }
+
+    /// A page of the list with the id `list`: its first, or the one at `from`, an earlier
+    /// page's `next`.
+    async fn browse(&self, _list: &str, _from: Option<&Cursor>) -> anyhow::Result<BrowsePage> {
+        bail!("{} has no lists to browse", self.id().name())
+    }
+
+    /// The image at a [`BrowseEntry`](crate::model::BrowseEntry)'s `cover`.
+    async fn fetch_cover(&self, _url: &str) -> anyhow::Result<Vec<u8>> {
+        bail!("{} has no covers", self.id().name())
+    }
+
+    /// What the user can set for this source, with the values it runs with.
+    fn settings(&self) -> &[Setting] {
+        &[]
     }
 }
 

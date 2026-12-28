@@ -119,6 +119,7 @@ pub mod icon {
     pub const WINDOWED: char = '\u{e11d}';
     pub const SLIDERS: char = '\u{e299}';
     pub const SAVE: char = '\u{e540}';
+    pub const ARCHIVE: char = '\u{e045}';
     pub const PAUSE: char = '\u{e131}';
     pub const SKIP_BACK: char = '\u{e162}';
     pub const SKIP_FORWARD: char = '\u{e163}';
@@ -152,7 +153,12 @@ pub mod icon {
     pub const TEXT_SIZE: char = '\u{e58b}';
     pub const CONTENTS: char = '\u{e622}';
     pub const EXPORT: char = '\u{e31a}';
+    pub const TAG: char = '\u{e182}';
+    pub const GRIP: char = '\u{e0ee}';
+    pub const PENCIL: char = '\u{e1f8}';
     pub const CHECK: char = '\u{e070}';
+    pub const SQUARE: char = '\u{e16a}';
+    pub const SQUARE_CHECK: char = '\u{e55d}';
 }
 
 /// A series' color for marks on the background: its cover's hue, saturated, and bright on a
@@ -580,6 +586,25 @@ pub fn tooltip() -> Look {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lucide's own file says every icon starts at 0, which draws them too far left. hon's
+    /// copy has the real numbers in `hmtx`; a newer file needs the same.
+    #[test]
+    fn the_icon_font_says_where_its_icons_start() {
+        let font = include_bytes!("../../assets/icons/lucide.ttf");
+        let face = ttf_parser::Face::parse(font, 0).unwrap();
+        for id in (0..face.number_of_glyphs()).map(ttf_parser::GlyphId) {
+            let Some(bounds) = face.glyph_bounding_box(id) else {
+                continue;
+            };
+            let bearing = face.glyph_hor_side_bearing(id).unwrap();
+            assert!(
+                (bearing - bounds.x_min).abs() <= 1,
+                "{id:?} starts at {}, but the font says {bearing}",
+                bounds.x_min
+            );
+        }
+    }
 
     fn lum(c: Color) -> f32 {
         0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
