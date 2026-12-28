@@ -24,6 +24,8 @@ PORT = 8977
 ARCHIVE = "hon-gui-x86_64-pc-windows-msvc.zip"
 # The middle of the sidebar's update button, from the window's bottom left corner.
 BUTTON = (95, 69)
+# hon's warnings, to show when something fails.
+LOG = Path(tempfile.mkdtemp()) / "hon.log"
 
 user32 = ctypes.WinDLL("user32")
 kernel32 = ctypes.WinDLL("kernel32")
@@ -75,6 +77,7 @@ def click(hwnd):
 
 
 def wait(what, ready, seconds=60, meanwhile=lambda: None):
+    """Waits for `ready`, which mustn't open hon-gui.exe: Python would keep it from moving."""
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if got := ready():
@@ -82,7 +85,8 @@ def wait(what, ready, seconds=60, meanwhile=lambda: None):
             return got
         meanwhile()
         time.sleep(0.5)
-    sys.exit(f"failed: {what}, not within {seconds} seconds")
+    said = LOG.read_text(encoding="utf-8", errors="replace")
+    sys.exit(f"failed: {what}, not within {seconds} seconds. hon said:\n{said}")
 
 
 def main(old, new):
@@ -129,12 +133,15 @@ def main(old, new):
 
     was = version()
     assert was.startswith("hon-gui ") and was != "hon-gui 99.0.0", was
-    hon = subprocess.Popen([exe], env={**os.environ, "HON_HOME": str(home)})
+    with LOG.open("w") as log:
+        env = {**os.environ, "HON_HOME": str(home)}
+        hon = subprocess.Popen([exe], env=env, stderr=log)
     hwnd, _ = wait(f"{was} opens a window", lambda: window(exe))
     wait("it looks for a new version", lambda: asked)
     wait("a click downloads it", lambda: len(asked) > 1, meanwhile=lambda: click(hwnd))
-    same = lambda: exe.exists() and exe.read_bytes() == new.read_bytes()
-    wait("it takes the old one's place", same)
+    aside = app / "hon-gui.old.exe"
+    wait("it takes the old one's place", lambda: aside.exists() and exe.exists())
+    assert exe.read_bytes() == new.read_bytes()
     assert hon.poll() is None, "the old version runs until the restart"
     wait("a click ends the old version", lambda: hon.poll() is not None, 60, lambda: click(hwnd))
     assert hon.returncode == 0, hon.returncode

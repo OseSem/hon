@@ -166,7 +166,9 @@ impl State {
                 *self = match result {
                     Ok(path) => State::Installed(release, path),
                     Err(e) => {
-                        notes.push(format!("Couldn't update hon to {}: {e}", release.version));
+                        let why = format!("Couldn't update hon to {}: {e}", release.version);
+                        eprintln!("warning: {why}");
+                        notes.push(why);
                         State::Available(release)
                     }
                 };
@@ -462,13 +464,34 @@ fn swap(new: &Path, target: &Path, staging: &Path) -> anyhow::Result<()> {
     } else {
         staging.join("old.app")
     };
-    fs::rename(target, &old)?;
-    if let Err(e) = fs::rename(new, target) {
-        fs::rename(&old, target)
+    rename(target, &old).context("can't move the old version aside")?;
+    if let Err(e) = rename(new, target) {
+        rename(&old, target)
             .with_context(|| format!("hon is now at {}, move it back", old.display()))?;
-        return Err(e.into());
+        return Err(e).context("can't move the new version into place");
     }
     Ok(())
+}
+
+/// Renames a file, trying for a few seconds on Windows: there another program that has it
+/// open, as a virus scanner has a new one for a moment, can keep it from moving.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    const DENIED: i32 = 5;
+    const IN_USE: i32 = 32;
+    let mut tries = 30;
+    loop {
+        match fs::rename(from, to) {
+            Err(e)
+                if cfg!(windows)
+                    && tries > 0
+                    && matches!(e.raw_os_error(), Some(DENIED | IN_USE)) =>
+            {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            renamed => return renamed,
+        }
+    }
 }
 
 /// Where Windows keeps the version an update replaced, until hon starts again.
@@ -703,5 +726,36 @@ mod tests {
         assert!(replaced(&target).exists());
         running.kill().unwrap();
         running.wait().unwrap();
+    }
+
+    /// Rust opens files so they can still be moved; a virus scanner or a backup may not.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_in_use_for_a_moment_is_still_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+        let hold = |path: &Path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(SHARE_READ)
+                .open(path)
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("hon-gui.exe");
+        let new = dir.path().join("new.exe");
+        for held in [&target, &new] {
+            fs::write(&target, "old").unwrap();
+            fs::write(&new, "new").unwrap();
+            let file = hold(held);
+            assert!(fs::rename(held, dir.path().join("moved")).is_err());
+            let holding = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(file);
+            });
+            swap(&new, &target, dir.path()).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            holding.join().unwrap();
+        }
     }
 }

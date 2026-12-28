@@ -150,7 +150,7 @@ fn fields_a_later_hon_adds_are_ignored() {
 /// `library.json` as hon wrote it before it had categories and source settings.
 #[test]
 fn a_backup_from_before_categories_still_reads() {
-    let key = minisign::KeyPair::generate_unencrypted_keypair()
+    let key = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
         .unwrap()
         .pk
         .to_base64();
@@ -211,7 +211,7 @@ fn categories_and_source_settings_are_checked() {
         assert!(e.contains("damaged") && e.contains(why), "{e}");
     }
 
-    let key = minisign::KeyPair::generate_unencrypted_keypair()
+    let key = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
         .unwrap()
         .pk
         .to_base64();
@@ -264,7 +264,7 @@ fn whats_in_the_library_is_checked() {
         sources: vec![source.into()],
         settings: None,
     };
-    let key = minisign::KeyPair::generate_unencrypted_keypair()
+    let key = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
         .unwrap()
         .pk
         .to_base64();

@@ -27,7 +27,7 @@ impl Repo {
     fn new(name: &str) -> Repo {
         Repo {
             dir: tempfile::tempdir().unwrap(),
-            kp: KeyPair::generate_unencrypted_keypair().unwrap(),
+            kp: KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap(),
             name: name.to_string(),
             sources: Vec::new(),
             libs: Vec::new(),
@@ -260,7 +260,7 @@ async fn add_repo_with_wrong_key_flag_refused() {
     let env = Env::new();
     let store = env.store();
     let repo = repo_with_t("http://unused");
-    let other = KeyPair::generate_unencrypted_keypair().unwrap();
+    let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let err = store
         .add_repo(repo.path(), false, Some(&other.pk.to_base64()))
         .await
@@ -516,7 +516,7 @@ async fn update_reports_each_repo() {
     store.install("t").await.unwrap();
     store.install("u").await.unwrap();
 
-    a.kp = KeyPair::generate_unencrypted_keypair().unwrap();
+    a.kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     a.source(
         "t",
         2,
@@ -646,7 +646,7 @@ async fn sync_recovers_folder_left_aside() {
         std::fs::rename(repo.dir.path().join(format!("{name}.x")), to).unwrap();
     };
     let real_key = std::fs::read(repo.dir.path().join("key.pub")).unwrap();
-    let other_key = KeyPair::generate_unencrypted_keypair().unwrap();
+    let other_key = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     type Step<'a> = &'a dyn Fn();
     let failures: [(&str, Step, Step); 3] = [
         ("index.json", &|| hide("index.json"), &|| {
@@ -1279,7 +1279,7 @@ async fn a_backup_cant_get_round_signatures_or_hashes() {
     let repo = repo_with_t(&site.uri());
     let env = Env::new();
     let store = env.store();
-    let other = KeyPair::generate_unencrypted_keypair().unwrap();
+    let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
 
     let mut wrong_key = saved(&repo, &["t"]);
     wrong_key.pubkey = other.pk.to_base64();
@@ -1309,7 +1309,9 @@ async fn a_backup_cant_get_round_signatures_or_hashes() {
 fn a_backups_repo_must_be_reachable_here() {
     let env = Env::new();
     let store = env.store();
-    let key = KeyPair::generate_unencrypted_keypair().unwrap().pk;
+    let key = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+        .unwrap()
+        .pk;
     for location in [
         "/no/such/folder",
         "relative",

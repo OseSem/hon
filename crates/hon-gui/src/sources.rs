@@ -1187,7 +1187,8 @@ mod tests {
         let index =
             serde_json::json!({ "name": "Test repo", "api": 1, "sources": sources, "libs": [] });
         let bytes = serde_json::to_vec(&index).unwrap();
-        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .unwrap();
         let sig = minisign::sign(
             Some(&kp.pk),
             &kp.sk,
